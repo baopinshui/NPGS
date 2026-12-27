@@ -117,6 +117,12 @@ private:
     vk::Extent2D                  _ImageExtent;
 };
 
+class FTexture3D : public FTextureBase
+{
+public:
+    FTexture3D(const std::byte* Source, vk::Extent3D Extent, vk::Format Format);
+};
+
 class FTextureCube : public FTextureBase
 {
 public:

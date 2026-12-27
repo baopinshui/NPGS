@@ -13,7 +13,7 @@ _GRAPHICS_BEGIN
 namespace
 {
     vk::SubmitInfo CreateSubmitInfo(const vk::CommandBuffer& CommandBuffer, const vk::Semaphore& WaitSemaphore,
-                                    const vk::Semaphore& SignalSemaphore, vk::PipelineStageFlags Flags)
+                                    const vk::Semaphore& SignalSemaphore, const vk::PipelineStageFlags& Flags)
     {
         vk::SubmitInfo SubmitInfo;
         SubmitInfo.setCommandBuffers(CommandBuffer);
@@ -236,7 +236,8 @@ vk::Result FVulkanContext::SubmitCommandBufferToPresent(vk::CommandBuffer Buffer
 vk::Result FVulkanContext::SubmitCommandBufferToPresent(vk::CommandBuffer Buffer, vk::Semaphore WaitSemaphore,
                                                         vk::Semaphore SignalSemaphore, vk::Fence Fence) const
 {
-    vk::SubmitInfo SubmitInfo = CreateSubmitInfo(Buffer, WaitSemaphore, SignalSemaphore, vk::PipelineStageFlagBits::eAllCommands);
+    const vk::PipelineStageFlags Flags = vk::PipelineStageFlagBits::eAllCommands;
+    vk::SubmitInfo SubmitInfo = CreateSubmitInfo(Buffer, WaitSemaphore, SignalSemaphore, Flags);
     try
     {
         _VulkanCore->GetPresentQueue().submit(SubmitInfo, Fence);

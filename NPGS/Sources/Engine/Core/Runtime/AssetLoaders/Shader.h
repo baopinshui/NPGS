@@ -89,6 +89,7 @@ public:
                                  vk::DescriptorType Type, const std::vector<DescriptorInfoType>& DescriptorInfos);
 
     std::vector<vk::PipelineShaderStageCreateInfo> CreateShaderStageCreateInfo() const;
+    bool HasDescriptorBinding(std::uint32_t Set, std::uint32_t Binding) const;
     std::vector<vk::DescriptorSetLayout> GetDescriptorSetLayouts() const;
     std::vector<vk::PushConstantRange> GetPushConstantRanges() const;
     std::uint32_t GetPushConstantOffset(const std::string& Name) const;

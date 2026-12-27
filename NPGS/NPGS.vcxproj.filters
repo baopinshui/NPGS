@@ -93,6 +93,51 @@
     <ClCompile Include="Sources\Program\Application.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
+    <ClCompile Include="Sources\Program\ApplicationCapture.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="Sources\Program\ApplicationDebug.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="Sources\Program\ApplicationExport.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="Sources\Program\ApplicationInput.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="Sources\Program\ApplicationUpdate.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="Sources\Program\ApplicationWorld.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="Sources\Program\BlackHoleRenderer.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="Sources\Program\LensOptics.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="Sources\Program\StellarCatalog.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="Sources\Program\WorldScene.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="Sources\Program\WorldSpacetime.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="Sources\Program\WorldVisibility.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="Sources\Program\WorldSurface.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="Sources\Program\GeodesicCamera.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="Sources\Program\ShaderParameterExport.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
     <ClCompile Include="Sources\Program\Universe.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
@@ -281,7 +326,93 @@
     <ClInclude Include="Sources\Engine\Core\Runtime\Graphics\Vulkan\Wrappers.h">
       <Filter>头文件</Filter>
     </ClInclude>
+    <ClInclude Include="Sources\Program\ApplicationState.h" />
+    <ClInclude Include="Sources\Program\CatalogResidency.h" />
     <ClInclude Include="Sources\Program\Application.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\ApplicationSettings.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\BlackHoleRenderer.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\LensProfiles.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\BlackbodyRadiance.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\LuminanceCurve.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\LensOptics.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\WorldCoordinates.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\StellarCatalog.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\KeplerOrbit.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\WorldGuides.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\StellarSystems.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\StellarSystems.inl">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\WorldMaterial.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\WorldScene.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\ConicOrbit.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\ConicWorldline.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\ConicSettings.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\ConicExamples.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\WorldSpacetime.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\WorldVisibility.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\WorldSurface.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\WorldSceneGpu.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\WorldBinaryData.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\BlackHoleNoise.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\GeodesicCamera.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\ShaderParameterExport.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\GameArgsFields.inc">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\BlackHoleArgsFields.inc">
       <Filter>头文件</Filter>
     </ClInclude>
     <ClInclude Include="Sources\Program\Npgs.h">
@@ -407,6 +538,21 @@
     <ClInclude Include="Sources\Engine\Core\System\UI\components\TechInteractivePanel.h">
       <Filter>头文件</Filter>
     </ClInclude>
+    <ClInclude Include="Sources\Program\DebugOrbit.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\GeodesicTrace.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\PenroseDiagram.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\PenroseTransport.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\PenroseViewport.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <None Include="Sources\Engine\Utils\Logger.inl">
@@ -469,26 +615,93 @@
     <None Include="Sources\Engine\Core\Runtime\Graphics\Renderers\PipelineManager.inl">
       <Filter>头文件</Filter>
     </None>
-    <None Include="Sources\Program\Application.cpp.bak" />
-    <None Include="Sources\Engine\Shaders\Common\CoordConverter.glsl" />
-    <None Include="Sources\Engine\Shaders\Common\NumericConstants.glsl" />
-    <None Include="Sources\Engine\Shaders\Common\Random\Hash.glsl" />
-    <None Include="Sources\Engine\Shaders\BlackHole.comp.glsl" />
-    <None Include="Sources\Engine\Shaders\BlackHole.frag.glsl" />
+</ItemGroup>
+  <ItemGroup>
+    <None Include="Sources\Engine\Shaders\BinaryBlackHole.frag.glsl" />
+    <None Include="Sources\Engine\Shaders\BlackHoleSingleCamera.glsl" />
+    <None Include="Sources\Engine\Shaders\BlackHoleSingleParameters.glsl" />
+    <None Include="Sources\Engine\Shaders\BlackHole\Binary.glsl" />
+    <None Include="Sources\Engine\Shaders\BlackHole\BinaryMotion.h" />
+    <None Include="Sources\Engine\Shaders\BlackHole\Boundary.glsl" />
+    <None Include="Sources\Engine\Shaders\BlackHole\Geometry.glsl" />
+    <None Include="Sources\Engine\Shaders\BlackHole\HamiltonRK4.glsl" />
+    <None Include="Sources\Engine\Shaders\BlackHole\HamiltonStep.glsl" />
+    <None Include="Sources\Engine\Shaders\BlackHole\MaterialConfig.h" />
+    <None Include="Sources\Engine\Shaders\BlackHole\Ray.glsl" />
+    <None Include="Sources\Engine\Shaders\BlackHole\SingleDisplayResult.glsl" />
+    <None Include="Sources\Engine\Shaders\BlackHole\SingleHamilton.glsl" />
+    <None Include="Sources\Engine\Shaders\BlackHole\SingleMaterials.glsl" />
+    <None Include="Sources\Engine\Shaders\BlackHole\SingleRadialFade.h" />
+    <None Include="Sources\Engine\Shaders\BlackHole\SingleSeparated.glsl" />
+    <None Include="Sources\Engine\Shaders\BlackHole_background.glsl" />
+    <None Include="Sources\Engine\Shaders\BlackHole_background_shift.glsl" />
+    <None Include="Sources\Engine\Shaders\BlackHole_composite.frag.glsl" />
+    <None Include="Sources\Engine\Shaders\BlackHole_prepass.frag.glsl" />
+    <None Include="Sources\Engine\Shaders\BlackHole_selected_common.glsl" />
+    <None Include="Sources\Engine\Shaders\BlackHole_sky.glsl" />
     <None Include="Sources\Engine\Shaders\Bloom.comp.glsl" />
     <None Include="Sources\Engine\Shaders\Bloom.frag.glsl" />
     <None Include="Sources\Engine\Shaders\ColorBlend.frag.glsl" />
+    <None Include="Sources\Engine\Shaders\Common\CoordConverter.glsl" />
+    <None Include="Sources\Engine\Shaders\Common\NumericConstants.glsl" />
+    <None Include="Sources\Engine\Shaders\Common\Random\Hash.glsl" />
     <None Include="Sources\Engine\Shaders\PostProcess.frag.glsl" />
     <None Include="Sources\Engine\Shaders\PostProcess.vert.glsl" />
     <None Include="Sources\Engine\Shaders\Scene.frag.glsl" />
     <None Include="Sources\Engine\Shaders\Scene.vert.glsl" />
     <None Include="Sources\Engine\Shaders\ScreenQuad.vert.glsl" />
+    <None Include="Sources\Engine\Shaders\ShadowMap.frag.glsl" />
+    <None Include="Sources\Engine\Shaders\ShadowMap.vert.glsl" />
     <None Include="Sources\Engine\Shaders\Skybox.frag.glsl" />
     <None Include="Sources\Engine\Shaders\Skybox.vert.glsl" />
-    <None Include="Sources\Engine\Shaders\ShadowMap.vert.glsl" />
-    <None Include="Sources\Engine\Shaders\ShadowMap.frag.glsl" />
-    <None Include="Sources\Engine\Shaders\BlackHole_prepass.frag.glsl" />
-    <None Include="Sources\Engine\Shaders\BlackHole_composite.frag.glsl" />
-    <None Include="Sources\Engine\Shaders\BlackHole_common.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldScene.frag.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldScene_background.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldScene_catalog.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldScene_catalog_data.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldScene_disk.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldSky.frag.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldSkyCache.comp.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldSkyClear.frag.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldSkyClear.vert.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldSkyRaster.frag.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldSkyRaster.vert.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldSky_cache.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldSky_data.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldSky_query.glsl" />
+    <None Include="Sources\Engine\Shaders\Common\WorldSkyGrid.h" />
+    <None Include="Sources\Engine\Shaders\WorldSky_unresolved.glsl" />
+    <None Include="Sources\Engine\Shaders\Materials\DenseStarSurface.glsl" />
+    <None Include="Sources\Engine\Shaders\Materials\StarSurface.glsl" />
+    <None Include="Sources\Engine\Shaders\Materials\StarSurfaceData.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldStar.vert.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldGuides.vert.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldGuides.frag.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldStarDepth.frag.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldScene_binary.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldScene_camera.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldScene_lens.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldScene_flat.frag.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldScene_motion.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldScene_parameters.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldScene_pipeline.frag.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldBinaryQueue.vert.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldGate.frag.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldGate.vert.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldGateReset.frag.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldGateRestore.frag.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldOpaqueDepth.frag.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldOpaqueDepth.vert.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldScene_ray.glsl" />
+    <None Include="Sources\Engine\Shaders\Common\ScaledVector.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldScene_single.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldScene_surface.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldScene_transport.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldScene_volume.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldSurface.frag.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldSurface.vert.glsl" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="Sources\Engine\Shaders\WorldScene_separated.frag.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldScene_state.glsl" />
   </ItemGroup>
 </Project>

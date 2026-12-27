@@ -1,0 +1,6 @@
+GAME_ARG(glm::aligned_vec2, Resolution)
+GAME_ARG(float, FovRadians)
+GAME_ARG(float, Time)
+GAME_ARG(float, GameTime)
+GAME_ARG(float, TimeDelta)
+GAME_ARG(float, TimeRate)

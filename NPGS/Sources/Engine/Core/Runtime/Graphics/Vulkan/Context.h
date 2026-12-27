@@ -108,6 +108,8 @@ public:
     vk::Result PresentImage(const vk::PresentInfoKHR& PresentInfo);
     vk::Result PresentImage(vk::Semaphore Semaphore);
     vk::Result PresentImage(const FVulkanSemaphore& Semaphore);
+    void DeferPresentImage(vk::Semaphore Semaphore);
+    vk::Result PresentPendingImage() const;
     vk::Result WaitIdle() const;
 
     vk::Instance GetInstance() const;

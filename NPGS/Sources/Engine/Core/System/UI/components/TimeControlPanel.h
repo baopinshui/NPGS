@@ -19,7 +19,8 @@ public:
         double* time_scale_ptr,
         const std::string& pause_key,
         const std::string& resume_key,
-        const std::string& reset_key
+        const std::string& reset_key,
+        bool* paused_ptr = nullptr
     );
 
     // [修正] Update 只负责业务逻辑
@@ -31,6 +32,7 @@ public:
 private:
     double* m_time_ptr = nullptr;
     double* m_scale_ptr = nullptr;
+    bool* m_paused_ptr = nullptr;
 
     double m_visual_target_scale = 1.0;
     bool m_is_paused = false;

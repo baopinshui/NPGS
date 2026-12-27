@@ -472,8 +472,9 @@ vk::Result FVulkanCore::CreateSwapchain(vk::Extent2D Extent, bool bLimitFps, vk:
     }
     _SwapchainExtent = SwapchainExtent;
 
-    std::uint32_t MinImageCount =
-        SurfaceCapabilities.minImageCount + (SurfaceCapabilities.maxImageCount > SurfaceCapabilities.minImageCount);
+    _SurfaceMinimumImages = SurfaceCapabilities.minImageCount;
+    std::uint32_t MinImageCount = SurfaceCapabilities.minImageCount
+        + (SurfaceCapabilities.maxImageCount == 0 || SurfaceCapabilities.maxImageCount > SurfaceCapabilities.minImageCount);
     _SwapchainCreateInfo.setFlags(Flags)
                         .setSurface(_Surface)
                         .setMinImageCount(MinImageCount)
@@ -588,6 +589,7 @@ vk::Result FVulkanCore::CreateSwapchain(vk::Extent2D Extent, bool bLimitFps, vk:
 
 vk::Result FVulkanCore::RecreateSwapchain()
 {
+    if (auto Result = PresentPendingImage(); Result != vk::Result::eSuccess) return Result;
     vk::SurfaceCapabilitiesKHR SurfaceCapabilities;
     try
     {
@@ -603,6 +605,7 @@ vk::Result FVulkanCore::RecreateSwapchain()
     {
         return vk::Result::eSuboptimalKHR;
     }
+    _SurfaceMinimumImages = SurfaceCapabilities.minImageCount;
     _SwapchainCreateInfo.setImageExtent(SurfaceCapabilities.currentExtent);
 
     if (_SwapchainCreateInfo.oldSwapchain)
@@ -663,6 +666,11 @@ vk::Result FVulkanCore::RecreateSwapchain()
 
 vk::Result FVulkanCore::SwapImage(vk::Semaphore Semaphore)
 {
+    // 无限等待 acquire 只允许预先持有 S-M 张图。容量不足时先归还上一张。
+    if (_HasPendingPresent && _SwapchainImages.size() <= _SurfaceMinimumImages)
+        if (auto Result = PresentPendingImage(); Result != vk::Result::eSuccess) return Result;
+    if (_PresentationInvalid)
+        if (auto Result = RecreateSwapchain(); Result != vk::Result::eSuccess) return Result;
     if (_SwapchainCreateInfo.oldSwapchain && _SwapchainCreateInfo.oldSwapchain != _Swapchain) [[unlikely]]
     {
         _Device.destroySwapchainKHR(_SwapchainCreateInfo.oldSwapchain);
@@ -676,6 +684,8 @@ vk::Result FVulkanCore::SwapImage(vk::Semaphore Semaphore)
         switch (Result)
         {
         case vk::Result::eSuboptimalKHR:
+            // 已获取图像并提交 semaphore signal，必须先消费它，不能用同一个 semaphore 再 acquire。
+            return vk::Result::eSuccess;
         case vk::Result::eErrorOutOfDateKHR:
             if ((Result = RecreateSwapchain()) != vk::Result::eSuccess)
             {
@@ -693,6 +703,7 @@ vk::Result FVulkanCore::SwapImage(vk::Semaphore Semaphore)
 
 vk::Result FVulkanCore::PresentImage(const vk::PresentInfoKHR& PresentInfo)
 {
+    if (auto Result = PresentPendingImage(); Result != vk::Result::eSuccess) return Result;
     try
     {
         vk::Result Result = _PresentQueue.presentKHR(PresentInfo);
@@ -735,8 +746,37 @@ vk::Result FVulkanCore::PresentImage(vk::Semaphore Semaphore)
     return PresentImage(PresentInfo);
 }
 
+void FVulkanCore::DeferPresentImage(vk::Semaphore Semaphore)
+{
+    if (_HasPendingPresent) throw std::logic_error("Previous presentation has not been consumed");
+    _PendingPresentSwapchain = _Swapchain;
+    _PendingPresentSemaphore = Semaphore;
+    _PendingPresentImage = _CurrentImageIndex;
+    _HasPendingPresent = true;
+}
+
+vk::Result FVulkanCore::PresentPendingImage() const
+{
+    if (!_HasPendingPresent) return vk::Result::eSuccess;
+    _HasPendingPresent = false;
+    vk::PresentInfoKHR Info(_PendingPresentSemaphore, _PendingPresentSwapchain, _PendingPresentImage);
+    vk::Result Result;
+    try { Result = _PresentQueue.presentKHR(Info); }
+    catch (const vk::SystemError& Error) { Result = static_cast<vk::Result>(Error.code().value()); }
+    if (Result == vk::Result::eSuboptimalKHR || Result == vk::Result::eErrorOutOfDateKHR)
+    {
+        // 可能已经获取了下一张图；在下一次 acquire 前重建，不销毁本帧正在准备的附件。
+        _PresentationInvalid = true;
+        return vk::Result::eSuccess;
+    }
+    if (Result != vk::Result::eSuccess)
+        NpgsCoreError("Failed to present deferred image: {}.", vk::to_string(Result));
+    return Result;
+}
+
 vk::Result FVulkanCore::WaitIdle() const
 {
+    if (auto Result = PresentPendingImage(); Result != vk::Result::eSuccess) return Result;
     try
     {
         _Device.waitIdle();
@@ -1077,6 +1117,7 @@ vk::Result FVulkanCore::CreateSwapchainInternal()
         _SwapchainImageViews.push_back(ImageView);
     }
 
+    _PresentationInvalid = false;
     return vk::Result::eSuccess;
 }
 

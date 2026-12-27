@@ -1,6 +1,12 @@
 #pragma once
 
+namespace Npgs { struct FSceneSnapshotAccess; }
+
 #define GLM_FORCE_DEPTH_ZERO_TO_ONE
+#include <algorithm>
+#include <cmath>
+#include <functional>
+#include <limits>
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 
@@ -17,6 +23,7 @@ constexpr float     kZoom        = 60.0f;
 
 class FCamera
 {
+    friend struct Npgs::FSceneSnapshotAccess;
 public:
     enum class EMovement
     {
@@ -48,23 +55,35 @@ public:
     void ProcessMouseMovement(double OffsetX, double OffsetY);
     void ProcessMouseScroll(double OffsetY);
     void ProcessOrbital(double OffsetX, double OffsetY);
-    void ProcessTimeEvolution(double DeltaTime);
+    void ProcessTimeEvolution(double DeltaTime, float MovementMultiplier = 1.0f);
     void ProcessModeChange();
+    void EnterOrbitMode();
     void ProcessSwayMovement(double OffsetX, double OffsetY);
     void ResetSway();
     void TeleportOrbit(float Yaw, float Pitch);
+    void SetOrbitView(double Distance, float LookYaw, float LookPitch);
     void SetOrientation(const glm::quat& Orientation);
     void SetCameraVector(EVectorType Type, const glm::vec3& NewVector);
     void SetCameraMode(bool bIsOrbiting);
     void SetOrbitMode(bool bAllowCrossRotZenith);
-    void SetTargetOrbitCenter(glm::vec3 Center);
+    void SetTargetOrbitCenter(glm::dvec3 Center);
+    using FSurfaceHeight = std::function<double(const glm::dvec3&)>;
+    void SetOrbitSurface(double Radius, double PolarRatio, const glm::dvec3& Axis, double Clearance,
+        FSurfaceHeight RelativeHeight = {});
     void SetTargetOrbitAxis(glm::vec3 Axis);
+    void SetOrbitDistance(double Distance);
+    void SetMovementSpeed(float Speed);
+    void TranslateFrame(const glm::dvec3& Displacement);
+    void ScaleFrame(double Scale);
     void SetFov(float Fov);
     void SetRotationSmoothCoefficient(float RotationSmoothCoefficient);
     float getRotationSmoothCoefficient();
     float GetFov() const;
+    double GetTargetOrbitDistance() const;
+    const glm::dvec3& GetPrecisePosition() const { return _Position; }
     const glm::quat& GetOrientation() const;
-    const glm::vec3& GetCameraVector(EVectorType Type) const;
+    const glm::quat& GetOrbitOrientation() const;
+    glm::vec3 GetCameraVector(EVectorType Type) const;
     glm::mat4x4 GetViewMatrix() const;
     glm::mat4x4 GetProjectionMatrix(float WindowAspect, float Near) const;
     float GetCameraZoom() const;
@@ -74,10 +93,13 @@ private:
     void ProcessRotation(float Yaw, float Pitch, float Roll);
     void UpdateVectors();
     glm::quat CalculateToAxisRotate();
+    double OrbitSurfaceDistance() const;
+    double DecodeOrbitDistance(double Coordinate) const;
 
 private:
     glm::quat _Orientation;
-    glm::vec3 _Position;
+    glm::quat _OrbitCameraToWorld{1.0f, 0.0f, 0.0f, 0.0f}; // 不含摆头的绕转姿态，极点保留经向。
+    glm::dvec3 _Position;
     glm::vec3 _Front;
     glm::vec3 _Up;
     glm::vec3 _Right;
@@ -93,12 +115,17 @@ private:
 
     glm::vec3 _AxisDir;
     glm::vec3 _ObjectivetAxisDir;
-    glm::vec3 _OrbitalCenter;
-    glm::vec3 _ObjectivetOrbitalCenter;
-    float     _Theta;
+    glm::dvec3 _OrbitalCenter;
+    glm::dvec3 _ObjectivetOrbitalCenter;
+    double    _Theta;
     float     _Phi;
-    float     _DistanceToOrbitalCenter;
-    float     _ObjectivetTargetDistanceToOrbitalCenter;
+    double    _DistanceToOrbitalCenter;
+    double    _ObjectivetTargetDistanceToOrbitalCenter;
+    double    _OrbitSurfaceRadius = 0.0;
+    double    _OrbitSurfacePolarRatio = 1.0;
+    double    _OrbitSurfaceClearance = 0.0;
+    glm::dvec3 _OrbitSurfaceAxis{0.0, 1.0, 0.0};
+    FSurfaceHeight _OrbitSurfaceHeight; // 导航派生数据；输入局部轴方向，输出相对赤道半径的密度坐标高度。
 
     float     _RotationSmoothCoefficient;
     float     _OrbitDistanceRotationSmoothCoefficient;

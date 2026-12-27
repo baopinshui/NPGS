@@ -53,7 +53,7 @@ public:
     // --- API (保持不变) ---
     TechText* SetAnimMode(TechTextAnimMode mode);
     TechText* SetTextAlign(Alignment align) { m_text_align_h = align; return this; }
-    void SetSourceText(const std::string& key_or_text);
+    void SetSourceText(const std::string& key_or_text, bool preserve_effect = false);
     TechText* SetColor(const StyleColor& col) { m_color = col; return this; }
     TechText* SetSizing(TechTextSizingMode mode)
     {

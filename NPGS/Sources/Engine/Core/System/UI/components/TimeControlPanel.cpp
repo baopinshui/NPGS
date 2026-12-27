@@ -5,8 +5,8 @@ _NPGS_BEGIN
 _SYSTEM_BEGIN
 _UI_BEGIN
 
-TimeControlPanel::TimeControlPanel( double* current_time_ptr, double* time_scale_ptr, const std::string& pause_key, const std::string& resume_key, const std::string& reset_key)
-    : m_time_ptr(current_time_ptr), m_scale_ptr(time_scale_ptr), m_pause_key(pause_key), m_resume_key(resume_key)
+TimeControlPanel::TimeControlPanel( double* current_time_ptr, double* time_scale_ptr, const std::string& pause_key, const std::string& resume_key, const std::string& reset_key, bool* paused_ptr)
+    : m_time_ptr(current_time_ptr), m_scale_ptr(time_scale_ptr), m_paused_ptr(paused_ptr), m_pause_key(pause_key), m_resume_key(resume_key)
 {
     if (m_scale_ptr) m_visual_target_scale = *m_scale_ptr;
 
@@ -63,7 +63,12 @@ TimeControlPanel::TimeControlPanel( double* current_time_ptr, double* time_scale
     m_pause_btn->on_click = [this]()
     {
         m_is_paused = !m_is_paused;
-        if (this->m_scale_ptr)
+        if (m_paused_ptr)
+        {
+            *m_paused_ptr = !*m_paused_ptr;
+            m_is_paused = *m_paused_ptr;
+        }
+        else if (this->m_scale_ptr)
         {
             if (m_is_paused) *this->m_scale_ptr = 0.0;
             else *this->m_scale_ptr = m_visual_target_scale;
@@ -71,7 +76,7 @@ TimeControlPanel::TimeControlPanel( double* current_time_ptr, double* time_scale
     };
 
     // [B] 油门滑条
-    m_speed_slider = std::make_shared<ThrottleTechSlider<double>>("", &m_visual_target_scale);
+    m_speed_slider = std::make_shared<ThrottleTechSlider<double>>("", m_paused_ptr ? m_scale_ptr : &m_visual_target_scale);
     m_speed_slider->SetName("speedSlider"); // NAME ADDED
     m_speed_slider->m_width = Length::Fixed(220.0f);
     m_speed_slider->m_height = Length::Fixed(30.0f);
@@ -88,6 +93,7 @@ TimeControlPanel::TimeControlPanel( double* current_time_ptr, double* time_scale
     m_1x_btn->on_click = [this]()
     {
         m_visual_target_scale = 1.0;
+        if (m_paused_ptr && m_scale_ptr) *m_scale_ptr = 1.0;
     };
 
     controls_hbox->AddChild(m_pause_btn);
@@ -158,7 +164,12 @@ void TimeControlPanel::Update(float dt)
     }
 
     // 2. 逻辑同步
-    if (m_scale_ptr)
+    if (m_paused_ptr)
+    {
+        // 世界场景的暂停与播放速度独立保存，与调试窗口共享同一状态。
+        m_is_paused = *m_paused_ptr;
+    }
+    else if (m_scale_ptr)
     {
         if (m_is_paused)
         {

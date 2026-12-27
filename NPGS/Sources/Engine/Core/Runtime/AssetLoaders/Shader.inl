@@ -40,6 +40,17 @@ inline void FShader::WriteDynamicDescriptors(std::uint32_t Set, std::uint32_t Bi
     MarkAllFramesForUpdate();
 }
 
+NPGS_INLINE bool FShader::HasDescriptorBinding(std::uint32_t Set, std::uint32_t Binding) const
+{
+    auto It = _ReflectionInfo.DescriptorSetBindings.find(Set);
+    if (It == _ReflectionInfo.DescriptorSetBindings.end())
+        return false;
+    for (const auto& LayoutBinding : It->second)
+        if (LayoutBinding.binding == Binding)
+            return true;
+    return false;
+}
+
 NPGS_INLINE std::vector<vk::PushConstantRange> FShader::GetPushConstantRanges() const
 {
     return _ReflectionInfo.PushConstants;

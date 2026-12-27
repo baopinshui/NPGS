@@ -8,10 +8,7 @@ _ASSET_BEGIN
 
 std::string GetAssetFullPath(EAssetType Type, const std::string& Filename)
 {
-    std::string RootFolderName = Type == EAssetType::kBinaryShader ? "" : "Assets/";
-#ifdef _RELEASE
-    RootFolderName = std::string("../") + RootFolderName;
-#endif // _RELEASE
+    const std::string RootFolderName = Type == EAssetType::kBinaryShader ? "" : "Assets/";
 
     auto AssetFolderName = [Type]() -> std::string
     {

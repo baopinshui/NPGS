@@ -83,16 +83,17 @@ FCivilizationGenerator& FCivilizationGenerator::operator=(FCivilizationGenerator
     return *this;
 }
 
-void FCivilizationGenerator::GenerateCivilization(const Astro::AStar* Star, float PoyntingVector, Astro::APlanet* Planet)
+void FCivilizationGenerator::GenerateCivilization(const Astro::AStar* Star, float PoyntingVector, Astro::APlanet* Planet,
+                                                 const Astro::FOrbit* Orbit)
 {
-    if (Star->GetAge() < 2.4e9 || !_LifeOccurrenceProbability(_RandomEngine))
+    if (Planet->GetAge() < 2.4e9 || !_LifeOccurrenceProbability(_RandomEngine))
     {
         return;
     }
 
     Planet->SetCivilizationData(std::make_unique<Intelli::FStandard>());
 
-    GenerateLife(Star->GetAge(), PoyntingVector, Planet);
+    GenerateLife(PoyntingVector, Planet, Orbit);
     GenerateCivilizationDetails(Star, PoyntingVector, Planet);
 
 #ifdef DEBUG_OUTPUT
@@ -119,12 +120,13 @@ void FCivilizationGenerator::GenerateCivilization(const Astro::AStar* Star, floa
 #endif // DEBUG_OUTPUT
 }
 
-void FCivilizationGenerator::GenerateLife(double StarAge, float PoyntingVector, Astro::APlanet* Planet)
+void FCivilizationGenerator::GenerateLife(float PoyntingVector, Astro::APlanet* Planet, const Astro::FOrbit* Orbit)
 {
     // 计算生命演化阶段
-    float Random           = 0.5f + _CommonGenerator(_RandomEngine) + 1.5f;
+    const float PhaseSample = _CommonGenerator(_RandomEngine);
+    float Random            = 0.5f + PhaseSample + 1.5f;
     auto  LifePhase        =
-        static_cast<Intelli::FStandard::ELifePhase>(std::min(4, std::max(1, static_cast<int>(Random * StarAge / (5e8)))));
+        static_cast<Intelli::FStandard::ELifePhase>(std::min(4, std::max(1, static_cast<int>(Random * Planet->GetAge() / (5e8)))));
     auto& CivilizationData = Planet->CivilizationData();
 
     // 处理生命成矿机制以及 ASI 大过滤器
@@ -194,8 +196,23 @@ void FCivilizationGenerator::GenerateLife(double StarAge, float PoyntingVector, 
         break;
     }
 
-    if (Planet->GetSpin() > 10 * kDayToSecond) {
-        CommonRandom       = 0.01f + _CommonGenerator(_RandomEngine) * 0.04f;
+    // 同步于恒星的行星具有固定的长期受光面。卫星同步于母行星，仍保留原有的长昼判据。
+    const bool Synchronous = Orbit && Orbit->GetPeriod() > 0.0f && Planet->GetSpin() == Orbit->GetPeriod();
+    const bool LockedToStar = Synchronous && Orbit->GetParent().GetObjectType() == Astro::FOrbit::EObjectType::kStar;
+    if (LockedToStar || Planet->GetSpin() > 10 * kDayToSecond)
+    {
+        float Sample;
+        if (Synchronous)
+        {
+            // 旧同步标记不会消耗长昼抽样，派生独立采样以保持其余天体的生命序列。
+            std::minstd_rand DayRandom(1u + static_cast<std::uint32_t>(PhaseSample * 0x1p24f));
+            Sample = std::generate_canonical<float, 24>(DayRandom);
+        }
+        else
+        {
+            Sample = _CommonGenerator(_RandomEngine);
+        }
+        CommonRandom       = 0.01f + Sample * 0.04f;
         OrganismBiomass   *= CommonRandom;
         OrganismUsedPower *= CommonRandom;
     }

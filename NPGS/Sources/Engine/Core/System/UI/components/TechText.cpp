@@ -109,11 +109,18 @@ TechText* TechText::SetAnimMode(TechTextAnimMode mode)
     return this;
 }
 
-void TechText::SetSourceText(const std::string& new_key_or_text)
+void TechText::SetSourceText(const std::string& new_key_or_text, bool preserve_effect)
 {
     if (m_source_key_or_text == new_key_or_text) return;
 
     m_source_key_or_text = new_key_or_text;
+
+    // 实时读数更新内容，保留正在播放的解码进度。
+    if (preserve_effect)
+    {
+        m_current_display_text = TR(m_source_key_or_text);
+        m_hacker_effect.UpdateText(m_current_display_text);
+    }
 
     // 强制下一帧进行更新检查
     m_local_i18n_version = 0;

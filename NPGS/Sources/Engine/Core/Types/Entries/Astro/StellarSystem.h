@@ -54,7 +54,7 @@ public:
 
     struct FKeplerElements
     {
-        float SemiMajorAxis{};            // 半长轴，单位 AU
+        float SemiMajorAxis{};            // 半长轴，单位 m
         float Eccentricity{};             // 离心率
         float Inclination{};              // 轨道倾角，单位 rad
         float LongitudeOfAscendingNode{}; // 升交点经度，单位 rad

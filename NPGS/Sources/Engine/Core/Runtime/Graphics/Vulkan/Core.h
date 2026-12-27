@@ -55,6 +55,8 @@ public:
     vk::Result SwapImage(vk::Semaphore Semaphore);
     vk::Result PresentImage(const vk::PresentInfoKHR& PresentInfo);
     vk::Result PresentImage(vk::Semaphore Semaphore);
+    void DeferPresentImage(vk::Semaphore Semaphore);
+    vk::Result PresentPendingImage() const;
     vk::Result WaitIdle() const;
 
     const std::vector<const char*>& GetInstanceLayers() const;
@@ -154,6 +156,11 @@ private:
     std::uint32_t                      _PresentQueueFamilyIndex;
     std::uint32_t                      _ComputeQueueFamilyIndex;
     std::uint32_t                      _CurrentImageIndex;
+    std::uint32_t                      _SurfaceMinimumImages = 0;
+    mutable bool                       _HasPendingPresent = false, _PresentationInvalid = false;
+    vk::SwapchainKHR                   _PendingPresentSwapchain;
+    vk::Semaphore                      _PendingPresentSemaphore;
+    std::uint32_t                      _PendingPresentImage = 0;
 
     std::uint32_t                      _ApiVersion;
 };

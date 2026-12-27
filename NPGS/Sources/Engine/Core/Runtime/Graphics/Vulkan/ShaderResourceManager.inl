@@ -38,6 +38,10 @@ inline void FShaderResourceManager::CreateBuffers(const FUniformBufferCreateInfo
         BufferInfo.Fields.emplace(BufferCreateInfo.Fields[Index], std::move(FieldInfo));
     });
 
+    // 普通 UBO 使用结构体实际偏移；内部与尾部对齐填充也属于上传范围。
+    if (BufferCreateInfo.Usage != vk::DescriptorType::eUniformBufferDynamic)
+        BufferInfo.Size = sizeof(StructType);
+
     StructType EmptyData{};
 
     BufferCount = BufferCount ? BufferCount : Config::Graphics::kMaxFrameInFlight;

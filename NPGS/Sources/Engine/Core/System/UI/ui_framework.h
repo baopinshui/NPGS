@@ -275,7 +275,12 @@ public:
     };
     std::vector<Tween> m_tweens;
 
-    virtual ~UIElement() = default;
+    virtual ~UIElement()
+    {
+        auto& ctx = UIContext::Get();
+        if (ctx.m_focused_element == this) ctx.ClearFocus();
+        if (ctx.m_captured_element == this) ctx.ReleaseCapture();
+    }
 
     // --- 核心流程虚函数 ---
 

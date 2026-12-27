@@ -118,18 +118,22 @@ NeuralMenu::NeuralMenu(const std::string& main_button_key1, const std::string& m
     m_page_settings_container->AddChild(scroll_view);
 
     // 滑块的实际父容器
+    auto scroll_contents = std::make_shared<VBox>();
+    scroll_contents->m_width = Length::Stretch();
+    scroll_contents->m_height = Length::Content();
+    scroll_view->AddChild(scroll_contents);
     m_settings_content_box = std::make_shared<VBox>();
     m_settings_content_box->SetName("settingsContent");
     m_settings_content_box->m_width = Length::Stretch();
     m_settings_content_box->m_height = Length::Content();
     m_settings_content_box->m_padding = 10.0f;
-    scroll_view->AddChild(m_settings_content_box);
+    scroll_contents->AddChild(m_settings_content_box);
 
     // [新增] 在设置页面底部添加退出按钮
     // 为了美观，可以在滑块和退出按钮间加个小分割或间距
     auto spacer = std::make_shared<UIElement>();
     spacer->m_height = Length::Fixed(10.0f);
-    m_settings_content_box->AddChild(spacer);
+    scroll_contents->AddChild(spacer);
 
     m_exit_btn = std::make_shared<TechButton>("ui.menu.quit_game", TechButton::Style::Normal);
     m_exit_btn->SetName("exitButton");
@@ -137,7 +141,7 @@ NeuralMenu::NeuralMenu(const std::string& main_button_key1, const std::string& m
     m_exit_btn->m_height = Length::Fixed(30.0f);
     m_exit_btn->m_color_bg = ImVec4(0.3f, 0.0f, 0.0f, 0.5f); // 红色背景警示
     m_exit_btn->m_color_border = ImVec4(1.0f, 0.2f, 0.2f, 0.8f);
-    m_settings_content_box->AddChild(m_exit_btn);
+    scroll_contents->AddChild(m_exit_btn);
 
 
     // === C. 底部区域 ===
@@ -223,11 +227,10 @@ void NeuralMenu::ToggleExpand()
         base->m_visible = true;
         collapsed_btn->m_block_input = false;
 
-        // 默认重置回 Info 页
         m_current_page = Page::Info;
-        page_toggle_btn->SetSourceText(" INFO ");
-        m_page_info_container->m_visible = true;
-        m_page_settings_container->m_visible = false;
+        m_page_info_container->m_visible = m_current_page == Page::Info;
+        m_page_settings_container->m_visible = m_current_page == Page::Settings;
+        page_toggle_btn->SetSourceText(m_current_page == Page::Info ? " INFO " : " CUSTOM ");
 
         bg_view->SetState(m_expanded, true);
         header_title->RestartEffect();

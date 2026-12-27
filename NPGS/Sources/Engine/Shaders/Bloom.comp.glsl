@@ -130,6 +130,8 @@ vec3 GaussBlur(vec2 FragUv, bool bHorizontal)
 
 void main()
 {
+    if (any(greaterThanEqual(gl_GlobalInvocationID.xy, uvec2(iResolution))))
+        return;
     vec2 TexelCoord = gl_GlobalInvocationID.xy;
     vec2 FragUv     = (TexelCoord.xy + 0.5) / iResolution;
     vec4 FragColor  = vec4(1.0);

@@ -235,6 +235,16 @@ NPGS_INLINE vk::Result FVulkanContext::PresentImage(const FVulkanSemaphore& Sema
     return PresentImage(*Semaphore);
 }
 
+NPGS_INLINE void FVulkanContext::DeferPresentImage(vk::Semaphore Semaphore)
+{
+    _VulkanCore->DeferPresentImage(Semaphore);
+}
+
+NPGS_INLINE vk::Result FVulkanContext::PresentPendingImage() const
+{
+    return _VulkanCore->PresentPendingImage();
+}
+
 NPGS_INLINE vk::Result FVulkanContext::WaitIdle() const
 {
     return _VulkanCore->WaitIdle();

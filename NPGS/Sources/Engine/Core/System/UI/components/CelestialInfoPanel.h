@@ -7,6 +7,7 @@
 #include "TechProgressBar.h"
 #include <vector>
 #include <string>
+#include <functional>
 
 _NPGS_BEGIN
 _SYSTEM_BEGIN
@@ -34,6 +35,20 @@ struct InfoPage
 // 完整的数据包
 using CelestialData = std::vector<InfoPage>;
 
+struct InfoSlider
+{
+    std::string label;
+    double minimum;
+    double maximum;
+    std::function<double()> read;
+    std::function<void(double)> write;
+    bool logarithmic = false;
+    bool clamp_input = true;
+    std::vector<std::string> choices;
+};
+
+void AddParameterControl(VBox& parent, const InfoSlider& binding);
+
 // 这是一个容器级组件，负责管理右侧栏的所有子元素和动画逻辑
 class CelestialInfoPanel : public UIElement
 {
@@ -43,9 +58,13 @@ public:
         const std::string& fold_key,
         const std::string& close_key,
         const std::string& progress_label_key,
-        const std::string& coil_label_key
+        const std::string& coil_label_key,
+        bool ShowProgress = true
     );
-    void SetData(const CelestialData& data);
+    void SetData(const CelestialData& data, bool preserve_view = false);
+    void SetSliders(const std::vector<InfoSlider>& sliders);
+    void SetCollapsed(bool Collapsed) { m_is_collapsed = Collapsed; }
+    std::shared_ptr<TechButton> GetReferenceButton() const { return m_reference_btn; }
 
     void SetObjectImage(ImTextureID texture_id, float img_w = 0.0f, float img_h = 0.0f, ImVec4 Col = { 1.0f,1.0f,1.0f,1.0f });
 
@@ -76,13 +95,17 @@ private:
     // 子组件引用 (用于在Update中操作它们)
     std::shared_ptr<TechBorderPanel> m_main_panel;
     std::shared_ptr<TechButton> m_collapsed_btn;
+    std::shared_ptr<TechButton> m_reference_btn;
     // 保存容器指针以便动态修改
     std::shared_ptr<HBox> m_tabs_container;    // 存放 Tab 按钮
     std::shared_ptr<ScrollView> m_scroll_view; // [新增] 保存 ScrollView 引用
     std::shared_ptr<VBox> m_content_vbox;      // 存放滚动内容
+    std::shared_ptr<VBox> m_data_vbox;
+    std::shared_ptr<VBox> m_editor_vbox;
 
     // 数据状态
     CelestialData m_current_data;
+    std::vector<std::shared_ptr<TechText>> m_value_texts;
     int m_current_tab_index = 0;
 
     // 状态

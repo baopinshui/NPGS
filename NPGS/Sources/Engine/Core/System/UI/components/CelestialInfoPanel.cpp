@@ -5,12 +5,83 @@
 #include "TechButton.h"      
 #include "TechProgressBar.h" 
 #include "TechInteractivePanel.h"
+#include "TechSliders.h"
 
 _NPGS_BEGIN
 _SYSTEM_BEGIN
 _UI_BEGIN
 
-CelestialInfoPanel::CelestialInfoPanel(const std::string& fold_key, const std::string& close_key, const std::string& progress_label_key, const std::string& coil_label_key)
+namespace
+{
+class ObjectInfoChoice : public TechButton
+{
+public:
+    ObjectInfoChoice(const InfoSlider& binding, std::size_t option)
+        : TechButton(binding.choices[option], Style::Tab), m_binding(binding), m_option(option)
+    {
+        m_height = Length::Fixed(28.0f);
+        on_click = [this]() { m_binding.write(double(m_option)); };
+    }
+
+    void Update(float dt) override
+    {
+        SetSelected(m_binding.read() == double(m_option));
+        TechButton::Update(dt);
+    }
+
+private:
+    InfoSlider m_binding;
+    std::size_t m_option;
+};
+
+class ObjectInfoSlider : public LinearTechSlider<double>
+{
+public:
+    explicit ObjectInfoSlider(const InfoSlider& binding)
+        : LinearTechSlider<double>("", &m_value, binding.minimum, binding.maximum),
+          m_binding(binding), m_value(binding.read())
+    {
+        max_label_w = 0.0f;
+        value_box_w = 86.0f;
+        padding = 4.0f;
+        m_height = Length::Fixed(28.0f);
+    }
+
+    void Update(float dt) override
+    {
+        if (!m_is_dragging) m_value = m_binding.read();
+        LinearTechSlider<double>::Update(dt);
+    }
+
+    void OnDrag(float position) override
+    {
+        SetValueFromParsedInput(m_binding.logarithmic
+            ? std::exp(std::log(m_min) + double(position) * std::log(m_max / m_min))
+            : m_min + double(position) * (m_max - m_min));
+    }
+
+    float GetNormalizedVisualPos() const override
+    {
+        if (m_binding.logarithmic)
+            return float(std::clamp(std::log(std::clamp(m_value, m_min, m_max) / m_min)
+                / std::log(m_max / m_min), 0.0, 1.0));
+        return LinearTechSlider<double>::GetNormalizedVisualPos();
+    }
+
+    void SetValueFromParsedInput(double value) override
+    {
+        if (!std::isfinite(value)) return;
+        m_binding.write(m_binding.clamp_input ? std::clamp(value, m_min, m_max) : value);
+        m_value = m_binding.read();
+    }
+
+private:
+    InfoSlider m_binding;
+    double m_value;
+};
+}
+
+CelestialInfoPanel::CelestialInfoPanel(const std::string& fold_key, const std::string& close_key, const std::string& progress_label_key, const std::string& coil_label_key, bool ShowProgress)
 {
     m_block_input = false; // 自身作为透明容器不拦截输入
 
@@ -142,6 +213,14 @@ CelestialInfoPanel::CelestialInfoPanel(const std::string& fold_key, const std::s
         m_content_vbox->m_padding = 8.0f;
         m_scroll_view->AddChild(m_content_vbox);
 
+        m_data_vbox = std::make_shared<VBox>();
+        m_data_vbox->m_height = Length::Content();
+        m_content_vbox->AddChild(m_data_vbox);
+        m_editor_vbox = std::make_shared<VBox>();
+        m_editor_vbox->m_height = Length::Content();
+        m_editor_vbox->m_padding = 6.0f;
+        m_content_vbox->AddChild(m_editor_vbox);
+
         // Footer 区域
         auto footer_box = std::make_shared<VBox>(); // 纯布局容器，无需命名
         footer_box->m_width = Length::Stretch();
@@ -153,38 +232,48 @@ CelestialInfoPanel::CelestialInfoPanel(const std::string& fold_key, const std::s
             sep->m_height = Length::Fixed(8.0f);
             footer_box->AddChild(sep);
 
-            auto prog_label = std::make_shared<TechText>(progress_label_key);
-            prog_label->SetName("progressLabel"); // [命名] 进度条的标签，可能与进度条一起显示/隐藏
-            prog_label->m_font = UIContext::Get().m_font_small;
-            prog_label->m_height = Length::Content();
-            footer_box->AddChild(prog_label);
+            if (ShowProgress)
+            {
+                auto prog_label = std::make_shared<TechText>(progress_label_key);
+                prog_label->SetName("progressLabel"); // [命名] 进度条的标签，可能与进度条一起显示/隐藏
+                prog_label->m_font = UIContext::Get().m_font_small;
+                prog_label->m_height = Length::Content();
+                footer_box->AddChild(prog_label);
 
-            auto progress = std::make_shared<TechProgressBar>("");
-            progress->SetName("progressBar"); // [命名] 核心动态数据显示组件
-            progress->m_height = Length::Fixed(6.0f);
-            progress->m_progress = 0.45f;
-            footer_box->AddChild(progress);
+                auto progress = std::make_shared<TechProgressBar>("");
+                progress->SetName("progressBar"); // [命名] 核心动态数据显示组件
+                progress->m_height = Length::Fixed(6.0f);
+                progress->m_progress = 0.45f;
+                footer_box->AddChild(progress);
 
-            auto prog_info = std::make_shared<HBox>(); // 纯布局容器，无需命名
-            prog_info->m_height = Length::Fixed(14.0f);
-            auto t1 = std::make_shared<TechText>(coil_label_key); // 静态标签，可以不命名
-            t1->SetColor(ThemeColorID::TextDisabled);
-            t1->m_font = UIContext::Get().m_font_small;
-            t1->m_width = Length::Fixed(100.0f);
-            auto t2 = std::make_shared<TechText>("45%");
-            t2->SetName("progressPercentage"); // [命名] 显示动态的百分比文本
-            t2->SetColor(ThemeColorID::Text);
-            t2->m_font = UIContext::Get().m_font_small;
-            t2->m_width = Length::Stretch();
-            t2->m_align_h = Alignment::End;
-            prog_info->AddChild(t1);
-            prog_info->AddChild(t2);
-            footer_box->AddChild(prog_info);
+                auto prog_info = std::make_shared<HBox>(); // 纯布局容器，无需命名
+                prog_info->m_height = Length::Fixed(14.0f);
+                auto t1 = std::make_shared<TechText>(coil_label_key); // 静态标签，可以不命名
+                t1->SetColor(ThemeColorID::TextDisabled);
+                t1->m_font = UIContext::Get().m_font_small;
+                t1->m_width = Length::Fixed(100.0f);
+                auto t2 = std::make_shared<TechText>("45%");
+                t2->SetName("progressPercentage"); // [命名] 显示动态的百分比文本
+                t2->SetColor(ThemeColorID::Text);
+                t2->m_font = UIContext::Get().m_font_small;
+                t2->m_width = Length::Stretch();
+                t2->m_align_h = Alignment::End;
+                prog_info->AddChild(t1);
+                prog_info->AddChild(t2);
+                footer_box->AddChild(prog_info);
+            }
 
             auto sep_btn = std::make_shared<TechDivider>(); // 装饰性元素，无需命名
             sep_btn->m_height = Length::Fixed(14.0f);
             sep_btn->m_visual_height = 1.0f;
             footer_box->AddChild(sep_btn);
+
+            m_reference_btn = std::make_shared<TechButton>("作为平动参考", TechButton::Style::Normal);
+            m_reference_btn->SetName("referenceButton");
+            m_reference_btn->m_height = Length::Fixed(32.0f);
+            m_reference_btn->m_width = Length::Stretch();
+            m_reference_btn->m_visible = false;
+            footer_box->AddChild(m_reference_btn);
 
             auto close_btn = std::make_shared<TechButton>(close_key, TechButton::Style::Normal);
             close_btn->SetName("closeButton"); // [命名] 关键交互按钮
@@ -201,14 +290,54 @@ CelestialInfoPanel::CelestialInfoPanel(const std::string& fold_key, const std::s
 }
 
 
-void CelestialInfoPanel::SetData(const CelestialData& data)
+void CelestialInfoPanel::SetData(const CelestialData& data, bool preserve_view)
 {
+    // 同一组字段只更新读数，避免周期刷新重建控件并重播动画。
+    bool same_fields = preserve_view && data.size() == m_current_data.size();
+    for (size_t page = 0; same_fields && page < data.size(); ++page)
+    {
+        const auto& next = data[page];
+        const auto& previous = m_current_data[page];
+        same_fields = next.name == previous.name && next.groups.size() == previous.groups.size();
+        for (size_t group = 0; same_fields && group < next.groups.size(); ++group)
+        {
+            const auto& items = next.groups[group].items;
+            const auto& old_items = previous.groups[group].items;
+            same_fields = items.size() == old_items.size();
+            for (size_t item = 0; same_fields && item < items.size(); ++item)
+                same_fields = items[item].key == old_items[item].key;
+        }
+    }
+    if (same_fields && m_current_tab_index >= 0 && m_current_tab_index < data.size())
+    {
+        size_t index = 0;
+        for (const auto& group : data[m_current_tab_index].groups)
+        {
+            for (const auto& item : group.items)
+            {
+                if (index >= m_value_texts.size()) { same_fields = false; break; }
+                auto& text = m_value_texts[index++];
+                text->SetSourceText(item.value, true);
+                text->SetColor(item.highlight ? ThemeColorID::Accent : ThemeColorID::Text);
+            }
+        }
+        if (same_fields)
+        {
+            m_current_data = data;
+            return;
+        }
+    }
+
+    int previous_tab = m_current_tab_index;
+    float scroll = m_scroll_view->m_scroll_y;
+    float target_scroll = m_scroll_view->m_target_scroll_y;
     // 1. 更新数据模型
     m_current_data = data;
 
     // 重置 Tab 索引 
     m_current_tab_index = 0;
     if (m_current_data.empty()) m_current_tab_index = -1;
+    else if (preserve_view) m_current_tab_index = std::clamp(previous_tab, 0, int(m_current_data.size()) - 1);
 
     // 2. 重建 Tab 按钮
     if (m_tabs_container)
@@ -226,6 +355,12 @@ void CelestialInfoPanel::SetData(const CelestialData& data)
 
     // 3. 刷新选中状态和内容
     SelectTab(m_current_tab_index);
+    if (m_current_tab_index < 0) RefreshContent();
+    if (preserve_view)
+    {
+        m_scroll_view->m_scroll_y = scroll;
+        m_scroll_view->m_target_scroll_y = target_scroll;
+    }
 }
 
 void CelestialInfoPanel::SetObjectImage(ImTextureID texture_id, float img_w, float img_h, ImVec4 Col)
@@ -240,6 +375,28 @@ void CelestialInfoPanel::SetObjectImage(ImTextureID texture_id, float img_w, flo
         }
         m_preview_image->m_visible = (texture_id != 0);
     }
+}
+
+void CelestialInfoPanel::SetSliders(const std::vector<InfoSlider>& sliders)
+{
+    m_editor_vbox->m_children.clear();
+    if (sliders.empty()) return;
+    auto title = std::make_shared<TechText>("修改参数", ThemeColorID::Accent);
+    title->m_height = Length::Content();
+    m_editor_vbox->AddChild(title);
+    for (const auto& binding : sliders) AddParameterControl(*m_editor_vbox, binding);
+}
+
+void AddParameterControl(VBox& parent, const InfoSlider& binding)
+{
+    auto label = std::make_shared<TechText>(binding.label, ThemeColorID::TextDisabled);
+    label->m_height = Length::Content();
+    parent.AddChild(label);
+    if (binding.choices.empty())
+        parent.AddChild(std::make_shared<ObjectInfoSlider>(binding));
+    else
+        for (std::size_t option = 0; option < binding.choices.size(); ++option)
+            parent.AddChild(std::make_shared<ObjectInfoChoice>(binding, option));
 }
 
 void CelestialInfoPanel::SetTitle(const std::string& title, const std::string& subtitle)
@@ -338,8 +495,9 @@ void CelestialInfoPanel::SelectTab(int index)
 
 void CelestialInfoPanel::RefreshContent()
 {
-    if (!m_content_vbox) return;
-    m_content_vbox->m_children.clear();
+    if (!m_data_vbox) return;
+    m_data_vbox->m_children.clear();
+    m_value_texts.clear();
 
     if (m_current_tab_index < 0 || m_current_tab_index >= m_current_data.size()) return;
 
@@ -384,6 +542,7 @@ void CelestialInfoPanel::RefreshContent()
             k->m_font = target_font;
 
             auto v = std::make_shared<TechText>(item.value, ThemeColorID::Text, true);
+            m_value_texts.push_back(v);
             v->m_font = target_font;
             if (item.highlight) v->SetColor(ThemeColorID::Accent);
 
@@ -443,11 +602,11 @@ void CelestialInfoPanel::RefreshContent()
         }
 
         group_hbox->AddChild(content_col);
-        m_content_vbox->AddChild(group_hbox);
+        m_data_vbox->AddChild(group_hbox);
 
         auto pad = std::make_shared<UIElement>();
         pad->m_height = Length::Fixed(12.0f);
-        m_content_vbox->AddChild(pad);
+        m_data_vbox->AddChild(pad);
     }
 }
 

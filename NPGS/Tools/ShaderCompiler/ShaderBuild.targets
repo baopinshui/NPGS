@@ -1,0 +1,16 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <ShaderPython Condition="'$(ShaderPython)' == ''">python</ShaderPython>
+    <ShaderBuildDirectory Condition="'$(ShaderBuildDirectory)' == ''">$(ProjectDir)Tools\ShaderCompiler\build</ShaderBuildDirectory>
+  </PropertyGroup>
+  <Target Name="CompileShaderManifest" BeforeTargets="PrepareForBuild" Condition="'$(SkipShaderBuild)' != 'true'">
+    <Exec Command="&quot;$(ShaderPython)&quot; &quot;$(ProjectDir)Tools\ShaderCompiler\CompileShaders.py&quot; --output &quot;$(ShaderBuildDirectory)&quot;" />
+  </Target>
+  <Target Name="InstallShaderManifest" AfterTargets="Build" Condition="'$(SkipShaderBuild)' != 'true'">
+    <Exec Command="&quot;$(ShaderPython)&quot; &quot;$(ProjectDir)Tools\ShaderCompiler\CompileShaders.py&quot; --output &quot;$(ShaderBuildDirectory)&quot; --install" />
+    <ItemGroup Condition="'$(Configuration)' == 'Package'">
+      <PackageAsset Include="$(ProjectDir)Assets\**\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(PackageAsset)" DestinationFiles="@(PackageAsset->'$(OutDir)Assets\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

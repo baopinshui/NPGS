@@ -367,7 +367,15 @@ FodyWeavers.xsd
 # Built shaders
 *.spv
 NPGS/Assets/Shaders
-NPGS/Tools/ShaderCompiler/ShaderMeta.json
+/NPGS/Tools/*
+!/NPGS/Tools/ShaderCompiler/
+/NPGS/Tools/ShaderCompiler/*
+!/NPGS/Tools/ShaderCompiler/CompileShaders.py
+!/NPGS/Tools/ShaderCompiler/CompileShaders.cfg
+!/NPGS/Tools/ShaderCompiler/FunctionControls.py
+!/NPGS/Tools/ShaderCompiler/OptimizeShaders.cfg
+!/NPGS/Tools/ShaderCompiler/ShaderBuild.targets
+!/NPGS/Tools/ShaderCompiler/ShaderToolchain.py
 
 # Vcpkg 
 NPGS/vcpkg_installed/
@@ -376,42 +384,10 @@ NPGS/vcpkg_installed/
 # Vcpkg manifest mode
 vcpkg-manifest-install.log
 /NPGS/Win64
-/NPGS/Screenshot_Batch_20260523_152304
-/NPGS/Screenshot_Batch_20260523_165310
-/NPGS/Screenshot_Batch_20260524_132046
-/NPGS/Screenshot_Batch_20260526_233604
-/NPGS/厚度0.05x1.5
-/NPGS/Screenshot_Batch_20260527_143450
-/NPGS/Screenshot_Batch_20260603_133616
-/NPGS/Screenshot_Batch_20260603_192303
-/NPGS/Screenshot_Batch_20260603_204820
-/NPGS/Screenshot_Batch_20260603_212925
-/NPGS/Screenshot_Batch_20260603_215925
-/NPGS/Screenshot_Batch_20260603_220920
-/NPGS/Screenshot_Batch_20260603_225324
-/NPGS/Screenshot_Batch_20260603_225633
-/NPGS/Screenshot_Batch_20260603_230205
-/NPGS/Screenshot_Batch_20260603_231534
-/NPGS/Sources/Engine/Shaders/BlackHole_common.glsl.txt
-/NPGS/Screenshot_Batch_20260629_174612
-/NPGS/Screenshot_Batch_20260630_010555
-/NPGS/Screenshot_Batch_20260708_234857
-/NPGS/Screenshot_Batch_20260708_235138
-/NPGS/Screenshot_Batch_20260708_235935
-/NPGS/Screenshot_Batch_20260709_000708
-/NPGS/Screenshot_Batch_20260709_001525
-/NPGS/Screenshot_Batch_20260709_001753
-/NPGS/Screenshot_Batch_20260709_002531
-/NPGS/Screenshot_Batch_20260709_002718
-/NPGS/Screenshot_Batch_20260712_232126
-/NPGS/Screenshot_Batch_20260712_233755
-/NPGS/Screenshot_Batch_20260712_234404
-/NPGS/Screenshot_Batch_20260712_234904
-/NPGS/Screenshot_Batch_20260712_235449
-/NPGS/Screenshot_Batch_20260713_001035
-/NPGS/Screenshot_Batch_20260713_013424
-/NPGS/Screenshot_Batch_20260713_022656
-/NPGS/Screenshot_Batch_20260713_023502
-/NPGS/Screenshot_Batch_20260713_150518
-/NPGS/Screenshot_Batch_20260713_151025
-/NPGS/Screenshot_Batch_20260714_082339
+/NPGS/Cache/
+/NPGS/Snapshots/
+/NPGS/Screenshot_Batch*/
+/NPGS/imgui.ini
+/BlackHoleDemo/vcpkg_installed/
+/BlackHoleDemo/bin/
+/BlackHoleDemo/obj/

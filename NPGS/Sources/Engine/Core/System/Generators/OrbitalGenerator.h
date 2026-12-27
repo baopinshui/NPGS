@@ -60,7 +60,7 @@ public:
     FOrbitalGenerator& operator=(const FOrbitalGenerator& Other);
     FOrbitalGenerator& operator=(FOrbitalGenerator&& Other) noexcept;
 
-    void GenerateOrbitals(Astro::FStellarSystem& System);
+    void GenerateOrbitals(Astro::FStellarSystem& System, bool IncludePlanets = true);
 
 private:
     void GenerateBinaryOrbit(Astro::FStellarSystem& System);
@@ -77,10 +77,11 @@ private:
                               const FPlanetaryDisk& PlanetaryDiskTempData, const Astro::AStar* Star, Astro::APlanet* Planet);
 
     void CalculatePlanetRadius(float MassEarth, Astro::APlanet* Planet);
-    void GenerateSpin(float SemiMajorAxis, const Astro::FOrbit::FOrbitalObject& Parent, Astro::APlanet* Planet);
-    void CalculateTemperature(const Astro::FOrbit::EObjectType ParentType, float PoyntingVector, Astro::APlanet* Planet);
+    void GenerateSpin(Astro::FOrbit& Orbit, Astro::APlanet* Planet, float SequenceAgeYears);
+    void CalculateTemperature(const Astro::FOrbit& Orbit, float PoyntingVector, Astro::APlanet* Planet);
 
-    void GenerateMoons(std::size_t PlanetIndex, float FrostLineAu, const Astro::AStar* Star, float PoyntingVector,
+    void GenerateMoons(std::size_t PlanetIndex, float FrostLineAu, float DiskLifetimeYears,
+                       const Astro::AStar* Star, float PoyntingVector,
                        const std::pair<float, float>& HabitableZoneAu, Astro::FOrbit::FOrbitalDetails& ParentPlanet,
                        std::vector<std::unique_ptr<Astro::FOrbit>>& Orbits,
                        std::vector<std::unique_ptr<Astro::APlanet>>& Planets);
@@ -97,7 +98,7 @@ private:
                         std::vector<std::unique_ptr<Astro::AAsteroidCluster>>& AsteroidClusters);
 
     void GenerateCivilization(const Astro::AStar* Star, float PoyntingVector, const std::pair<float, float>& HabitableZoneAu,
-                              const Astro::FOrbit* Orbit, Astro::APlanet* Planet);
+                              float StellarDistanceAu, const Astro::FOrbit& Orbit, Astro::APlanet* Planet);
 
     void CalculateOrbitalPeriods(std::vector<std::unique_ptr<Astro::FOrbit>>& Orbits);
 

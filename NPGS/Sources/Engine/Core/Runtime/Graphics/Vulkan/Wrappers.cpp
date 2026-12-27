@@ -39,6 +39,68 @@ FGraphicsPipelineCreateInfoPack::FGraphicsPipelineCreateInfoPack()
     GraphicsPipelineCreateInfo.setBasePipelineIndex(-1);
 }
 
+FGraphicsPipelineCreateInfoPack::FGraphicsPipelineCreateInfoPack(const FGraphicsPipelineCreateInfoPack& Other)
+    :
+    GraphicsPipelineCreateInfo(Other.GraphicsPipelineCreateInfo),
+    VertexInputStateCreateInfo(Other.VertexInputStateCreateInfo),
+    InputAssemblyStateCreateInfo(Other.InputAssemblyStateCreateInfo),
+    TessellationStateCreateInfo(Other.TessellationStateCreateInfo),
+    ViewportStateCreateInfo(Other.ViewportStateCreateInfo),
+    RasterizationStateCreateInfo(Other.RasterizationStateCreateInfo),
+    MultisampleStateCreateInfo(Other.MultisampleStateCreateInfo),
+    DepthStencilStateCreateInfo(Other.DepthStencilStateCreateInfo),
+    ColorBlendStateCreateInfo(Other.ColorBlendStateCreateInfo),
+    DynamicStateCreateInfo(Other.DynamicStateCreateInfo),
+
+    ShaderStages(Other.ShaderStages),
+    VertexInputBindings(Other.VertexInputBindings),
+    VertexInputAttributes(Other.VertexInputAttributes),
+    Viewports(Other.Viewports),
+    Scissors(Other.Scissors),
+    ColorBlendAttachmentStates(Other.ColorBlendAttachmentStates),
+    DynamicStates(Other.DynamicStates),
+
+    DynamicViewportCount(Other.DynamicViewportCount),
+    DynamicScissorCount(Other.DynamicScissorCount)
+{
+    LinkToGraphicsPipelineCreateInfo();
+    UpdateAllInfoData();
+}
+
+FGraphicsPipelineCreateInfoPack& FGraphicsPipelineCreateInfoPack::operator=(const FGraphicsPipelineCreateInfoPack& Other)
+{
+    if (this != &Other)
+    {
+        GraphicsPipelineCreateInfo   = Other.GraphicsPipelineCreateInfo;
+
+        VertexInputStateCreateInfo   = Other.VertexInputStateCreateInfo;
+        InputAssemblyStateCreateInfo = Other.InputAssemblyStateCreateInfo;
+        TessellationStateCreateInfo  = Other.TessellationStateCreateInfo;
+        ViewportStateCreateInfo      = Other.ViewportStateCreateInfo;
+        RasterizationStateCreateInfo = Other.RasterizationStateCreateInfo;
+        MultisampleStateCreateInfo   = Other.MultisampleStateCreateInfo;
+        DepthStencilStateCreateInfo  = Other.DepthStencilStateCreateInfo;
+        ColorBlendStateCreateInfo    = Other.ColorBlendStateCreateInfo;
+        DynamicStateCreateInfo       = Other.DynamicStateCreateInfo;
+
+        ShaderStages                 = Other.ShaderStages;
+        VertexInputBindings          = Other.VertexInputBindings;
+        VertexInputAttributes        = Other.VertexInputAttributes;
+        Viewports                    = Other.Viewports;
+        Scissors                     = Other.Scissors;
+        ColorBlendAttachmentStates   = Other.ColorBlendAttachmentStates;
+        DynamicStates                = Other.DynamicStates;
+
+        DynamicViewportCount         = Other.DynamicViewportCount;
+        DynamicScissorCount          = Other.DynamicScissorCount;
+
+        LinkToGraphicsPipelineCreateInfo();
+        UpdateAllInfoData();
+    }
+
+    return *this;
+}
+
 FGraphicsPipelineCreateInfoPack::FGraphicsPipelineCreateInfoPack(FGraphicsPipelineCreateInfoPack&& Other) noexcept
     :
     GraphicsPipelineCreateInfo(std::exchange(Other.GraphicsPipelineCreateInfo, {})),
@@ -514,7 +576,8 @@ FVulkanDeviceMemory::~FVulkanDeviceMemory()
 {
     if (_bHostingVma)
     {
-        if (_bPersistentlyMapped)
+        // 持久映射开关不代表已经调用 vmaMapMemory；纯 GPU 表可能从未映射。
+        if (_bPersistentlyMapped && (_MappedDataMemory != nullptr || _MappedTargetMemory != nullptr))
         {
             vmaUnmapMemory(_Allocator, _Allocation);
         }

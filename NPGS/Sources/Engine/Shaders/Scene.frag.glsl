@@ -32,6 +32,7 @@ layout(set = 0, binding = 1) uniform LightMaterial
 };
 
 layout(set = 1, binding = 0) uniform sampler   iSampler;
+// 漫反射颜色绑定 sRGB 纹理；高光强度图是线性数据。此阶段只输出场景线性亮度。
 layout(set = 1, binding = 1) uniform texture2D iDiffuseTex;
 layout(set = 1, binding = 2) uniform texture2D iSpecularTex;
 layout(set = 1, binding = 3) uniform sampler2D iShadowMap;

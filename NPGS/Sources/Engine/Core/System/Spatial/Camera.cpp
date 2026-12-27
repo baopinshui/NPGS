@@ -1,4 +1,5 @@
 #include "Camera.h"
+#include <algorithm>
 
 #include "Engine/Core/Base/Assert.h"
 
@@ -63,12 +64,12 @@ void FCamera::SetCameraVector(EVectorType Type, const glm::vec3& NewVector)
     }
 }
 
-const glm::vec3& FCamera::GetCameraVector(EVectorType Type) const
+glm::vec3 FCamera::GetCameraVector(EVectorType Type) const
 {
     switch (Type)
     {
     case EVectorType::kPosition:
-        return _Position;
+        return glm::vec3(_Position);
     case EVectorType::kFront:
         return _Front;
     case EVectorType::kUp:
@@ -77,7 +78,7 @@ const glm::vec3& FCamera::GetCameraVector(EVectorType Type) const
         return _Right;
     default:
         NpgsAssert(false, "Invalid vector type");
-        return _Position;
+        return glm::vec3(_Position);
     }
 }
 void FCamera::ProcessKeyboard(EMovement Direction)
@@ -136,19 +137,19 @@ void FCamera::ProcessOrbital(double OffsetX, double OffsetY)
     if (!_bIsOrbiting) return;
 
     _AxisDir = glm::normalize(_AxisDir);
-    _Theta += static_cast<float>(OffsetX);
-    if (_Theta >= 360.0f) { _Theta -= 360.0f; }
-    else if (_Theta < 0.0f) { _Theta += 360.0f; }
+    _Theta=std::fmod(_Theta+OffsetX,360.0);
+    if (_Theta<0.0) _Theta+=360.0;
 
     _Phi += static_cast<float>(OffsetY);
     if (_Phi > 180.0f) { _Phi = 180.f; }
     else if (_Phi < 0.0f) { _Phi = 0.0f; }
 
-    glm::quat ThetaRotate = glm::angleAxis(glm::radians(_Theta), glm::vec3(0.0f, 1.0f, 0.0f));
+    glm::quat ThetaRotate = glm::angleAxis(float(glm::radians(_Theta)), glm::vec3(0.0f, 1.0f, 0.0f));
     glm::quat PhiRotate = glm::angleAxis(glm::radians(_Phi), glm::vec3(1.0f, 0.0f, 0.0f));
     glm::quat ToAxisRotate = CalculateToAxisRotate();
     // 1. 获取基础 Camera-To-World 四元数
     glm::quat Cam2WorldBase = ToAxisRotate * (ThetaRotate * (PhiRotate * glm::angleAxis(glm::radians(-90.0f), glm::vec3(1.0f, 0.0f, 0.0f))));
+    _OrbitCameraToWorld = glm::normalize(Cam2WorldBase);
     // 2. [终极魔法：绝对零滚转的无奇点摆头 - 欧拉角版本]
     // 偏航角绕局部 Y 轴旋转，俯仰角绕局部 X 轴旋转
     // 顺序为 Yaw * Pitch，确保在看左右的同时上下看不会发生奇怪的扭曲
@@ -161,10 +162,10 @@ void FCamera::ProcessOrbital(double OffsetX, double OffsetY)
     _Orientation = glm::conjugate(Cam2WorldFinal);
     UpdateVectors();
     // 5. 相机在世界中的位置严格由 Base 状态决定，确保相机一直在球面轨道上
-    glm::vec3 BaseFront = glm::normalize(Cam2WorldBase * glm::vec3(0.0f, 0.0f, -1.0f));
-    SetCameraVector(FCamera::EVectorType::kPosition, _OrbitalCenter - _DistanceToOrbitalCenter * BaseFront);
+    glm::dvec3 BaseFront = glm::normalize(glm::dquat(_OrbitCameraToWorld) * glm::dvec3(0.0, 0.0, -1.0));
+    _Position = _OrbitalCenter - DecodeOrbitDistance(_DistanceToOrbitalCenter) * BaseFront;
 }
-void FCamera::ProcessTimeEvolution(double DeltaTime)
+void FCamera::ProcessTimeEvolution(double DeltaTime, float MovementMultiplier)
 {
     // ================= 1. 新增：处理键盘轨道输入 =================
     if (_bIsOrbiting)
@@ -208,8 +209,8 @@ void FCamera::ProcessTimeEvolution(double DeltaTime)
         if (glm::length(_InputTranslationVector) > 0.001f)
         {
             glm::vec3 NormalizedDirection = glm::normalize(_InputTranslationVector);
-            float Velocity = static_cast<float>(_Speed * DeltaTime);
-            _Position += NormalizedDirection * Velocity;
+            float Velocity = static_cast<float>(_Speed * MovementMultiplier * DeltaTime);
+            _Position += glm::dvec3(NormalizedDirection) * double(Velocity);
         }
         // ================= 修改和新增部分 =================
         float RollVelocity = 300.0f * 0.25f * static_cast<float>(DeltaTime);
@@ -232,7 +233,7 @@ void FCamera::ProcessTimeEvolution(double DeltaTime)
         {
             _AxisDir = glm::normalize(_AxisDir + (std::min(1.0f, _OrbitAxisChangeSmoothCoefficient * static_cast<float>(DeltaTime)) * 2.0f * asin(glm::length((_ObjectivetAxisDir - _AxisDir)) / 2.0f) * glm::normalize(glm::cross(glm::cross(_AxisDir, (_ObjectivetAxisDir - _AxisDir)), _AxisDir))));
         }
-        _OrbitalCenter += (_ObjectivetOrbitalCenter - _OrbitalCenter) * std::min(1.0f, _OrbitCenterChangeSmoothCoefficient * static_cast<float>(DeltaTime));
+        _OrbitalCenter += (_ObjectivetOrbitalCenter - _OrbitalCenter) * std::min(1.0, _OrbitCenterChangeSmoothCoefficient * DeltaTime);
 
         ProcessOrbital(_Sensitivity * ConsumeX, _Sensitivity * ConsumeY);
     }
@@ -257,19 +258,25 @@ void FCamera::ProcessModeChange()
         }
         else
         {
-            _bIsOrbiting = true;
-            _OrbitalCenter = _Position + _DistanceToOrbitalCenter * _Front;
-            _AxisDir = glm::normalize(_Up - _Front);
-            glm::quat ToAxisRotate = glm::conjugate(CalculateToAxisRotate());
-                glm::mat3 R = glm::mat3_cast(ToAxisRotate * glm::conjugate(_Orientation) *glm::angleAxis(glm::radians(90.0f), glm::vec3(1.0f, 0.0f, 0.0f)));
-                _Theta = glm::degrees(std::atan2(-R[0][2], R[0][0]));
-                _Phi = glm::degrees(std::atan2(-R[2][1], R[1][1]));
-
-                
-                ProcessOrbital(0.0, 0.0);
+            EnterOrbitMode();
         }
     }
 }
+void FCamera::EnterOrbitMode()
+{
+    if (_bIsOrbiting) return;
+    _bIsOrbiting = true;
+    _TimeSinceModeChange = 0.0;
+    _OrbitalCenter = _Position + DecodeOrbitDistance(_DistanceToOrbitalCenter) * glm::dvec3(_Front);
+    _AxisDir = glm::normalize(_Up - _Front);
+    glm::quat ToAxisRotate = glm::conjugate(CalculateToAxisRotate());
+    glm::mat3 R = glm::mat3_cast(ToAxisRotate * glm::conjugate(_Orientation)
+        * glm::angleAxis(glm::radians(90.0f), glm::vec3(1.0f, 0.0f, 0.0f)));
+    _Theta = glm::degrees(std::atan2(-R[0][2], R[0][0]));
+    _Phi = glm::degrees(std::atan2(-R[2][1], R[1][1]));
+    ProcessOrbital(0.0, 0.0);
+}
+
 void FCamera::ProcessSwayMovement(double OffsetX, double OffsetY)
 {
     if (_bIsOrbiting)
@@ -316,6 +323,63 @@ void FCamera::TeleportOrbit(float Yaw, float Pitch)
     _AxisDir = _ObjectivetAxisDir;
 
     ProcessOrbital(0.0, 0.0);
+}
+
+double FCamera::OrbitSurfaceDistance() const
+{
+    if (!(_OrbitSurfaceRadius > 0.0)) return 0.0;
+    auto Direction = glm::normalize(glm::dquat(_OrbitCameraToWorld) * glm::dvec3(0.0, 0.0, 1.0));
+    double Cosine = glm::dot(Direction, _OrbitSurfaceAxis);
+    double Stretch = 1.0 / _OrbitSurfacePolarRatio;
+    double Metric = std::sqrt(1.0 + (Stretch * Stretch - 1.0) * Cosine * Cosine);
+    // 同心椭球的最小欧氏间隙是极轴增量；径向间隙因此处处不少于 Clearance。
+    double Height = _OrbitSurfaceHeight ? _OrbitSurfaceRadius * _OrbitSurfaceHeight(Direction) : 0.0;
+    return (_OrbitSurfaceRadius + Height + _OrbitSurfaceClearance * Stretch) / Metric;
+}
+
+double FCamera::DecodeOrbitDistance(double Coordinate) const
+{
+    return _OrbitSurfaceRadius > 0.0 ? OrbitSurfaceDistance() + std::exp(Coordinate) : Coordinate;
+}
+
+void FCamera::SetOrbitSurface(double Radius, double PolarRatio, const glm::dvec3& Axis, double Clearance,
+    FSurfaceHeight RelativeHeight)
+{
+    auto NormalizedAxis = Radius > 0.0 ? glm::normalize(Axis) : glm::dvec3(0.0, 1.0, 0.0);
+    if (Radius == _OrbitSurfaceRadius && PolarRatio == _OrbitSurfacePolarRatio
+        && Clearance == _OrbitSurfaceClearance && NormalizedAxis == _OrbitSurfaceAxis
+        && !RelativeHeight && !_OrbitSurfaceHeight) return;
+    double Current = DecodeOrbitDistance(_DistanceToOrbitalCenter);
+    double Target = GetTargetOrbitDistance();
+    _OrbitSurfaceRadius = Radius;
+    _OrbitSurfacePolarRatio = PolarRatio;
+    _OrbitSurfaceClearance = Clearance;
+    _OrbitSurfaceAxis = NormalizedAxis;
+    _OrbitSurfaceHeight = std::move(RelativeHeight);
+    double Floor = OrbitSurfaceDistance();
+    _DistanceToOrbitalCenter = Radius > 0.0
+        ? std::log(std::max(Current - Floor, std::numeric_limits<double>::min())) : Current;
+    SetOrbitDistance(Target);
+    if (Radius > 0.0) _OrbitalCenter = _ObjectivetOrbitalCenter;
+}
+
+void FCamera::ScaleFrame(double Scale)
+{
+    _Position *= Scale;
+    _OrbitalCenter *= Scale;
+    _ObjectivetOrbitalCenter *= Scale;
+    if (_OrbitSurfaceRadius > 0.0)
+    {
+        _DistanceToOrbitalCenter += std::log(Scale);
+        _ObjectivetTargetDistanceToOrbitalCenter += std::log(Scale);
+        _OrbitSurfaceRadius *= Scale;
+        _OrbitSurfaceClearance *= Scale;
+    }
+    else
+    {
+        _DistanceToOrbitalCenter *= Scale;
+        _ObjectivetTargetDistanceToOrbitalCenter *= Scale;
+    }
 }
 
 

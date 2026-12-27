@@ -7,6 +7,7 @@
 #include "Engine/Core/Base/Base.h"
 #include "Engine/Core/Types/Entries/Astro/Planet.h"
 #include "Engine/Core/Types/Entries/Astro/Star.h"
+#include "Engine/Core/Types/Entries/Astro/StellarSystem.h"
 #include "Engine/Utils/Random.hpp"
 
 _NPGS_BEGIN
@@ -38,10 +39,11 @@ public:
     FCivilizationGenerator& operator=(const FCivilizationGenerator& Other);
     FCivilizationGenerator& operator=(FCivilizationGenerator&& Other) noexcept;
 
-    void GenerateCivilization(const Astro::AStar* Star, float PoyntingVector, Astro::APlanet* Planet);
+    void GenerateCivilization(const Astro::AStar* Star, float PoyntingVector, Astro::APlanet* Planet,
+                              const Astro::FOrbit* Orbit = nullptr);
 
 private:
-    void GenerateLife(double StarAge, float PoyntingVector, Astro::APlanet* Planet);
+    void GenerateLife(float PoyntingVector, Astro::APlanet* Planet, const Astro::FOrbit* Orbit);
     void GenerateCivilizationDetails(const Astro::AStar* Star, float PoyntingVector, Astro::APlanet* Planet);
 
 private:

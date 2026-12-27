@@ -27,6 +27,7 @@ public:
     HackerTextHelper();
 
     void Start(const std::string& text, float delay = 0.0f);
+    void UpdateText(const std::string& text);
     void Reset();
     void Update(float dt);
 

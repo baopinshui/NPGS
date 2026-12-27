@@ -56,6 +56,14 @@ NPGS_INLINE APlanet& APlanet::SetBalanceTemperature(float BalanceTemperature)
     return *this;
 }
 
+NPGS_INLINE APlanet& APlanet::SetThermalResponse(float BondAlbedo, float EffectiveEmissivity, float ReferenceIrradiance)
+{
+    _ExtraProperties.BondAlbedo = BondAlbedo;
+    _ExtraProperties.EffectiveEmissivity = EffectiveEmissivity;
+    _ExtraProperties.ReferenceIrradiance = ReferenceIrradiance;
+    return *this;
+}
+
 NPGS_INLINE APlanet& APlanet::SetMigration(bool bIsMigrated)
 {
     _ExtraProperties.bIsMigrated = bIsMigrated;

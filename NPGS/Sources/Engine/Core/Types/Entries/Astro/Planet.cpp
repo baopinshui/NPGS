@@ -24,6 +24,9 @@ APlanet::APlanet(const APlanet& Other)
                             : nullptr,
         .Type               = Other._ExtraProperties.Type,
         .BalanceTemperature = Other._ExtraProperties.BalanceTemperature,
+        .BondAlbedo          = Other._ExtraProperties.BondAlbedo,
+        .EffectiveEmissivity = Other._ExtraProperties.EffectiveEmissivity,
+        .ReferenceIrradiance = Other._ExtraProperties.ReferenceIrradiance,
         .bIsMigrated        = Other._ExtraProperties.bIsMigrated
     };
 }
@@ -45,6 +48,9 @@ APlanet& APlanet::operator=(const APlanet& Other)
                                 : nullptr,
             .Type               = Other._ExtraProperties.Type,
             .BalanceTemperature = Other._ExtraProperties.BalanceTemperature,
+            .BondAlbedo          = Other._ExtraProperties.BondAlbedo,
+            .EffectiveEmissivity = Other._ExtraProperties.EffectiveEmissivity,
+            .ReferenceIrradiance = Other._ExtraProperties.ReferenceIrradiance,
             .bIsMigrated        = Other._ExtraProperties.bIsMigrated
         };
     }

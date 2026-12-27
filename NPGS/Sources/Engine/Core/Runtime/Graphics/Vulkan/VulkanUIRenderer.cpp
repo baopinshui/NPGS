@@ -1,4 +1,4 @@
-// VulkanUIRenderer.cpp - 修正字体上传部分
+﻿// VulkanUIRenderer.cpp - 修正字体上传部分
 #include "VulkanUIRenderer.h"
 #include "Engine/Core/System/UI/ui_framework.h"
 #include "Engine/Utils/Logger.h"
@@ -155,6 +155,13 @@ bool FVulkanUIRenderer::Initialize(GLFWwindow* window)
     init_info.ImageCount = _context->GetSwapchainImageCount();
     init_info.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
     init_info.Allocator = nullptr;
+    // 选中对象和数值文字会增加少量顶点；保留容量，避免交互中按字节同步重分配。
+    init_info.MinAllocationSize = 1024 * 1024;
+    _colorFormat = static_cast<VkFormat>(_context->GetSwapchainCreateInfo().imageFormat);
+    init_info.UseDynamicRendering = true;
+    init_info.PipelineRenderingCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    init_info.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
+    init_info.PipelineRenderingCreateInfo.pColorAttachmentFormats = &_colorFormat;
 
     init_info.CheckVkResultFn = [](VkResult err)
     {
@@ -276,6 +283,14 @@ ImTextureID FVulkanUIRenderer::AddTexture(vk::Sampler sampler, vk::ImageView ima
         static_cast<VkImageLayout>(layout)
     );
 }
+void FVulkanUIRenderer::UpdateTexture(ImTextureID texture, vk::Sampler sampler, vk::ImageView imageView, vk::ImageLayout layout)
+{
+    vk::DescriptorImageInfo info(sampler, imageView, layout);
+    vk::WriteDescriptorSet write(vk::DescriptorSet((VkDescriptorSet)texture), 0, 0, 1,
+                                vk::DescriptorType::eCombinedImageSampler, &info);
+    _context->GetDevice().updateDescriptorSets(write, {});
+}
+
 _GRAPHICS_END
 _RUNTIME_END
 _NPGS_END

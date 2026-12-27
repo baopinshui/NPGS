@@ -1,15 +1,43 @@
-#include "GameScreen.h"
+﻿#include "GameScreen.h"
 #include "../ScreenManager.h"
 #include "../../../../../Program/Application.h" // For context types
 #include "Engine/Core/Runtime/AssetLoaders/AssetManager.h"
 #include "Engine/Core/Math/NumericConstants.h"
+#include "Engine/Core/System/Generators/StellarGenerator.h"
 #include "Engine/Utils/TooolfuncForStarMap.h"
 #include "Engine/Core/Runtime/Graphics/Vulkan/ShaderResourceManager.h"
 #include <chrono>
+#include <algorithm>
 
 _NPGS_BEGIN
 _SYSTEM_BEGIN
 _UI_BEGIN
+
+namespace
+{
+class WorldSelectionOverlay : public UIElement
+{
+public:
+    explicit WorldSelectionOverlay(FApplication& Application) : m_application(Application)
+    {
+        m_width = Length::Stretch();
+        m_height = Length::Stretch();
+        m_block_input = false;
+    }
+
+    void HandleMouseEvent(const ImVec2& Position, bool, bool, bool, bool& Handled) override
+    {
+        if (!Handled && !UIContext::Get().m_input_blocked && !ImGui::GetIO().WantCaptureMouse)
+            m_application.RequestWorldTooltip(Position);
+    }
+
+    // 标记在本帧渲染参数更新后统一绘制；此控件只处理悬停。
+    void Draw(ImDrawList*) override {}
+
+private:
+    FApplication& m_application;
+};
+}
 
 GameScreen::GameScreen(AppContext& context)
     : IScreen(context),
@@ -49,9 +77,9 @@ void GameScreen::RegisterUIComponents()
         return std::make_shared<UI::PulsarButton>("", "", " ", "", nullptr, "", false);
     });
 
-    factory.Register("CelestialInfoPanel", []()
+    factory.Register("CelestialInfoPanel", [this]()
     {
-        return std::make_shared<UI::CelestialInfoPanel>("i18ntext.ui.info", "i18ntext.ui.close_panel", "", "");
+        return std::make_shared<UI::CelestialInfoPanel>("i18ntext.ui.info", "i18ntext.ui.close_panel", "", "", !m_context.Application->HasWorldScene());
     });
 
     factory.Register("CinematicInfoPanel_Top", []()
@@ -66,7 +94,7 @@ void GameScreen::RegisterUIComponents()
     factory.Register("TimeControlPanel", [this]()
     {
         // 构造函数需要指针，这里在创建时直接传入真实的指针
-        return std::make_shared<System::UI::TimeControlPanel>(m_context.GameTime, m_context.TimeRate, "i18ntext.ui.time.pause", "i18ntext.ui.time.resume", "i18ntext.ui.time.reset_speed");
+        return std::make_shared<System::UI::TimeControlPanel>(m_context.GameTime, m_context.TimeRate, "i18ntext.ui.time.pause", "i18ntext.ui.time.resume", "i18ntext.ui.time.reset_speed", m_context.TimePaused);
     });
 
     factory.Register("LogPanel", []()
@@ -92,6 +120,21 @@ void GameScreen::OnEnter()
         return;
     }
 
+    if (m_context.Application->HasWorldScene())
+    {
+        auto Overlay = std::make_shared<WorldSelectionOverlay>(*m_context.Application);
+        m_ui_root->AddChild(Overlay);
+        // 标记画在面板之后方，悬停检测也让已有控件优先消费鼠标。
+        std::rotate(m_ui_root->m_children.begin(), m_ui_root->m_children.end() - 1, m_ui_root->m_children.end());
+        if (auto Panel = m_ui_root->FindElementAs<CelestialInfoPanel>("gameScreenRoot.celestialInfoPanel"))
+        {
+            Panel->SetCollapsed(true);
+            Panel->GetReferenceButton()->on_click = [this]() { m_context.Application->UseInspectedWorldReference(); };
+        }
+        m_world_inspection_revision = 0;
+        m_world_info_update_time = -1.0;
+    }
+
     System::I18nManager::Get().RegisterCallback(this, [this]() { this->OnLanguageChanged(); });
     auto& ctx = UIContext::Get();
 
@@ -111,59 +154,10 @@ void GameScreen::OnEnter()
         menu->AddLinear("R", &ctx.m_theme.color_accent.x, 0.0f, 1.0f);
         menu->AddLinear("G", &ctx.m_theme.color_accent.y, 0.0f, 1.0f);
         menu->AddLinear("B", &ctx.m_theme.color_accent.z, 0.0f, 1.0f);
-        menu->AddThrottle("Fov", &cfov);
-        menu->AddLinear("camsmth", &camsmth, 0.0f, 100.0f);
-        menu->AddThrottle("q/m", &qfm,1.0f);
-        menu->AddLinear("DEBUG", &BlackHoleArgs.DEBUG, 0,6);
-        menu->AddLinear("Prepass", &BlackHoleArgs.Prepass, 0, 1);
-		menu->AddLinear("Whitehole", &BlackHoleArgs.Whitehole, 0, 1);
-		menu->AddLinear("InWhichUniverse", &BlackHoleArgs.InWhichUniverse, 0, 2);
-        menu->AddLinear("Grid", &BlackHoleArgs.Grid, -1, 2);
-        menu->AddLinear("EnableHeatHaze", &BlackHoleArgs.EnableHeatHaze, 0, 1);
-        menu->AddLinear("EnableShadowCulling", &BlackHoleArgs.EnableShadowCulling, 0, 1);
-        menu->AddLinear("Mode", &BlackHoleArgs.ObserverMode, -1, 3);
-        menu->AddLinear("Polarization", &BlackHoleArgs.Polarization, 0, 2);
-        menu->AddLinear("UseImageDisk", &BlackHoleArgs.UseImageDisk, 0, 1);
+        menu->AddThrottle("Fov", m_context.CameraFov);
+        menu->AddLinear("camsmth", &m_context.Settings->CameraSmoothing, 0.0f, 100.0f);
+        m_context.Application->PopulateDemoMenu(*menu);
 
-
-        menu->AddThrottle("Quality", &BlackHoleArgs.Quality);
-        menu->AddThrottle("BlackHoleMassSol", &BlackHoleArgs.BlackHoleMassSol,0.1f);
-        menu->AddThrottle("Spin", &BlackHoleArgs.Spin,0.1f);
-        menu->AddThrottle("Q", &g_Q, 0.1);
-        menu->AddThrottle("P", &g_P, 0.1);
-        menu->AddThrottle("Mu", &BlackHoleArgs.Mu);
-        menu->AddThrottle("AccretionRate", &BlackHoleArgs.AccretionRate);
-        menu->AddLinear("BackShiftMax", &BlackHoleArgs.BackShiftMax,1.0f,10000.0f);
-
-        menu->AddThrottle("DensestarsurfaceR", &BlackHoleArgs.DensestarsurfaceR);
-        menu->AddThrottle("DensestarBlackbodyIntensityExponent", &BlackHoleArgs.DensestarBlackbodyIntensityExponent);
-        menu->AddThrottle("DensestarRedShiftColorExponent", &BlackHoleArgs.DensestarRedShiftColorExponent);
-        menu->AddThrottle("DensestarRedShiftIntensityExponent", &BlackHoleArgs.DensestarRedShiftIntensityExponent);
-        menu->AddThrottle("DensestarBrightmut", &BlackHoleArgs.DensestarBrightmut);
-
-        menu->AddThrottle("InterRadiusLy", &BlackHoleArgs.InterRadiusRs);
-        menu->AddThrottle("OuterRadiusLy", &BlackHoleArgs.OuterRadiusRs);
-        menu->AddThrottle("ThinLy", &BlackHoleArgs.ThinRs);
-        menu->AddThrottle("Hopper", &BlackHoleArgs.Hopper, 0.01f);
-        menu->AddThrottle("Brightmut", &BlackHoleArgs.Brightmut);
-        menu->AddThrottle("Darkmut", &BlackHoleArgs.Darkmut);
-        menu->AddThrottle("Reddening", &BlackHoleArgs.Reddening);
-        menu->AddThrottle("Saturation", &BlackHoleArgs.Saturation, 0.1f);
-        menu->AddThrottle("BlackbodyIntensityExponent", &BlackHoleArgs.BlackbodyIntensityExponent);
-        menu->AddThrottle("RedShiftColorExponent", &BlackHoleArgs.RedShiftColorExponent);
-        menu->AddThrottle("RedShiftIntensityExponent", &BlackHoleArgs.RedShiftIntensityExponent);
-        menu->AddThrottle("ImageRotationSpeed", &BlackHoleArgs.ImageRotationSpeed);
-
-        menu->AddLinear("PolarizationAngle", &BlackHoleArgs.PolarizationAngle,0.0f, 6.28318530716f);
-		menu->AddThrottle("HeatHaze", &BlackHoleArgs.HeatHaze);
-		menu->AddThrottle("BackgroundBrightmut", &BlackHoleArgs.BackgroundBrightmut);
-		menu->AddThrottle("PhotonRingBoost", &BlackHoleArgs.PhotonRingBoost);
-		menu->AddThrottle("PhotonRingColorTempBoost", &BlackHoleArgs.PhotonRingColorTempBoost);
-		menu->AddThrottle("BoostRot", &BlackHoleArgs.BoostRot);
-        menu->AddThrottle("JetRedShiftIntensityExponent", &BlackHoleArgs.JetRedShiftIntensityExponent);
-        menu->AddThrottle("JetBrightmut", &BlackHoleArgs.JetBrightmut);
-        menu->AddThrottle("JetSaturation", &BlackHoleArgs.JetSaturation);
-        menu->AddThrottle("JetShiftMax", &BlackHoleArgs.JetShiftMax);
     }
 
     // 连接 PulsarButtons
@@ -422,6 +416,7 @@ void GameScreen::Update(float dt)
         }
     }
 
+    UpdateWorldInfo();
     m_ui_root->Update(dt);
 
     // Update cinematic info panel
@@ -514,9 +509,83 @@ std::string GameScreen::FormatTime(double total_seconds)
     return std::string(buf);
 }
 
+void GameScreen::UpdateWorldInfo()
+{
+    auto* Application = m_context.Application;
+    if (!Application->HasWorldScene()) return;
+    auto* Panel = m_ui_root->FindElementAs<CelestialInfoPanel>("gameScreenRoot.celestialInfoPanel");
+    if (!Panel) return;
+    bool Changed = m_world_inspection_revision != Application->WorldInspectionRevision();
+    if (Changed)
+    {
+        m_world_inspection_revision = Application->WorldInspectionRevision();
+        Panel->SetCollapsed(false);
+    }
+    auto Node = Application->InspectedWorldObject();
+    Panel->GetReferenceButton()->m_visible = Node.has_value() && Application->CanUseWorldReference();
+    if (!Changed && *m_context.RealityTime < m_world_info_update_time + 0.25) return;
+    m_world_info_update_time = *m_context.RealityTime;
+    Panel->SetObjectImage(0);
+    if (!Node)
+    {
+        Panel->SetTitle("未选择天体", "右键单击天体查看信息");
+        Panel->SetData({});
+        Panel->SetSliders({});
+        return;
+    }
+    const char* Type = Node->IsSystem ? "系统质心" : Node->Kind == World::EObjectKind::RedCloud ? "体积云"
+        : Node->Kind == World::EObjectKind::OpaqueSphere ? "普通天体" : "黑洞";
+    Panel->SetTitle(Node->Name, Type);
+    InfoGroup Group;
+    Group.items.push_back({"对象 ID", std::to_string(Node->Id)});
+    Group.items.push_back({"父级 ID", Node->Parent == World::NoObject ? "无" : std::to_string(Node->Parent)});
+    char Value[96];
+    std::snprintf(Value, sizeof(Value), "%.4g m", Node->RadiusMeters);
+    Group.items.push_back({Node->IsSystem ? "系统范围半径" : Node->Kind == World::EObjectKind::SingleBlackHole
+        ? "史瓦西半径" : "半径", Value});
+    std::snprintf(Value, sizeof(Value), "%.4g c", glm::length(Node->Motion.VelocityMetersPerSecond) / World::SpeedOfLight);
+    Group.items.push_back({"世界系速度", Value});
+    InfoPage Page;
+    Page.name = "基本信息";
+    Page.groups.push_back(Group);
+    if (Node->Kind == World::EObjectKind::SingleBlackHole || Node->Kind == World::EObjectKind::BinaryBlackHole)
+    {
+        InfoGroup Note;
+        Note.items.push_back({"材质参数", "仅对该对象的单洞盘与喷流生效"});
+        if (Node->IsSystem || Node->Parent != World::NoObject)
+            Note.items.push_back({"轨道与遗迹", "由初始双洞参数计算"});
+        Page.groups.push_back(Note);
+    }
+    Panel->SetData({Page}, !Changed);
+    if (Changed)
+    {
+        std::vector<InfoSlider> Sliders;
+        for (const auto& Parameter : Application->WorldObjectParameters(Node->Id))
+        {
+            auto Id = Node->Id;
+            auto Key = Parameter.Key;
+            Sliders.push_back({Parameter.Label, Parameter.Minimum, Parameter.Maximum,
+                [Application, Id, Key]() {
+                    for (const auto& Current : Application->WorldObjectParameters(Id))
+                        if (Current.Key == Key) return Current.Value;
+                    return 0.0;
+                },
+                [Application, Id, Key](double Value) { Application->SetWorldObjectParameter(Id, Key, Value); },
+                Parameter.Logarithmic, Parameter.ClampInput, Parameter.Choices});
+        }
+        Panel->SetSliders(Sliders);
+    }
+}
+
 void GameScreen::SimulateStarSelectionAndUpdateUI()
 {
     if (!m_ui_root) return;
+    if (m_context.Application->HasWorldScene())
+    {
+        m_world_info_update_time = -1.0;
+        UpdateWorldInfo();
+        return;
+    }
 
     Npgs::Astro::AStar myStar = Gen.GenerateStar();
     Gen.GenerateStar();

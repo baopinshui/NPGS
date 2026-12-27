@@ -28,6 +28,7 @@ public:
     void Resize(uint32_t width, uint32_t height);
 
     ImTextureID AddTexture(vk::Sampler sampler, vk::ImageView imageView, vk::ImageLayout layout);
+    void UpdateTexture(ImTextureID texture, vk::Sampler sampler, vk::ImageView imageView, vk::ImageLayout layout);
 private:
     void CreateDescriptorPool();
     void CleanupDescriptorPool();
@@ -36,6 +37,7 @@ private:
     bool _initialized = false;
     vk::DescriptorPool _descriptorPool;
     FVulkanContext* _context = nullptr;
+    VkFormat _colorFormat = VK_FORMAT_UNDEFINED;
 };
 
 _GRAPHICS_END

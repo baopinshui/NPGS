@@ -7,6 +7,7 @@
 #include <fstream>
 #include <ios>
 #include <set>
+#include <stdexcept>
 #include <utility>
 
 #include <spirv_cross/spirv_reflect.hpp>
@@ -185,10 +186,10 @@ std::vector<vk::PipelineShaderStageCreateInfo> FShader::CreateShaderStageCreateI
 
 std::vector<vk::DescriptorSetLayout> FShader::GetDescriptorSetLayouts() const
 {
-    std::vector<vk::DescriptorSetLayout> NativeTypeLayouts;
+    std::vector<vk::DescriptorSetLayout> NativeTypeLayouts(_DescriptorSetLayoutsMap.size());
     for (const auto& [Set, Layout] : _DescriptorSetLayoutsMap)
     {
-        NativeTypeLayouts.push_back(*Layout);
+        NativeTypeLayouts[Set] = *Layout;
     }
 
     return NativeTypeLayouts;
@@ -209,6 +210,31 @@ void FShader::InitializeShaders(const std::vector<std::string>& ShaderFiles, con
         _ShaderModules.emplace_back(ShaderInfo.Stage, std::move(ShaderModule));
 
         ReflectShader(ShaderInfo, ResourceInfo);
+    }
+
+    // 同一资源可由多个阶段共同读取；布局中只保留一个 binding，合并阶段可见性。
+    for (auto& [Set, Bindings] : _ReflectionInfo.DescriptorSetBindings)
+    {
+        std::vector<vk::DescriptorSetLayoutBinding> Merged;
+        for (const auto& Binding : Bindings)
+        {
+            auto Existing = std::find_if(Merged.begin(), Merged.end(), [&](const auto& Value)
+            {
+                return Value.binding == Binding.binding;
+            });
+            if (Existing == Merged.end())
+            {
+                Merged.push_back(Binding);
+                continue;
+            }
+            if (Existing->descriptorType != Binding.descriptorType)
+            {
+                throw std::runtime_error("Incompatible descriptor types shared by shader stages");
+            }
+            Existing->stageFlags |= Binding.stageFlags;
+            Existing->descriptorCount = std::max(Existing->descriptorCount, Binding.descriptorCount);
+        }
+        Bindings = std::move(Merged);
     }
 }
 
@@ -261,12 +287,7 @@ void FShader::ReflectShader(const FShaderInfo& ShaderInfo, const FResourceInfo& 
     {
         const auto&   Type        = Reflection->get_type(PushConstant.type_id);
         std::size_t   BufferSize  = Reflection->get_declared_struct_size(Type);
-        std::uint32_t TotalOffset = 0;
-
-        if (_ReflectionInfo.PushConstants.size() > 0)
-        {
-            TotalOffset = _ReflectionInfo.PushConstants.back().offset + _ReflectionInfo.PushConstants.back().size;
-        }
+        std::uint32_t TotalOffset = static_cast<std::uint32_t>(BufferSize);
 
         const auto& PushConstantNames = ResourceInfo.PushConstantInfos.at(ShaderInfo.Stage);
         for (std::uint32_t i = 0; i != Type.member_types.size(); ++i)
@@ -275,6 +296,7 @@ void FShader::ReflectShader(const FShaderInfo& ShaderInfo, const FResourceInfo& 
             std::uint32_t      MemberOffset = Reflection->get_member_decoration(Type.self, i, spv::DecorationOffset);
             const auto&        MemberType   = Reflection->get_type(Type.member_types[i]);
 
+            TotalOffset = std::min(TotalOffset, MemberOffset);
             _PushConstantOffsetsMap[MemberName] = MemberOffset;
             NpgsCoreTrace("  Member \"{}\" at offset={}", MemberName, MemberOffset);
         }
@@ -338,6 +360,8 @@ void FShader::ReflectShader(const FShaderInfo& ShaderInfo, const FResourceInfo& 
             .setDescriptorType(bIsDynamic ? vk::DescriptorType::eStorageBufferDynamic : vk::DescriptorType::eStorageBuffer)
             .setDescriptorCount(ArraySize)
             .setStageFlags(ShaderInfo.Stage);
+
+        _ReflectionInfo.DescriptorSetBindings[Set].push_back(LayoutBinding);
     }
 
     for (const auto& CombinedSampler : Resources->sampled_images)
@@ -501,12 +525,17 @@ void FShader::CreateDescriptors()
         return;
     }
 
+    std::uint32_t SetCount = 0;
     for (const auto& [Set, Bindings] : _ReflectionInfo.DescriptorSetBindings)
+        SetCount = std::max(SetCount, Set + 1);
+    // Vulkan 用数组下标解释 set；缺号保留空布局，不能由哈希表顺序决定。
+    for (std::uint32_t Set = 0; Set < SetCount; ++Set)
     {
-        vk::DescriptorSetLayoutCreateInfo LayoutCreateInfo({}, Bindings);
+        vk::DescriptorSetLayoutCreateInfo LayoutCreateInfo;
+        if (auto It = _ReflectionInfo.DescriptorSetBindings.find(Set); It != _ReflectionInfo.DescriptorSetBindings.end())
+            LayoutCreateInfo.setBindings(It->second);
         _DescriptorSetLayoutsMap.emplace(Set, LayoutCreateInfo);
-
-        NpgsCoreTrace("Created descriptor set layout for set {} with {} bindings", Set, Bindings.size());
+        NpgsCoreTrace("Created descriptor set layout for set {} with {} bindings", Set, LayoutCreateInfo.bindingCount);
     }
 
     std::vector<vk::DescriptorPoolSize> PoolSizes;
@@ -521,17 +550,17 @@ void FShader::CreateDescriptors()
 
             if (it != PoolSizes.end())
             {
-                it->descriptorCount += Config::Graphics::kMaxFrameInFlight;
+                it->descriptorCount += Binding.descriptorCount * Config::Graphics::kMaxFrameInFlight;
             }
             else
             {
-                PoolSizes.emplace_back(Binding.descriptorType, Config::Graphics::kMaxFrameInFlight);
+                PoolSizes.emplace_back(Binding.descriptorType, Binding.descriptorCount * Config::Graphics::kMaxFrameInFlight);
             }
         }
     }
 
     std::uint32_t MaxSets =
-        static_cast<std::uint32_t>(_ReflectionInfo.DescriptorSetBindings.size() * Config::Graphics::kMaxFrameInFlight);
+        static_cast<std::uint32_t>(_DescriptorSetLayoutsMap.size() * Config::Graphics::kMaxFrameInFlight);
 
     vk::DescriptorPoolCreateInfo PoolCreateInfo({}, MaxSets, PoolSizes);
     _DescriptorPool = std::make_unique<Graphics::FVulkanDescriptorPool>(PoolCreateInfo);
@@ -554,13 +583,13 @@ void FShader::UpdateDescriptorSets(std::uint32_t FrameIndex)
         return;
     }
 
-    _DescriptorSets[FrameIndex].clear();
+    _DescriptorSets[FrameIndex].resize(_DescriptorSetLayoutsMap.size());
 
     for (const auto& [Set, DescriptorSets] : _DescriptorSetsMap)
     {
         if (FrameIndex < DescriptorSets.size())
         {
-            _DescriptorSets[FrameIndex].push_back(*DescriptorSets[FrameIndex]);
+            _DescriptorSets[FrameIndex][Set] = *DescriptorSets[FrameIndex];
         }
     }
 

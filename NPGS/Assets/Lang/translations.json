@@ -47,6 +47,26 @@
       }
     },
     "ui": {
+      "demo_method": {
+        "en": "0 Hamilton\n1 Separated",
+        "zh": "0 哈密顿\n1 分离变量"
+      },
+      "demo_electric": {
+        "en": "Electric Q/M",
+        "zh": "电荷 Q/M"
+      },
+      "demo_magnetic": {
+        "en": "Magnetic P/M",
+        "zh": "磁荷 P/M"
+      },
+      "demo_imaginary": {
+        "en": "iQ, iP, iq",
+        "zh": "虚荷 iQ, iP, iq"
+      },
+      "demo_camera_charge": {
+        "en": "Camera q/m",
+        "zh": "相机 q/m"
+      },
       "manage": {
         "en": "MANAGE",
         "zh": "管理"

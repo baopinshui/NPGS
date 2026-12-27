@@ -47,6 +47,9 @@ public:
         std::unique_ptr<Intelli::FStandard> CivilizationData;  // 文明数据
         EPlanetType  Type{ EPlanetType::kRocky };              // 行星类型
         float        BalanceTemperature{};                     // 平衡温度，单位 K
+        float        BondAlbedo{};                            // 温度模型使用的全谱球面反照率
+        float        EffectiveEmissivity{};                   // 含生成器温室模型的有效热发射率
+        float        ReferenceIrradiance{};                   // 生成时接收的辐照度，单位 W/m²
         bool         bIsMigrated{ false };                     // 是否为迁移行星
     };
 
@@ -76,6 +79,7 @@ public:
     APlanet& SetCrustMineralMass(const boost::multiprecision::uint128_t& CrustMineralMass);
     APlanet& SetCivilizationData(std::unique_ptr<Intelli::FStandard>&& CivilizationData);
     APlanet& SetBalanceTemperature(float BalanceTemperature);
+    APlanet& SetThermalResponse(float BondAlbedo, float EffectiveEmissivity, float ReferenceIrradiance);
     APlanet& SetMigration(bool bIsMigrated);
     APlanet& SetPlanetType(EPlanetType Type);
 

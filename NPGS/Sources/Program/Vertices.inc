@@ -109,7 +109,12 @@ std::vector<FQuadOnlyVertex> QuadOnlyVertices
 
     { { -1.0f,  1.0f } },
     { {  1.0f, -1.0f } },
-    { {  1.0f,  1.0f } }
+    { {  1.0f,  1.0f } },
+
+    // 世界光路全屏三角形；不在画面内部产生影响屏幕导数的拼接边。
+    { { -1.0f, -1.0f } },
+    { {  3.0f, -1.0f } },
+    { { -1.0f,  3.0f } }
 };
 
 std::vector<glm::vec3> CubePositions

@@ -657,7 +657,7 @@ void FTextureBase::CopyBlitGenerateTexture(vk::Buffer SrcBuffer, vk::Extent3D Ex
     CommandBuffer.Begin(vk::CommandBufferUsageFlagBits::eOneTimeSubmit);
 
     vk::ImageSubresourceLayers Subresource(vk::ImageAspectFlagBits::eColor, 0, 0, ArrayLayers);
-    vk::Extent3D Extent3D = { Extent.width, Extent.height, 1 };
+    vk::Extent3D Extent3D = Extent;
 
     vk::BufferImageCopy BufferImageCopy = vk::BufferImageCopy()
         .setImageSubresource(Subresource)
@@ -861,6 +861,19 @@ void FTexture2D::CreateTexture(const std::byte* Source, vk::Extent2D Extent, vk:
                           vk::Extent3D(_ImageExtent.width, _ImageExtent.height, 1), Flags, 1, bGenerateMipmaps);
 
     _StagingBufferPool->ReleaseBuffer(StagingBuffer);
+}
+
+FTexture3D::FTexture3D(const std::byte* Source, vk::Extent3D Extent, vk::Format Format)
+    : FTextureBase(nullptr, nullptr)
+{
+    vk::DeviceSize Size = vk::DeviceSize(Extent.width) * Extent.height * Extent.depth *
+                          Graphics::GetFormatInfo(Format).PixelSize;
+    auto* Pool = Graphics::FStagingBufferPool::GetInstance();
+    auto* Staging = Pool->AcquireBuffer(Size, nullptr);
+    Staging->SubmitBufferData(0, 0, Size, Source);
+    CreateTextureInternal(Staging, Format, Format, vk::ImageType::e3D, vk::ImageViewType::e3D,
+                          Extent, {}, 1, false);
+    Pool->ReleaseBuffer(Staging);
 }
 
 FTextureCube::FTextureCube(const std::string& Filename, vk::Format InitialFormat, vk::Format FinalFormat,

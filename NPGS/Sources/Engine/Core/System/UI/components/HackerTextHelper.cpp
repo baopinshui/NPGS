@@ -24,6 +24,13 @@ void HackerTextHelper::Start(const std::string& text, float delay)
     RegenerateScrambleMask();
 }
 
+void HackerTextHelper::UpdateText(const std::string& text)
+{
+    m_target_text = text;
+    if (m_active) RegenerateScrambleMask();
+    else m_display_text = text;
+}
+
 void HackerTextHelper::Update(float dt)
 {
     if (!m_active) return;

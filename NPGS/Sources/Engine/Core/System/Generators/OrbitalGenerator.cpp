@@ -1,12 +1,15 @@
 #include "OrbitalGenerator.h"
 
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <cstdint>
 #include <algorithm>
 #include <limits>
+#include <numbers>
 #include <print>
 #include <ranges>
+#include <stdexcept>
 #include <utility>
 
 #include <boost/multiprecision/cpp_int.hpp>
@@ -18,7 +21,9 @@
 #include "Engine/Core/Types/Properties/StellarClass.h"
 #include "Engine/Utils/Utils.h"
 
+#ifdef NPGS_GENERATOR_DIAGNOSTICS
 #define DEBUG_OUTPUT
+#endif
 
 _NPGS_BEGIN
 _SYSTEM_BEGIN
@@ -55,6 +60,26 @@ namespace
         }
 
         return Luminosity;
+    }
+
+    double OrbitalParentMass(const Astro::FOrbit& Orbit)
+    {
+        const auto& Parent = Orbit.GetParent();
+        if (const auto* Star = Parent.GetObject<Astro::AStar>())
+        {
+            return Star->GetMass();
+        }
+        if (const auto* Planet = Parent.GetObject<Astro::APlanet>())
+        {
+            return Planet->GetMassDigital<double>();
+        }
+        throw std::invalid_argument("Planetary orbit requires a star or planet as parent");
+    }
+
+    float OrbitalPeriodSeconds(double SemiMajorAxis, double TotalMass)
+    {
+        return static_cast<float>(2.0 * std::numbers::pi * SemiMajorAxis *
+                                  std::sqrt(SemiMajorAxis / (kGravityConstant * TotalMass)));
     }
 
     std::unique_ptr<Astro::AAsteroidCluster> PlanetToAsteroidCluster(const Astro::APlanet* Planet)
@@ -222,7 +247,7 @@ FOrbitalGenerator& FOrbitalGenerator::operator=(FOrbitalGenerator&& Other) noexc
     return *this;
 }
 
-void FOrbitalGenerator::GenerateOrbitals(Astro::FStellarSystem& System)
+void FOrbitalGenerator::GenerateOrbitals(Astro::FStellarSystem& System, bool IncludePlanets)
 {
     if (System.StarsData().size() == 2)
     {
@@ -319,7 +344,7 @@ void FOrbitalGenerator::GenerateOrbitals(Astro::FStellarSystem& System)
 
     for (std::size_t i = 0; i != System.StarsData().size(); ++i)
     {
-        if (System.StarsData()[i]->GetHasPlanets())
+        if (IncludePlanets && System.StarsData()[i]->GetHasPlanets())
         {
             GeneratePlanets(i, System.OrbitsData()[i]->ObjectsData().front(), System);
         }
@@ -432,15 +457,10 @@ void FOrbitalGenerator::GenerateBinaryOrbit(Astro::FStellarSystem& System)
 
     Random = _CommonGenerator(_RandomEngine) * 2 * Math::kPi;
     float InitialTrueAnomaly1 = Random;
-    float InitialTrueAnomaly2 = 0.0f;
-    if (InitialTrueAnomaly1 >= Math::kPi)
-    {
-        InitialTrueAnomaly2 = InitialTrueAnomaly1 - Math::kPi;
-    }
-    else
-    {
-        InitialTrueAnomaly2 = InitialTrueAnomaly1 + Math::kPi;
-    }
+    // 两成员的近心方向已反向；共用相对于各自近心点的相位。
+    float InitialTrueAnomaly2 = InitialTrueAnomaly1;
+    OrbitData[1].SetInclination(OrbitData[0].GetInclination());
+    OrbitData[1].SetLongitudeOfAscendingNode(OrbitData[0].GetLongitudeOfAscendingNode());
 
     auto Orbit1 = std::make_unique<Astro::FOrbit>(OrbitData[0]);
     auto Orbit2 = std::make_unique<Astro::FOrbit>(OrbitData[1]);
@@ -697,11 +717,13 @@ void FOrbitalGenerator::GeneratePlanets(std::size_t StarIndex, Astro::FOrbit::FO
     std::println("");
 #endif // DEBUG_OUTPUT
 
-    // 计算原行星盘年龄
-    float DiskAge = 8.15e6f + 8.3e5f * StarInitialMassSol - 33854 *
-                    std::pow(StarInitialMassSol, 2.0f) - 5.031e6f * std::log(StarInitialMassSol);
+    // 原生行星以原行星盘消散为形成历元。遗迹的负 Lifetime 记录前身寿命，Age 只计遗迹阶段。
+    const float DiskLifetimeYears = 8.15e6f + 8.3e5f * StarInitialMassSol - 33854 *
+                                    std::pow(StarInitialMassSol, 2.0f) - 5.031e6f * std::log(StarInitialMassSol);
+    const double SystemAgeYears = Star->GetAge() - std::min(0.0, Star->GetLifetime());
+    const double PlanetAgeYears = SystemAgeYears - DiskLifetimeYears;
 
-    if (std::to_underlying(Star->GetEvolutionPhase()) <= 9 && DiskAge >= Star->GetAge())
+    if (std::to_underlying(Star->GetEvolutionPhase()) <= 9 && PlanetAgeYears <= 0.0)
     {
         for (auto& Planet : Planets)
         {
@@ -768,6 +790,22 @@ void FOrbitalGenerator::GeneratePlanets(std::size_t StarIndex, Astro::FOrbit::FO
                 --PlanetCount;
             }
         }
+    };
+
+    // 平衡温度只计恒星光球。黑洞没有光球，吸积盘辐射独立处理。
+    auto PhotosphericLuminosity = [](const Astro::AStar& Source)
+    {
+        return Source.GetStellarClass().GetStellarType() == Astro::FStellarClass::EStellarType::kBlackHole
+            ? 0.0f : static_cast<float>(Source.GetLuminosity());
+    };
+    const float HostLuminosity = PhotosphericLuminosity(*Star);
+    const auto CompanionFlux = System.StarsData().size() > 1
+        ? PhotosphericLuminosity(*System.StarsData()[1 - StarIndex]) /
+          (4 * Math::kPi * std::pow(BinarySemiMajorAxis, 2.0f))
+        : 0.0f;
+    auto Irradiance = [HostLuminosity, CompanionFlux](float SemiMajorAxis)
+    {
+        return HostLuminosity / (4 * Math::kPi * std::pow(SemiMajorAxis, 2.0f)) + CompanionFlux;
     };
 
     StellarType = Star->GetStellarClass().GetStellarType();
@@ -974,17 +1012,14 @@ void FOrbitalGenerator::GeneratePlanets(std::size_t StarIndex, Astro::FOrbit::FO
 
         for (std::size_t i = 0; i < PlanetCount; ++i)
         {
-            Planets[i]->SetAge(DiskAge);
-        }
-
-        for (std::size_t i = 0; i < PlanetCount; ++i)
-        {
+            Planets[i]->SetAge(PlanetAgeYears);
             float PlanetMassEarth = 0.0f;
             auto  PlanetType      = Planets[i]->GetPlanetType();
 
             switch (PlanetType)
             {
             case Astro::APlanet::EPlanetType::kRocky:
+            case Astro::APlanet::EPlanetType::kChthonian:
             case Astro::APlanet::EPlanetType::kIcePlanet:
             case Astro::APlanet::EPlanetType::kOceanic:
             case Astro::APlanet::EPlanetType::kGasGiant:
@@ -1003,22 +1038,8 @@ void FOrbitalGenerator::GeneratePlanets(std::size_t StarIndex, Astro::FOrbit::FO
                 break;
             }
 
-            PlanetType           = Planets[i]->GetPlanetType();
-            float PoyntingVector = 0.0f;
-
-            if (System.StarsData().size() > 1)
-            {
-                const Astro::AStar* Current  = System.StarsData()[StarIndex].get();
-                const Astro::AStar* TheOther = System.StarsData()[1 - StarIndex].get();
-                PoyntingVector =
-                    static_cast<float>(Current->GetLuminosity())  / (4 * Math::kPi * std::pow(Orbits[i]->GetSemiMajorAxis(), 2.0f)) +
-                    static_cast<float>(TheOther->GetLuminosity()) / (4 * Math::kPi * std::pow(BinarySemiMajorAxis, 2.0f));
-            }
-            else
-            {
-                PoyntingVector =
-                    static_cast<float>(Star->GetLuminosity()) / (4 * Math::kPi * std::pow(Orbits[i]->GetSemiMajorAxis(), 2.0f));
-            }
+            PlanetType = Planets[i]->GetPlanetType();
+            const float PoyntingVector = Irradiance(Orbits[i]->GetSemiMajorAxis());
 
 #ifdef DEBUG_OUTPUT
             std::println("Planet {} poynting vector: {} W/m^2", i + 1, PoyntingVector);
@@ -1055,9 +1076,8 @@ void FOrbitalGenerator::GeneratePlanets(std::size_t StarIndex, Astro::FOrbit::FO
                 Planets[i]->SetPlanetType(Astro::APlanet::EPlanetType::kIcePlanet);
             }
 
-            // 计算自转周期和扁率
-            Astro::FOrbit::FOrbitalDetails Parent(Star, Astro::FOrbit::EObjectType::kStar, Orbits[i].get());
-            GenerateSpin(Orbits[i]->GetSemiMajorAxis(), Parent.GetOrbitalObject(), Planets[i].get());
+            // 计算自转周期，扁率在最终质量确定后计算
+            GenerateSpin(*Orbits[i], Planets[i].get(), static_cast<float>(Star->GetAge()));
 
             // 计算类地行星、次生大气层和地壳矿脉
             if (Star->GetStellarClass().GetStellarType() == Astro::FStellarClass::EStellarType::kNormalStar)
@@ -1066,7 +1086,7 @@ void FOrbitalGenerator::GeneratePlanets(std::size_t StarIndex, Astro::FOrbit::FO
             }
 
             // 计算平衡温度
-            CalculateTemperature(Astro::FOrbit::EObjectType::kStar, PoyntingVector, Planets[i].get());
+            CalculateTemperature(*Orbits[i], PoyntingVector, Planets[i].get());
             float BalanceTemperature = Planets[i]->GetBalanceTemperature();
             // 判断有没有被烧似
             if (((PlanetType != Astro::APlanet::EPlanetType::kRockyAsteroidCluster &&
@@ -1084,8 +1104,9 @@ void FOrbitalGenerator::GeneratePlanets(std::size_t StarIndex, Astro::FOrbit::FO
             }
 
             // 生成卫星和行星环
-            Astro::FOrbit::FOrbitalDetails Planet(Planets[i].get(), Astro::FOrbit::EObjectType::kPlanet, Orbits[i].get());
-            GenerateMoons(i, FrostLineAu, Star, PoyntingVector, HabitableZoneAu, Planet, Orbits, Planets);
+            Astro::FOrbit::FOrbitalDetails Planet(Planets[i].get(), Astro::FOrbit::EObjectType::kPlanet,
+                Orbits[i].get(), Orbits[i]->GetTrueAnomaly());
+            GenerateMoons(i, FrostLineAu, DiskLifetimeYears, Star, PoyntingVector, HabitableZoneAu, Planet, Orbits, Planets);
 
             if (PlanetType != Astro::APlanet::EPlanetType::kRockyAsteroidCluster    &&
                 PlanetType != Astro::APlanet::EPlanetType::kRockyIceAsteroidCluster &&
@@ -1098,7 +1119,8 @@ void FOrbitalGenerator::GeneratePlanets(std::size_t StarIndex, Astro::FOrbit::FO
             PlanetType = Planets[i]->GetPlanetType();
             if (PlanetType == Astro::APlanet::EPlanetType::kTerra)
             {
-                GenerateCivilization(Star, PoyntingVector, HabitableZoneAu, Orbits[i].get(), Planets[i].get());
+                GenerateCivilization(Star, PoyntingVector, HabitableZoneAu, Orbits[i]->GetSemiMajorAxis() / kAuToMeter,
+                                     *Orbits[i], Planets[i].get());
             }
 
             Orbits[i]->ObjectsData().push_back(Planet);
@@ -1163,24 +1185,19 @@ void FOrbitalGenerator::GeneratePlanets(std::size_t StarIndex, Astro::FOrbit::FO
 
         for (std::size_t i = 0; i < PlanetCount; ++i)
         {
+            // 双白矮星并合后形成的次生盘，以并合为起点。
             Planets[i]->SetAge(Star->GetAge());
-        }
-
-        for (std::size_t i = 0; i < PlanetCount; ++i)
-        {
 #ifdef DEBUG_OUTPUT
             float PlanetMassEarth = Planets[i]->GetMassDigital<float>() / kEarthMass;
             std::println("Final system: planet {} semi-major axis: {} AU, mass: {} earth, radius: {} earth, type: {}",
                          i + 1, Orbits[i]->GetSemiMajorAxis() / kAuToMeter, PlanetMassEarth, Planets[i]->GetRadius() / kEarthRadius, std::to_underlying(Planets[i]->GetPlanetType()));
 #endif // DEBUG_OUTPUT
-            CalculatePlanetRadius(CoreMassesSol[i] * kSolarMassToEarth, Planets[i].get());
+            CalculatePlanetRadius(CalculatePlanetMassByIndex(i), Planets[i].get());
 
-            Astro::FOrbit::FOrbitalDetails Parent(Star, Astro::FOrbit::EObjectType::kStar, Orbits[i].get());
-            GenerateSpin(Orbits[i]->GetSemiMajorAxis(), Parent.GetOrbitalObject(), Planets[i].get());
+            GenerateSpin(*Orbits[i], Planets[i].get(), static_cast<float>(Star->GetAge()));
 
-            float PoyntingVector = static_cast<float>(Star->GetLuminosity()) /
-                (4 * Math::kPi * std::pow(Orbits[i]->GetSemiMajorAxis(), 2.0f));
-            CalculateTemperature(Astro::FOrbit::EObjectType::kStar, PoyntingVector, Planets[i].get());
+            const float PoyntingVector = Irradiance(Orbits[i]->GetSemiMajorAxis());
+            CalculateTemperature(*Orbits[i], PoyntingVector, Planets[i].get());
             float BalanceTemperature = Planets[i]->GetBalanceTemperature();
             // 判断有没有被烧似
             auto PlanetType = Planets[i]->GetPlanetType();
@@ -1198,8 +1215,10 @@ void FOrbitalGenerator::GeneratePlanets(std::size_t StarIndex, Astro::FOrbit::FO
                 continue;
             }
 
-            Astro::FOrbit::FOrbitalDetails Planet(Planets[i].get(), Astro::FOrbit::EObjectType::kPlanet, Orbits[i].get());
-            GenerateMoons(i, std::numeric_limits<float>::infinity(), Star, PoyntingVector, {}, Planet, Orbits, Planets);
+            Astro::FOrbit::FOrbitalDetails Planet(Planets[i].get(), Astro::FOrbit::EObjectType::kPlanet,
+                Orbits[i].get(), Orbits[i]->GetTrueAnomaly());
+            GenerateMoons(i, std::numeric_limits<float>::infinity(), DiskLifetimeYears, Star, PoyntingVector,
+                          {}, Planet, Orbits, Planets);
 
             if (PlanetType != Astro::APlanet::EPlanetType::kRockyAsteroidCluster    &&
                 PlanetType != Astro::APlanet::EPlanetType::kRockyIceAsteroidCluster &&
@@ -1336,7 +1355,8 @@ void FOrbitalGenerator::GenerateOrbitElements(Astro::FOrbit& Orbit)
 
     if (!Orbit.GetInclination())
     {
-        Orbit.SetInclination(_CommonGenerator(_RandomEngine) * 4.0f - 2.0f);
+        // 默认倾角为 ±2°，轨道根数仍以弧度存储。
+        Orbit.SetInclination((_CommonGenerator(_RandomEngine) * 4.0f - 2.0f) * (Math::kPi / 180.0f));
     }
 
     if (!Orbit.GetLongitudeOfAscendingNode())
@@ -1729,6 +1749,7 @@ float FOrbitalGenerator::CalculatePlanetMass(float CoreMass, float NewCoreMass, 
     switch (PlanetType)
     {
     case Astro::APlanet::EPlanetType::kRocky:
+    case Astro::APlanet::EPlanetType::kChthonian:
         return CalculateRockyMass();
     case Astro::APlanet::EPlanetType::kIcePlanet:
         return CalculateIcePlanetMass();
@@ -1804,7 +1825,7 @@ void FOrbitalGenerator::CalculatePlanetRadius(float MassEarth, Astro::APlanet* P
     Planet->SetRadius(Radius);
 }
 
-void FOrbitalGenerator::GenerateSpin(float SemiMajorAxis, const Astro::FOrbit::FOrbitalObject& Parent, Astro::APlanet* Planet)
+void FOrbitalGenerator::GenerateSpin(Astro::FOrbit& Orbit, Astro::APlanet* Planet, float SequenceAgeYears)
 {
     auto PlanetType = Planet->GetPlanetType();
     if (PlanetType == Astro::APlanet::EPlanetType::kRockyAsteroidCluster ||
@@ -1813,10 +1834,11 @@ void FOrbitalGenerator::GenerateSpin(float SemiMajorAxis, const Astro::FOrbit::F
         return;
     }
 
-    float PlanetMass = Planet->GetMassDigital<float>();
-    auto  ParentType = Parent.GetObjectType();
+    const double ParentMass = OrbitalParentMass(Orbit);
+    const double BodyMass   = Planet->GetMassDigital<double>();
+    const float Period      = OrbitalPeriodSeconds(Orbit.GetSemiMajorAxis(), ParentMass + BodyMass);
+    Orbit.SetPeriod(Period);
 
-    float TimeToTidalLock = 0.0f;
     float ViscosityCoefficient = 1e12f;
     if (PlanetType == Astro::APlanet::EPlanetType::kIcePlanet || PlanetType == Astro::APlanet::EPlanetType::kOceanic)
     {
@@ -1827,60 +1849,38 @@ void FOrbitalGenerator::GenerateSpin(float SemiMajorAxis, const Astro::FOrbit::F
         ViscosityCoefficient = 3e10f;
     }
 
-    float ParentAge    = 0.0f;
-    float ParentMass   = 0.0f;
-    float PlanetRadius = Planet->GetRadius();
+    // 保留原潮汐时标模型（年），用实际天体年龄判定同步。同步自转取平均运动，偏心轨道保留天平动。
+    const double Axis       = Orbit.GetSemiMajorAxis();
+    const double Radius     = Planet->GetRadius();
+    const double Mass       = static_cast<float>(BodyMass);
+    const double CenterMass = static_cast<float>(ParentMass);
+    const double Term1      = 0.61435 * Mass * std::pow(Axis, 6);
+    const double Term2      = 1.0 + (5.963361e11 * ViscosityCoefficient * std::pow(Radius, 4)) / (Mass * Mass);
+    const double Term3      = CenterMass * CenterMass * Radius * Radius * Radius;
+    const double LockYears  = Term1 * Term2 / Term3;
 
-    switch (ParentType)
+    // 旧种子只在未同步时抽取初始周期。保留原抽样位置，避免年龄改正改变后续天体及其目录 ID。
+    const bool HasSequenceDraw = static_cast<float>(LockYears) >= SequenceAgeYears;
+    float Sample = HasSequenceDraw ? _CommonGenerator(_RandomEngine) : 0.0f;
+    if (Planet->GetAge() >= LockYears)
     {
-    case Astro::FOrbit::EObjectType::kStar:
-        ParentAge  = static_cast<float>(Parent.GetObject<Astro::AStar>()->GetAge());
-        ParentMass = static_cast<float>(Parent.GetObject<Astro::AStar>()->GetMass());
-        break;
-    case Astro::FOrbit::EObjectType::kPlanet:
-        ParentAge  = static_cast<float>(Parent.GetObject<Astro::APlanet>()->GetAge());
-        ParentMass = static_cast<float>(Parent.GetObject<Astro::APlanet>()->GetMass());
-        break;
+        Planet->SetSpin(Period);
+        return;
+    }
+    if (!HasSequenceDraw)
+    {
+        std::minstd_rand SpinRandom(std::bit_cast<std::uint32_t>(Orbit.GetTrueAnomaly()) ^ 0x7370696eu);
+        Sample = std::generate_canonical<float, 24>(SpinRandom);
     }
 
-    // 计算潮汐锁定时标
-    double Term1    = 0.61435 * PlanetMass * std::pow(SemiMajorAxis, 6);
-    double Term2    = 1 + (5.963361e11 * ViscosityCoefficient * std::pow(PlanetRadius, 4)) / std::pow(PlanetMass, 2);
-    double Term3    = std::pow(ParentMass, 2) * std::pow(PlanetRadius, 3);
-    TimeToTidalLock = static_cast<float>((Term1 * Term2) / Term3);
-
-    float Spin = 0.0f;
-
-    if (TimeToTidalLock < ParentAge)
-    {
-        Spin = -1.0f; // 使用 -1.0 来标记潮汐锁定
-    }
-
-    // 计算自转
-    if (Spin != -1.0f)
-    {
-        float OrbitalPeriod = 2.0f * Math::kPi * std::sqrt(std::pow(SemiMajorAxis, 3.0f) / (kGravityConstant * ParentMass));
-        float InitialSpin   = 0.0f;
-        if (PlanetType == Astro::APlanet::EPlanetType::kGasGiant ||
-            PlanetType == Astro::APlanet::EPlanetType::kHotGasGiant)
-        {
-            InitialSpin = 21600.0f + _CommonGenerator(_RandomEngine) * (43200.0f - 21600.0f);
-        }
-        else
-        {
-            InitialSpin = 28800.0f + _CommonGenerator(_RandomEngine) * (86400.0f - 28800.0f);
-        }
-        Spin = InitialSpin + (OrbitalPeriod - InitialSpin) * static_cast<float>(std::pow(ParentAge / TimeToTidalLock, 2.35));
-
-        float Oblateness = 4.0f * std::pow(Math::kPi, 2.0f) * std::pow(PlanetRadius, 3.0f);
-        Oblateness /= (std::pow(Spin, 2.0f) * kGravityConstant * PlanetMass);
-        Planet->SetOblateness(Oblateness);
-    }
-
-    Planet->SetSpin(Spin);
+    const bool GasGiant = PlanetType == Astro::APlanet::EPlanetType::kGasGiant ||
+                          PlanetType == Astro::APlanet::EPlanetType::kHotGasGiant;
+    const float InitialSpin = GasGiant ? 21600.0f + Sample * 21600.0f : 28800.0f + Sample * 57600.0f;
+    const double Progress = std::pow(Planet->GetAge() / LockYears, 2.35);
+    Planet->SetSpin(static_cast<float>(std::lerp(double(InitialSpin), double(Period), Progress)));
 }
 
-void FOrbitalGenerator::CalculateTemperature(const Astro::FOrbit::EObjectType ParentType, float PoyntingVector, Astro::APlanet* Planet)
+void FOrbitalGenerator::CalculateTemperature(const Astro::FOrbit& Orbit, float PoyntingVector, Astro::APlanet* Planet)
 {
     auto PlanetType = Planet->GetPlanetType();
     if (PlanetType == Astro::APlanet::EPlanetType::kRockyAsteroidCluster ||
@@ -1892,7 +1892,6 @@ void FOrbitalGenerator::CalculateTemperature(const Astro::FOrbit::EObjectType Pa
     float Albedo     = 0.0f;
     float Emissivity = 0.0f;
     float PlanetMass = Planet->GetMassDigital<float>();
-    float Spin       = Planet->GetSpin();
 
     if (PlanetType == Astro::APlanet::EPlanetType::kSubIceGiant    ||
         PlanetType == Astro::APlanet::EPlanetType::kIceGiant       ||
@@ -1945,15 +1944,10 @@ void FOrbitalGenerator::CalculateTemperature(const Astro::FOrbit::EObjectType Pa
         float AtmospherePressureAtm = (kGravityConstant * PlanetMass * Planet->GetAtmosphereMassDigital<float>()) /
                                       (4 * Math::kPi * std::pow(Planet->GetRadius(), 4.0f)) / kPascalToAtm;
         float Random                = 0.9f + _CommonGenerator(_RandomEngine) * 0.2f;
-        float TidalLockCoefficient  = 0.0f;
-        if (ParentType == Astro::FOrbit::EObjectType::kStar)
-        {
-            TidalLockCoefficient = Util::Equal(Spin, -1.0f) ? 2.0f : 1.0f;
-        }
-        else
-        {
-            TidalLockCoefficient = 1.0f;
-        }
+        // 卫星与母行星同步时，恒星仍会在卫星天空中移动。
+        const bool LockedToStar = Orbit.GetParent().GetObjectType() == Astro::FOrbit::EObjectType::kStar &&
+                                  Planet->GetSpin() == Orbit.GetPeriod();
+        const float TidalLockCoefficient = LockedToStar ? 2.0f : 1.0f;
 
         if (PlanetType == Astro::APlanet::EPlanetType::kRocky || PlanetType == Astro::APlanet::EPlanetType::kChthonian)
         {
@@ -1993,10 +1987,12 @@ void FOrbitalGenerator::CalculateTemperature(const Astro::FOrbit::EObjectType Pa
         BalanceTemperature = CosmosMicrowaveBackground;
     }
 
+    Planet->SetThermalResponse(Albedo, Emissivity, PoyntingVector);
     Planet->SetBalanceTemperature(BalanceTemperature);
 }
 
-void FOrbitalGenerator::GenerateMoons(std::size_t PlanetIndex, float FrostLineAu, const Astro::AStar* Star, float PoyntingVector,
+void FOrbitalGenerator::GenerateMoons(std::size_t PlanetIndex, float FrostLineAu, float DiskLifetimeYears,
+                                      const Astro::AStar* Star, float PoyntingVector,
                                       const std::pair<float, float>& HabitableZoneAu, Astro::FOrbit::FOrbitalDetails& ParentPlanet,
                                       std::vector<std::unique_ptr<Astro::FOrbit>>& Orbits,
                                       std::vector<std::unique_ptr<Astro::APlanet>>& Planets)
@@ -2154,6 +2150,8 @@ void FOrbitalGenerator::GenerateMoons(std::size_t PlanetIndex, float FrostLineAu
     for (std::size_t i = 0; i != MoonCount; ++i)
     {
         Moons.push_back(std::make_unique<Astro::APlanet>());
+        // 当前只生成原生卫星，无独立捕获或碰撞历元。
+        Moons[i]->SetAge(Planet->GetAge());
 
         float Exponent = LogCoreMassLowerLimit + _CommonGenerator(_RandomEngine) * (LogCoreMassUpperLimit - LogCoreMassLowerLimit);
         boost::multiprecision::uint128_t InitialCoreMass(std::pow(10.0f, Exponent));
@@ -2186,25 +2184,22 @@ void FOrbitalGenerator::GenerateMoons(std::size_t PlanetIndex, float FrostLineAu
             Moons[i]->SetPlanetType(Astro::APlanet::EPlanetType::kRocky);
         }
 
-        CalculatePlanetRadius(Moons[i]->GetCoreMassDigital<float>() / kEarthMass, Moons[i].get());
+        CalculatePlanetRadius(Moons[i]->GetMassDigital<float>() / kEarthMass, Moons[i].get());
 
-        Astro::FOrbit::FOrbitalDetails Parent(Planet, Astro::FOrbit::EObjectType::kPlanet, MoonOrbits[i].get());
-        GenerateSpin(MoonOrbits[i]->GetSemiMajorAxis(), Parent.GetOrbitalObject(), Moons[i].get());
-
-        CalculateTemperature(Astro::FOrbit::EObjectType::kPlanet, PoyntingVector, Moons[i].get());
+        GenerateSpin(*MoonOrbits[i], Moons[i].get(), DiskLifetimeYears);
+        CalculateTemperature(*MoonOrbits[i], PoyntingVector, Moons[i].get());
 
         if (Star->GetStellarClass().GetStellarType() == Astro::FStellarClass::EStellarType::kNormalStar)
         {
-            GenerateTerra(Star, PoyntingVector, HabitableZoneAu, Orbits[i].get(), Moons[i].get());
+            GenerateTerra(Star, PoyntingVector, HabitableZoneAu, Orbits[PlanetIndex].get(), Moons[i].get());
         }
 
         if (Moons[i]->GetPlanetType() == Astro::APlanet::EPlanetType::kTerra)
         {
-            GenerateCivilization(Star, PoyntingVector, HabitableZoneAu, Orbits[i].get(), Moons[i].get());
+            GenerateCivilization(Star, PoyntingVector, HabitableZoneAu, Orbits[PlanetIndex]->GetSemiMajorAxis() / kAuToMeter,
+                                 *MoonOrbits[i], Moons[i].get());
         }
     }
-
-    CalculateOrbitalPeriods(MoonOrbits);
 
 #ifdef DEBUG_OUTPUT
     std::println("");
@@ -2331,6 +2326,7 @@ void FOrbitalGenerator::GenerateRings(std::size_t PlanetIndex, float FrostLineAu
     RingsPtr->SetMassEnergeticNuclide(RingsMassEnergeticNuclide);
     RingsPtr->SetMassVolatiles(RingsMassVolatiles);
     RingsPtr->SetMassZ(RingsMassZ);
+    RingsPtr->SetAsteroidType(AsteroidType);
 
     Astro::FOrbit::FOrbitalDetails Rings(RingsPtr, Astro::FOrbit::EObjectType::kAsteroidCluster, RingsOrbit.get());
 
@@ -2564,13 +2560,12 @@ void FOrbitalGenerator::GenerateTrojan(const Astro::AStar* Star, float FrostLine
 
 void FOrbitalGenerator::GenerateCivilization(const Astro::AStar* Star, float PoyntingVector,
                                              const std::pair<float, float>& HabitableZoneAu,
-                                             const Astro::FOrbit* Orbit, Astro::APlanet* Planet)
+                                             float StellarDistanceAu, const Astro::FOrbit& Orbit, Astro::APlanet* Planet)
 {
     bool bHasLife = false;
-    if (Star->GetAge() > 5e8)
+    if (Planet->GetAge() > 5e8)
     {
-        if (Orbit->GetSemiMajorAxis() / kAuToMeter > HabitableZoneAu.first &&
-            Orbit->GetSemiMajorAxis() / kAuToMeter < HabitableZoneAu.second)
+        if (StellarDistanceAu > HabitableZoneAu.first && StellarDistanceAu < HabitableZoneAu.second)
         {
             if (_bContainUltravioletHabitableZone)
             {
@@ -2589,7 +2584,7 @@ void FOrbitalGenerator::GenerateCivilization(const Astro::AStar* Star, float Poy
 
     if (bHasLife)
     {
-        _CivilizationGenerator->GenerateCivilization(Star, PoyntingVector, Planet);
+        _CivilizationGenerator->GenerateCivilization(Star, PoyntingVector, Planet, &Orbit);
     }
 }
 
@@ -2597,36 +2592,22 @@ void FOrbitalGenerator::CalculateOrbitalPeriods(std::vector<std::unique_ptr<Astr
 {
     for (auto& Orbit : Orbits)
     {
-        if (Orbit->GetPeriod())
+        // 轨道首项为主体，特洛伊群共用主体的轨道。次生大气、海洋和地壳成矿均已计入最终质量。
+        auto* Planet = Orbit->ObjectsData().front().GetOrbitalObject().GetObject<Astro::APlanet>();
+        const double BodyMass = Planet ? Planet->GetMassDigital<double>() : 0.0;
+        const float Period = OrbitalPeriodSeconds(Orbit->GetSemiMajorAxis(), OrbitalParentMass(*Orbit) + BodyMass);
+        if (Planet)
         {
-            continue;
-        }
-
-        float SemiMajorAxis = Orbit->GetSemiMajorAxis();
-        float CenterMass    = 0.0f;
-        if (Orbit->GetParent().GetObjectType() == Astro::FOrbit::EObjectType::kStar)
-        {
-            CenterMass = static_cast<float>(Orbit->GetParent().GetObject<Astro::AStar>()->GetMass());
-        }
-        else if (Orbit->GetParent().GetObjectType() == Astro::FOrbit::EObjectType::kPlanet)
-        {
-            CenterMass = Orbit->GetParent().GetObject<Astro::APlanet>()->GetMassDigital<float>();
-        }
-
-        float Period =
-            static_cast<float>(std::sqrt(4.0 * std::pow(Math::kPi, 2.0) * std::pow(SemiMajorAxis, 3.0) / (kGravityConstant * CenterMass)));
-        Orbit->SetPeriod(Period);
-
-        for (auto& Object : Orbit->ObjectsData())
-        {
-            if (Object.GetOrbitalObject().GetObjectType() == Astro::FOrbit::EObjectType::kPlanet)
+            if (Planet->GetSpin() == Orbit->GetPeriod())
             {
-                if (Object.GetOrbitalObject().GetObject<Astro::APlanet>()->GetSpin() <= 0)
-                {
-                    Object.GetOrbitalObject().GetObject<Astro::APlanet>()->SetSpin(Orbit->GetPeriod());
-                }
+                Planet->SetSpin(Period);
             }
+            const double Radius = Planet->GetRadius();
+            const double Omega = 2.0 * std::numbers::pi / Planet->GetSpin();
+            const double Oblateness = (Omega * Omega * Radius * Radius * Radius) / (kGravityConstant * BodyMass);
+            Planet->SetOblateness(static_cast<float>(Oblateness));
         }
+        Orbit->SetPeriod(Period);
     }
 }
 

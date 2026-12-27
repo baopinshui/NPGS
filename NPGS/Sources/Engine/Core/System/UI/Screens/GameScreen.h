@@ -38,6 +38,9 @@ private:
     // Helper functions moved from Application
     void OnLanguageChanged();
     void SimulateStarSelectionAndUpdateUI();
+    void UpdateWorldInfo();
+    std::uint64_t m_world_inspection_revision = 0;
+    double m_world_info_update_time = -1.0;
     std::string FormatTime(double total_seconds);
     // [新增] 注册组件参与入场动画的辅助函数
 

@@ -47,11 +47,11 @@ public:
 
 public:
     FGraphicsPipelineCreateInfoPack();
-    FGraphicsPipelineCreateInfoPack(const FGraphicsPipelineCreateInfoPack&) = default;
+    FGraphicsPipelineCreateInfoPack(const FGraphicsPipelineCreateInfoPack& Other);
     FGraphicsPipelineCreateInfoPack(FGraphicsPipelineCreateInfoPack&& Other) noexcept;
     ~FGraphicsPipelineCreateInfoPack() = default;
 
-    FGraphicsPipelineCreateInfoPack& operator=(const FGraphicsPipelineCreateInfoPack&) = default;
+    FGraphicsPipelineCreateInfoPack& operator=(const FGraphicsPipelineCreateInfoPack& Other);
     FGraphicsPipelineCreateInfoPack& operator=(FGraphicsPipelineCreateInfoPack&& Other) noexcept;
 
     operator vk::GraphicsPipelineCreateInfo& ();

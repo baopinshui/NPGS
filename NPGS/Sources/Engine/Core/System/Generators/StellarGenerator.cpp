@@ -650,7 +650,7 @@ Astro::AStar FStellarGenerator::GenerateStar(FBasicProperties& Properties)
     float SurfaceVolatiles = 1.0f - SurfaceZ - SurfaceEnergeticNuclide;
 
     float Theta = _CommonGenerator(_RandomEngine) * 2.0f * Math::kPi;
-    float Phi   = _CommonGenerator(_RandomEngine) * Math::kPi;
+    float Phi   = std::acos(2.0f * _CommonGenerator(_RandomEngine) - 1.0f); // cos(phi) 均匀，方向在球面上均匀。
 
     Astro::AStar::EEvolutionPhase EvolutionPhase = static_cast<Astro::AStar::EEvolutionPhase>(StarData[_kPhaseIndex]);
 
@@ -2196,7 +2196,7 @@ void FStellarGenerator::ProcessDeathStar(EStellarTypeGenerationOption DeathStarT
     float EscapeVelocity = std::sqrt((2.0f * kGravityConstant * MassSol * kSolarMass) / (RadiusSol * kSolarRadius));
 
     float Theta = _CommonGenerator(_RandomEngine) * 2.0f * Math::kPi;
-    float Phi   = _CommonGenerator(_RandomEngine) * Math::kPi;
+    float Phi   = std::acos(2.0f * _CommonGenerator(_RandomEngine) - 1.0f); // cos(phi) 均匀，方向在球面上均匀。
 
     DeathStar.SetInitialMass(InputMassSol * kSolarMass);
     DeathStar.SetAge(Age);
