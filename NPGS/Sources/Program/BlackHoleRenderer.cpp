@@ -77,6 +77,10 @@ enum EWorldTransportPass : unsigned
 };
 constexpr std::array<unsigned, SingleMaterialCameraPass+1> WorldTransportTimingIds{0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 57, 5, 57, 31, 31};
 std::array<std::vector<unsigned>, Config::Graphics::kMaxFrameInFlight> WorldTimingPasses;
+#ifdef NPGS_SINGLE_FILE_DEMO
+#include "DemoArgs.h"
+constexpr bool UsesGridPhaseCache = true;
+#else
 enum class ESingleBlackHoleMethod
 {
     Separated,
@@ -91,6 +95,7 @@ const ESingleBlackHoleMethod SingleBlackHoleMethod = [] {
 }();
 
 const bool UsesGridPhaseCache = SingleBlackHoleMethod == ESingleBlackHoleMethod::Separated;
+#endif
 constexpr std::array<const char*, SingleMaterialCameraPass+1> WorldTransportNames{
     "WorldScene_init", "WorldScene_stationary",
     "WorldScene_binary", "WorldScene_resume", "WorldScene_finish", "WorldScene_precompute", "WorldScene_separated",
@@ -125,10 +130,15 @@ const bool DeferredPresentation = []
 constexpr std::array<std::uint32_t, 3> WorldStateBindings{12, 13, 18};
 constexpr std::size_t CatalogWorkStride = 48;
 
+#ifdef NPGS_SINGLE_FILE_DEMO
+constexpr const char* PrepassShaderFile = "BlackHole_hamilton_prepass.frag.spv";
+constexpr const char* CompositeShaderFile = "BlackHole_hamilton_composite.frag.spv";
+#else
 const char* PrepassShaderFile = UsesGridPhaseCache
     ? "BlackHole_separated_prepass.frag.spv" : "BlackHole_hamilton_prepass.frag.spv";
 const char* CompositeShaderFile = UsesGridPhaseCache
     ? "BlackHole_separated_composite.frag.spv" : "BlackHole_hamilton_composite.frag.spv";
+#endif
 }
 
 
@@ -216,7 +226,11 @@ void FBlackHoleRenderer::Initialize()
                                                  "CreatePostDescriptor", [this]() { CreatePostDescriptors(); });
 
     // 绑定 UBO
+#ifdef NPGS_SINGLE_FILE_DEMO
+    std::vector<std::string> BindShaders{"BlackHoleComposite", "SeparatedComposite"};
+#else
     std::vector<std::string> BindShaders{"BlackHoleComposite"};
+#endif
     ShaderResourceManager->BindShadersToBuffers("GameArgs", BindShaders);
     for (std::size_t Pass = 0; Pass < WorldTransportShaders.size(); ++Pass)
     {
@@ -227,10 +241,19 @@ void FBlackHoleRenderer::Initialize()
             ShaderResourceManager->BindShaderToBuffers("BlackHoleArgs", WorldTransportNames[Pass]);
         if (Shader->HasDescriptorBinding(0, 2)) ShaderResourceManager->BindShaderToBuffers("WorldSceneArgs", WorldTransportNames[Pass]);
     }
+#ifdef NPGS_SINGLE_FILE_DEMO
+    for (auto* Name : {"BlackHolePrepass", "SeparatedPrepass"})
+        ShaderResourceManager->BindShaderToBuffers("GameArgsPrepass", Name);
+    for (auto* Name : {"BlackHolePrepass", "BlackHoleComposite"})
+        ShaderResourceManager->BindShaderToBuffers("ViewerArgs", Name);
+    for (auto* Name : {"SeparatedPrepass", "SeparatedComposite"})
+        ShaderResourceManager->BindShaderToBuffers("BlackHoleArgs", Name);
+#else
     ShaderResourceManager->BindShaderToBuffers("GameArgsPrepass", "BlackHolePrepass");
     // 注意：只给 Prepass 绑定 _Settings.BlackHoleArgs 也可以，但 Composite 可能需要一些参数（如 BlendWeight），所以都绑定
     ShaderResourceManager->BindShaderToBuffers("BlackHoleArgs", "BlackHolePrepass");
     ShaderResourceManager->BindShaderToBuffers("BlackHoleArgs", "BlackHoleComposite");
+#endif
     ShaderResourceManager->BindShaderToBuffers("WorldSceneArgs", "WorldFlat");
     ShaderResourceManager->BindShaderToBuffers("WorldSceneArgs", "WorldSurface");
     ShaderResourceManager->BindShaderToBuffers("WorldSceneArgs", "WorldFarCache");
@@ -534,8 +557,10 @@ void FBlackHoleRenderer::Initialize()
     _VulkanContext->RegisterAutoRemovedCallbacks(Grt::FVulkanContext::ECallbackType::kCreateSwapchain, "GetPipelines",
                                                  [this]() { GetPipelines(); });
 
+#ifndef NPGS_SINGLE_FILE_DEMO
     PrepassPipelineLayout = PipelineManager->GetPipelineLayout("BlackHolePrepassPipeline");
     CompositePipelineLayout = PipelineManager->GetPipelineLayout("BlackHoleCompositePipeline");
+#endif
     WorldFlatPipelineLayout = PipelineManager->GetPipelineLayout("WorldFlatPipeline");
     WorldSurfacePipelineLayout = PipelineManager->GetPipelineLayout("WorldSurfacePipeline");
     BlendPipelineLayout = PipelineManager->GetPipelineLayout("BlendPipeline");
@@ -766,6 +791,10 @@ void FBlackHoleRenderer::CreatePostDescriptors()
     for (auto* Shader : {WorldFlatShader, WorldSurfaceShader, WorldFarShader, CatalogRasterShader, StarRasterShader})
         if (Shader->HasDescriptorBinding(1, 11))
             Shader->WriteSharedDescriptors(1, 11, vk::DescriptorType::eCombinedImageSampler, NoiseInfos);
+#ifdef NPGS_SINGLE_FILE_DEMO
+    BindDemoTextures();
+    std::vector<vk::DescriptorImageInfo> ImageInfos;
+#else
     if (PrepassShader->HasDescriptorBinding(1, 11))
         PrepassShader->WriteSharedDescriptors(1, 11, vk::DescriptorType::eCombinedImageSampler, NoiseInfos);
     if (CompositeShader->HasDescriptorBinding(1, 11))
@@ -866,6 +895,7 @@ void FBlackHoleRenderer::CreatePostDescriptors()
                                                 vk::ImageLayout::eShaderReadOnlyOptimal);
     ImageInfos.push_back(VolumetricImageInfo);
     CompositeShader->WriteSharedDescriptors(1, 8, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
+#endif
 
     _Optics->Resize(_WindowSize, *BlackHoleAttachment->GetImageView());
     auto CameraViews = _Optics->GetCameraInputViews();
@@ -904,10 +934,18 @@ void FBlackHoleRenderer::CreatePostDescriptors()
     }
 }
 
+#ifdef NPGS_SINGLE_FILE_DEMO
+#include "DemoRenderer.inl"
+#endif
 void FBlackHoleRenderer::GetPipelines()
 {
+#ifdef NPGS_SINGLE_FILE_DEMO
+    PrepassPipeline = nullptr;
+    SelectSingleMethod(_Separated);
+#else
     PrepassPipeline = PipelineManager->GetPipeline("BlackHolePrepassPipeline");
     CompositePipeline = PipelineManager->GetPipeline("BlackHoleCompositePipeline");
+#endif
     for (std::size_t Pass = 0; Pass < WorldTransportPipelines.size(); ++Pass)
     {
         if (!WorldTransportPipelines[Pass]) continue;
@@ -967,8 +1005,10 @@ void FBlackHoleRenderer::RecordScene(vk::CommandBuffer CommandBuffer)
         _SceneColorLayout = vk::ImageLayout::eColorAttachmentOptimal;
         return;
     }
+#ifndef NPGS_SINGLE_FILE_DEMO
     RecordWorldSkyUpload(CommandBuffer);
     ResetMotionRequests(CommandBuffer);
+#endif
     if (_WorldSceneActive)
     {
         RecordWorldScene(CommandBuffer);
@@ -1285,7 +1325,13 @@ std::vector<float> FBlackHoleRenderer::CaptureHDR(FGameArgs& GameArgs, FBlackHol
         GameArgs.Time += 0.033f;
         BlackHoleArgs.BlendWeight = 1.0f / static_cast<float>(i);
 
+#ifdef NPGS_SINGLE_FILE_DEMO
+        auto CaptureArgs = _FrameBlackHoleArgs;
+        CaptureArgs.BlendWeight = BlackHoleArgs.BlendWeight;
+        GameArgs.FovRadians = _FrameGameArgs.FovRadians;
+#else
         auto CaptureArgs = BlackHoleArgs;
+#endif
         if (_WorldSceneActive)
         {
             CaptureArgs.BlackHoleMassSol = WorldMaterialMass;
@@ -1662,7 +1708,22 @@ void FBlackHoleRenderer::UploadParameters(const FGameArgs& GameArgs, const FBlac
     _FrameBlackHoleArgs = BlackHoleArgs;
     ShaderResourceManager->UpdateEntrieBuffer(CurrentFrame, "GameArgs", _FrameGameArgs);
     ShaderResourceManager->UpdateEntrieBuffer(CurrentFrame, "GameArgsPrepass", _FramePrepassArgs);
+#ifdef NPGS_SINGLE_FILE_DEMO
+    if (_Separated)
+    {
+        ShaderResourceManager->UpdateEntrieBuffer(CurrentFrame, "BlackHoleArgs", _FrameBlackHoleArgs);
+        return;
+    }
+    FViewerArgs Args{};
+#define BLACK_HOLE_ARG(Type, Name) Args.Name = BlackHoleArgs.Name;
+#define NPGS_COMPACT_CAMERA_ARGS
+#include "BlackHoleArgsFields.inc"
+#undef NPGS_COMPACT_CAMERA_ARGS
+#undef BLACK_HOLE_ARG
+    ShaderResourceManager->UpdateEntrieBuffer(CurrentFrame, "ViewerArgs", Args);
+#else
     ShaderResourceManager->UpdateEntrieBuffer(CurrentFrame, "BlackHoleArgs", _FrameBlackHoleArgs);
+#endif
 }
 
 void FBlackHoleRenderer::SetDiskTexture(const std::string& Name)
@@ -1677,10 +1738,19 @@ void FBlackHoleRenderer::SetDiskTexture(const std::string& Name)
         if (Shader->HasDescriptorBinding(1, 9))
             Shader->WriteSharedDescriptors(1, 9, vk::DescriptorType::eCombinedImageSampler, Infos);
     }
+#ifdef NPGS_SINGLE_FILE_DEMO
+    for (auto* Key : {"BlackHolePrepass", "BlackHoleComposite", "SeparatedPrepass", "SeparatedComposite"})
+    {
+        auto* Shader = AssetManager->GetAsset<Art::FShader>(Key);
+        if (Shader->HasDescriptorBinding(1, 9))
+            Shader->WriteSharedDescriptors(1, 9, vk::DescriptorType::eCombinedImageSampler, Infos);
+    }
+#else
     if (PrepassShader->HasDescriptorBinding(1, 9))
         PrepassShader->WriteSharedDescriptors(1, 9, vk::DescriptorType::eCombinedImageSampler, Infos);
     if (CompositeShader->HasDescriptorBinding(1, 9))
         CompositeShader->WriteSharedDescriptors(1, 9, vk::DescriptorType::eCombinedImageSampler, Infos);
+#endif
     _DiskTexture = Name;
 }
 
@@ -5695,6 +5765,12 @@ void FBlackHoleRenderer::LoadAssets()
                                                         .usage = VMA_MEMORY_USAGE_GPU_ONLY};
     AssetManager->AddAsset<Art::FShader>("BlackHolePrepass", PrepassShaderFiles, QuadResourceInfo);
     AssetManager->AddAsset<Art::FShader>("BlackHoleComposite", CompositeShaderFiles, QuadResourceInfo);
+#ifdef NPGS_SINGLE_FILE_DEMO
+    AssetManager->AddAsset<Art::FShader>("SeparatedPrepass",
+        std::vector<std::string>{"ScreenQuad.vert.spv", "BlackHole_separated_prepass.frag.spv"}, QuadResourceInfo);
+    AssetManager->AddAsset<Art::FShader>("SeparatedComposite",
+        std::vector<std::string>{"ScreenQuad.vert.spv", "BlackHole_separated_composite.frag.spv"}, QuadResourceInfo);
+#endif
     Art::FShader::FResourceInfo WorldResourceInfo{{{0, sizeof(FQuadOnlyVertex), false}},
         {{0, 0, offsetof(FQuadOnlyVertex, Position)}}, {{0, 2, false}, {0, 3, false}}};
     // 材质复用原单洞的 GameArgs、BlackHoleArgs；平直背景不绑定这些资源。
@@ -5939,6 +6015,18 @@ void FBlackHoleRenderer::LoadAssets()
     ShaderResourceManager->CreateBuffers<FGameArgs>(GameArgsCreateInfo);
     ShaderResourceManager->CreateBuffers<FGameArgs>(PrepassGameArgsCreateInfo);
     ShaderResourceManager->CreateBuffers<FBlackHoleArgs>(BlackHoleArgsCreateInfo);
+#ifdef NPGS_SINGLE_FILE_DEMO
+    auto ViewerInfo = BlackHoleArgsCreateInfo;
+    ViewerInfo.Name = "ViewerArgs";
+    ViewerInfo.Fields = {
+#define BLACK_HOLE_ARG(Type, Name) #Name,
+#define NPGS_COMPACT_CAMERA_ARGS
+#include "BlackHoleArgsFields.inc"
+#undef NPGS_COMPACT_CAMERA_ARGS
+#undef BLACK_HOLE_ARG
+    };
+    ShaderResourceManager->CreateBuffers<FViewerArgs>(ViewerInfo);
+#endif
     Grt::FShaderResourceManager::FUniformBufferCreateInfo WorldArgsCreateInfo{
         "WorldSceneArgs", {"CameraFrame", "CameraEvent", "FrameTime", "CatalogTimeScale", "Quality",
         "FovRadians", "Resolution", "CausalSign", "CameraDomain", "MaxSteps",
@@ -6104,6 +6192,9 @@ void FBlackHoleRenderer::CreatePipelines()
     PrepassCreateInfoPack.Scissors.clear();
     // 固定离屏格式和动态 viewport/scissor 不依赖 swapchain；创建参数只在本函数内有效。
     PipelineManager->CreateGraphicsPipeline("BlackHolePrepassPipeline", "BlackHolePrepass", PrepassCreateInfoPack, false);
+#ifdef NPGS_SINGLE_FILE_DEMO
+    PipelineManager->CreateGraphicsPipeline("SeparatedPrepassPipeline", "SeparatedPrepass", PrepassCreateInfoPack, false);
+#endif
 
     // 2. Composite Pipeline (1 Output)
     std::array<vk::Format, 1> CompositeFormat{vk::Format::eR32G32B32A32Sfloat};
@@ -6123,6 +6214,10 @@ void FBlackHoleRenderer::CreatePipelines()
     CompositeCreateInfoPack.Scissors.clear();
     PipelineManager->CreateGraphicsPipeline("BlackHoleCompositePipeline", "BlackHoleComposite",
                                             CompositeCreateInfoPack, false);
+#ifdef NPGS_SINGLE_FILE_DEMO
+    PipelineManager->CreateGraphicsPipeline("SeparatedCompositePipeline", "SeparatedComposite",
+                                            CompositeCreateInfoPack, false);
+#endif
     auto ProxyRenderingInfo = CompositeRenderingCreateInfo;
     ProxyRenderingInfo.setDepthAttachmentFormat(vk::Format::eD32SfloatS8Uint);
     ProxyRenderingInfo.setStencilAttachmentFormat(vk::Format::eD32SfloatS8Uint);

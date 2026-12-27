@@ -116,7 +116,11 @@ vec3 DemoDisplay()
 {
     vec2 FragUv = gl_FragCoord.xy / iResolution;
     vec3 Color  = ColorFetch(FragUv);
-    Color = max(Color + GetBloom(FragUv) * 0.08, vec3(0.0)) * exp2(-26.58);
+    Color = max(Color + GetBloom(FragUv) * 0.08, vec3(0.0));
+#ifndef NPGS_SINGLE_FILE_DEMO
+    // 世界场景使用 SI 辐亮度，单文件着色器已经输出演示亮度。
+    Color *= exp2(-26.58);
+#endif
 
     // Tonemapping and color grading
     Color = pow(Color, vec3(1.5));

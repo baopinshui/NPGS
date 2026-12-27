@@ -460,6 +460,11 @@ bool FApplication::InitializeWindow()
     _FreeCamera = std::make_unique<SysSpa::FCamera>(glm::vec3(0.0f, 0.0f, 0.0f), 0.2, 2.5, _Settings.Fov);
     _FreeCamera->SetCameraMode(true);
     _World.Enabled = false;
+#ifdef NPGS_SINGLE_FILE_DEMO
+    _DemoBinary = false;
+    _DemoBackground = 1;
+    _PendingMode = 1;
+#else
     if (const char* Demo = std::getenv("NPGS_BLACK_HOLE_DEMO"))
     {
         _DemoBinary = std::string_view(Demo) == "binary";
@@ -471,6 +476,7 @@ bool FApplication::InitializeWindow()
         _Startup = false;
         InitializeWorldScene();
     }
+#endif
     return true;
 }
 

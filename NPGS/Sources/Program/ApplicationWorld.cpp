@@ -802,6 +802,13 @@ void FApplication::InitializeDemoScene()
     _World.Scene.SetCatalog(_World.Catalog.get(), {}, Target);
     _World.Scene.SetMaterialBoundary(WorldMaterialBoundary());
     _World.SelectedObject = Target;
+#ifdef NPGS_SINGLE_FILE_DEMO
+    if (const char* Method = std::getenv("NPGS_SINGLE_METHOD"))
+    {
+        int Content = _World.Catalog->CompactPolicy(Target).y;
+        _World.Scene.SetSinglePolicy(Target, std::string_view(Method) == "separated" ? 1 : 0, Content);
+    }
+#endif
     _World.PlaybackRate = 20.0 * _World.Scene.TimeUnitSeconds();
     _World.Paused = std::getenv("NPGS_WORLD_SMOKE") != nullptr;
     UpdateWorldObservation();
@@ -1152,6 +1159,9 @@ std::vector<World::FCatalogJointQuery> FApplication::WorldJointQueries() const
     return _World.Catalog->PredictJointQueries(_Renderer->JointMotionQueries(), std::span(Required.data(), Count));
 }
 
+#ifdef NPGS_SINGLE_FILE_DEMO
+#include "DemoCamera.inl"
+#endif
 void FApplication::UpdateWorldParameters()
 {
     SyncGeodesicParameters();
@@ -1170,6 +1180,9 @@ void FApplication::UpdateWorldParameters()
         : World::MakeCpuScene(_World.Scene, Observer, _World.TimeSeconds);
     UpdateSingleCameraDomain(Parameters);
     auto Single = SingleCameraFrame();
+#ifdef NPGS_SINGLE_FILE_DEMO
+    glm::dvec4 LocalDirection(0.0, 0.0, 0.0, 1.0);
+#endif
     glm::dvec3 SinglePosition(0.0);
     glm::dvec4 SingleKerr(0.0);
     if (!_bGeodesicMode)
@@ -1197,6 +1210,9 @@ void FApplication::UpdateWorldParameters()
             auto Event = Single->Chart.ToLocalEvent(Observer.Event);
             UpdateSingleBranch(*Single, Event);
             SinglePosition = glm::dvec3(Event);
+#ifdef NPGS_SINGLE_FILE_DEMO
+            LocalDirection = Single->Chart.ToLocalMomentum(Direction);
+#endif
             auto Point = KerrPoint(SinglePosition, Single->A, _Geodesic.UniverseSign, _Geodesic.IsOutgoing);
             double F = Single->OpticalFactor(Point, SinglePosition);
             SingleKerr = glm::dvec4(Point.Null, F);
@@ -1348,6 +1364,10 @@ void FApplication::UpdateWorldParameters()
         _World.Catalog->SetDefaultMaterial(CatalogMaterial(WorldMaterialArguments(World::NoObject)),
             _Settings.BlackHoleArgs.BlackbodyIntensityExponent,
             DenseSurfaceSettings(_Settings.BlackHoleArgs));
+#ifdef NPGS_SINGLE_FILE_DEMO
+    if (!Single) throw std::runtime_error("Single black hole camera unavailable");
+    UploadDemoFrame(*Single, Observer, SinglePosition, LocalDirection);
+#else
     auto MaterialArgs = _Settings.BlackHoleArgs;
     if (!_BlackHoleDemo || !_DemoBinary)
     {
@@ -1498,6 +1518,7 @@ void FApplication::UpdateWorldParameters()
     }
     else _Renderer->SetWorldGuides({});
     if (_BlackHoleDemo && !_DemoBinary) CapturePenroseFrame();
+#endif
 }
 
 void FApplication::UpdateWorldClock()
@@ -1982,6 +2003,14 @@ void FApplication::DrawWorldUI()
     ImGui::SetNextWindowCollapsed(true, ImGuiCond_Once);
     ImGui::SetNextWindowSize(ImVec2(380.0f, 0.0f), ImGuiCond_FirstUseEver);
     ImGui::Begin("世界场景");
+#ifdef NPGS_SINGLE_FILE_DEMO
+    auto Active = _World.Scene.ActiveBlackHole();
+    auto Policy = _World.Catalog->CompactPolicy(Active);
+    int Selected = Policy.x;
+    if (ImGui::Combo("单文件着色器", &Selected, "Hamilton\0分离变量\0"))
+        _World.Scene.SetSinglePolicy(Active, Selected, Policy.y);
+    ImGui::TextDisabled("六面天空盒");
+#else
     if (ImGui::Button("返回模式选择"))
     {
         _Startup = true;
@@ -1996,6 +2025,7 @@ void FApplication::DrawWorldUI()
     }
     if (_Renderer && !_Renderer->IsWorldSkyReady())
         ImGui::TextUnformatted("正在准备目标星空……");
+#endif
     if (!_BlackHoleDemo && _World.Catalog && ImGui::CollapsingHeader("黑洞与恒星场景", ImGuiTreeNodeFlags_DefaultOpen))
     {
         for (unsigned Index = 0; Index < _World.WorldBookmarks.size(); ++Index)
@@ -2201,21 +2231,27 @@ void FApplication::DrawWorldUI()
             const bool SingleDemo = _BlackHoleDemo && !_DemoBinary;
             if (SingleDemo)
                 ImGui::TextDisabled("最大延拓%s", Args.Whitehole ? "已开启" : "已关闭");
+#ifndef NPGS_SINGLE_FILE_DEMO
             if (SingleDemo && Method == 1)
             {
                 ImGui::TextDisabled("分离变量 · 盘与喷流已关闭");
                 ImGui::PopID();
                 continue;
             }
+#endif
             bool Materials = (Content & 1) != 0;
             bool Extension = (Content & 2) != 0;
             bool Dynamic = Object.BinaryMember || Object.Kind == World::EObjectKind::BinaryBlackHole;
             if (Object.MotionSource != World::NoObject && _World.Catalog)
                 if (const auto* Source = _World.Catalog->Find(Object.MotionSource))
                     Dynamic = Dynamic || Source->Motion != 0;
+#ifdef NPGS_SINGLE_FILE_DEMO
+            ImGui::Checkbox("盘与喷流", &Materials);
+#else
             ImGui::BeginDisabled(Method == 1);
             ImGui::Checkbox("盘与喷流", &Materials);
             ImGui::EndDisabled();
+#endif
             if (!SingleDemo)
             {
                 ImGui::BeginDisabled(Dynamic);

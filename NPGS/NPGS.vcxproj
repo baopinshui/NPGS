@@ -586,6 +586,7 @@ spirv-cross-cpp.lib
     <None Include="Sources\Program\penrose_ui_fragment.inc" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Import Project="RuntimeDependencies.targets" />
   <ItemGroup>
     <None Include="Sources\Engine\Shaders\WorldScene_separated.frag.glsl" />
     <None Include="Sources\Engine\Shaders\WorldScene_state.glsl" />

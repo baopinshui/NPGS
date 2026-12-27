@@ -1,0 +1,93 @@
+// 复用单洞演示的观者和天体参数，只在上传时转换为单文件着色器约定的单位和坐标。
+void FApplication::UploadDemoFrame(const FSingleCameraFrame& Single, const World::FWorldObserver& Observer,
+                                   const glm::dvec3& SinglePosition, const glm::dvec4& LocalDirection)
+{
+    // 目录仍拥有质量、自旋、盘和喷流参数。只在上传边界转换成单文件接口。
+    const auto Id = _World.Scene.ActiveBlackHole();
+    auto Args = _Settings.BlackHoleArgs;
+    const auto& Material = WorldMaterialArguments(Id);
+    for (const auto& Control : MaterialControls)
+        Args.*Control.Field = Material.*Control.Field;
+
+    auto Policy = _World.Catalog->CompactPolicy(Id);
+    if ((Policy.y & 1) == 0)
+    {
+        Args.Brightmut = Args.Darkmut = Args.JetBrightmut = 0.0f;
+    }
+    Args.BlackHoleMassSol = float(_World.Catalog->Find(Id)->MassKg / double(kSolarMass));
+    Args.Spin = float(2.0 * Single.A);
+    Args.Q2 = float(4.0 * Single.Q2);
+    Args.Quality = _World.Quality;
+    Args.DEBUG = _World.Debug;
+    Args.BlackHoleTime = float(_bGeodesicMode ? _Geodesic.State[3]
+        : Single.TimeOffset + Single.Chart.ToLocalEvent(Observer.Event).w);
+    Args.BackgroundBrightmut *= std::exp2(_DemoSkyExposure - 46.0f);
+    Args.BlendWeight = 1.0f;
+
+    // 绕转、静态和自由相机直接走 shader 内的 KS 正交化。
+    // 世界到黑洞的差和换系在 double 中完成，三速为黑洞坐标系下的 dx/dt。
+    const auto LocalToWorld = glm::mat3_cast(Single.Chart.WorldFromLocal);
+    const auto WorldToCamera = glm::mat3_cast(glm::dquat(_FreeCamera->GetOrientation()));
+    const auto LocalToCamera = WorldToCamera * LocalToWorld;
+    Args.InverseCamRot = glm::mat4(glm::transpose(WorldToCamera));
+    Args.BlackHoleRelativeDiskTangen = glm::vec4(LocalToCamera[0], 0.0);
+    Args.BlackHoleRelativeDiskNormal = glm::vec4(LocalToCamera[1], 0.0);
+
+    Args.CameraProjection = glm::vec4(0.0f);
+    if (_bGeodesicMode && Single.Separated)
+    {
+        // 分离变量版由 shader 处理远区度规淡出，传入未经淡出的测地线标架。
+        // 在 double 中求径向分量和守恒量，避免视界附近由 float 大数相减恢复。
+        Args.ObserverMode = -1;
+        Args.BlackHoleRelativePosRs = glm::vec4(SinglePosition, _Geodesic.State[3]);
+        const auto Body = _Geodesic.CameraBaseFrame();
+        Args.iU_up = glm::vec4(Body[0]);
+        Args.ie1_up = glm::vec4(Body[1]);
+        Args.ie2_up = glm::vec4(Body[2]);
+        Args.ie3_up = glm::vec4(Body[3]);
+        Args.CameraView = glm::mat4(_Geodesic.CameraView(_FreeCamera->GetOrientation()));
+        Args.CameraProjection = glm::vec4(_Geodesic.CameraProjection());
+        Args.CameraVelocity = glm::vec4(_Geodesic.CameraBoostAxis());
+        double Charge = 0.5 * std::hypot(_Settings.ElectricCharge, _Settings.MagneticCharge);
+        if (_Geodesic.CameraRayData(Single.A, Charge, Args.CameraRayFrame, Args.CameraRadialFrame))
+            Args.CameraProjection.w *= 2.0f;
+    }
+    else if (!_bGeodesicMode && LocalDirection.w != 0.0 && _World.ObserverValid)
+    {
+        Args.BlackHoleRelativePosRs = glm::vec4(-(LocalToCamera * SinglePosition), 0.0);
+        Args.CameraVelocity = glm::vec4(glm::dvec3(LocalDirection) / LocalDirection.w, 0.0);
+        bool Static = _FreeCamera->GetCameraMode() || !_World.FollowVelocity;
+        Args.ObserverMode = Static ? 0 : 2;
+    }
+    else
+    {
+        // 测地线保留输运标架。暂停中纯空间的导航切向没有有限三速，也使用四维接口。
+        // 类时接口按 +ViewDir 合成入射动量，类空接口按 -ViewDir.xy、H、-ViewDir.z 合成。
+        Args.ObserverMode = -1;
+        Args.BlackHoleRelativePosRs = glm::vec4(SinglePosition, 0.0);
+        auto Local = World::ToLocalObserver(Single.Chart, Observer);
+        glm::dmat4 Frame(0.0);
+        if (_World.ObserverValid && Local.OpticalScale > 0.0)
+            Frame = Local.Frame / Local.OpticalScale;
+        double Sign = Local.CausalSign > 0 ? 1.0 : -1.0;
+        Args.ie1_up = glm::vec4(Sign * Frame[1]);
+        Args.ie2_up = glm::vec4(Sign * Frame[2]);
+        Args.ie3_up = glm::vec4(Sign * Frame[3]);
+        Args.iU_up = glm::vec4(Frame[0]);
+    }
+
+    // 正式演示给垂直视角，单文件使用水平视角。双曲镜头在 rho 坐标中换算宽高比。
+    auto Game = _Settings.GameArgs;
+    double Aspect = double(Game.Resolution.x) / Game.Resolution.y;
+    double Tangent = std::tan(0.5 * Game.FovRadians);
+    double Horizontal = Observer.CausalSign > 0 ? std::sinh(Aspect * std::asinh(Tangent)) : Aspect * Tangent;
+    Game.FovRadians = float(2.0 * std::atan(Horizontal));
+    _Renderer->SelectSingleMethod(Single.Separated);
+    _Renderer->UploadParameters(Game, Args);
+    CapturePenroseFrame();
+    if (std::getenv("NPGS_WORLD_SMOKE"))
+        std::cout << "SINGLE_FILE method=" << (Single.Separated ? "separated" : "hamilton")
+                  << " mode=" << Args.ObserverMode << " spin=" << Args.Spin << " mass=" << Args.BlackHoleMassSol
+                  << " r=" << glm::length(SinglePosition) << " content=" << Policy.y
+                  << " prepass=" << Args.Prepass << " grid=" << Args.Grid << std::endl;
+}

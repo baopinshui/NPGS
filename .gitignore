@@ -391,3 +391,4 @@ vcpkg-manifest-install.log
 /BlackHoleDemo/vcpkg_installed/
 /BlackHoleDemo/bin/
 /BlackHoleDemo/obj/
+.glsld/

@@ -1,0 +1,14 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- vcpkg only scans imports after linking. An incremental clean can remove
+       the DLLs on a later build that skips the linker. Use the last link's list. -->
+  <Target Name="RestoreAppLocalDependencies" AfterTargets="Build"
+          Condition="'$(VcpkgApplocalDeps)' == 'true' and Exists('$(IntDir)vcpkg.applocal.log')">
+    <ReadLinesFromFile File="$(IntDir)vcpkg.applocal.log">
+      <Output TaskParameter="Lines" ItemName="AppLocalOutput" />
+    </ReadLinesFromFile>
+    <ItemGroup>
+      <AppLocalSource Include="@(AppLocalOutput->'$(_ZVcpkgCurrentInstalledDir)$(_ZVcpkgConfigSubdir)bin\%(Filename)%(Extension)')" />
+    </ItemGroup>
+    <Copy SourceFiles="@(AppLocalSource)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

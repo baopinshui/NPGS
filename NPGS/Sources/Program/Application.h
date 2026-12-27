@@ -109,6 +109,10 @@ private:
 
         double OpticalFactor(const FKerrPoint& Point, const glm::dvec3& Position) const;
     };
+#ifdef NPGS_SINGLE_FILE_DEMO
+    void UploadDemoFrame(const FSingleCameraFrame& Single, const World::FWorldObserver& Observer,
+                     const glm::dvec3& SinglePosition, const glm::dvec4& LocalDirection);
+#endif
     std::optional<FSingleCameraFrame> SingleCameraFrame() const;
     std::optional<FSingleCameraFrame> ReadSingleDemoDebug() const;
     World::FWorldObserver ReadCameraGeodesic(const FSingleCameraFrame* Single) const;

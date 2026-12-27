@@ -7,10 +7,12 @@ BLACK_HOLE_ARG(glm::vec4, ie1_up)                  // 四维相机数据
 BLACK_HOLE_ARG(glm::vec4, ie2_up)
 BLACK_HOLE_ARG(glm::vec4, ie3_up)
 BLACK_HOLE_ARG(glm::vec4, iU_up)
+#ifndef NPGS_COMPACT_CAMERA_ARGS
 BLACK_HOLE_ARG(glm::mat4x4, CameraView)          // 镜头在机身中的系数；类空为 -cU/缩放R/缩放V/缩放H
 BLACK_HOLE_ARG(glm::vec4, CameraProjection)     // x:类空双曲视场, y:c或时间定向, z:桥接1/gamma, sign(w):机身U²；abs(w)=2启用RayFrame，0为旧接口
 BLACK_HOLE_ARG(glm::mat4x4, CameraRayFrame)     // 近视界类空机身的 (W,E)
 BLACK_HOLE_ARG(glm::vec4, CameraRadialFrame)   // 各机身轴的 dr/dlambda
+#endif
 BLACK_HOLE_ARG(int, iCamDataCoordisOutgoing)     // 1为outgoing, 0为ingoing
 BLACK_HOLE_ARG(int, DEBUG)
 BLACK_HOLE_ARG(int, Prepass)

@@ -120,6 +120,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=HERE / "build")
     parser.add_argument("--install", action="store_true", help="Install into Assets/Shaders")
+    parser.add_argument("--destination", type=Path, help="Override the runtime shader folder for --install")
+    parser.add_argument("--exclude", action="append", default=[], help="Skip an exact output name")
+    parser.add_argument("--reuse-from", type=Path, help="Read validated modules from another build directory")
     parser.add_argument("--only", action="append", help="Output-name substring; may be repeated")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--glslang", type=Path,
@@ -139,10 +142,16 @@ def main():
     }, indent=2), encoding="utf-8")
     metadata_file = directory / "manifest.json"
     old = json.loads(metadata_file.read_text(encoding="utf-8")) if metadata_file.exists() else {}
+    reuse = {}
+    if args.reuse_from:
+        index = args.reuse_from / "manifest.json"
+        if index.is_file():
+            reuse = json.loads(index.read_text(encoding="utf-8"))
     manifest = read_manifest()
     active_outputs = {entry[1] for entry in manifest}
     old = {name: record for name, record in old.items() if name in active_outputs}
-    entries = [e for e in manifest if not args.only or any(name in e[1] for name in args.only)]
+    entries = [e for e in manifest if e[1] not in args.exclude
+               and (not args.only or any(name in e[1] for name in args.only))]
     if not entries:
         raise ValueError("No shader matched --only")
 
@@ -157,14 +166,14 @@ def main():
         signature = hashlib.sha256(json.dumps(signature_data, sort_keys=True).encode()).hexdigest()
         target = directory / output
         cached = old.get(output, {})
-        # A clean intermediate directory can reuse an installed module when the
-        # toolchain, macros, dependencies and module bytes all match its manifest.
-        if not target.exists() and cached.get("input_hash") == signature:
-            for mirror in (ROOT / "Assets/Shaders", ROOT / "Win64/Assets/Shaders"):
-                installed = mirror / output
-                if installed.is_file() and digest(installed) == cached.get("sha256"):
-                    shutil.copyfile(installed, target)
-                    break
+        # Share only identical modules. Revalidate the local copy before installation.
+        if cached.get("input_hash") != signature or not target.exists():
+            candidate = reuse.get(output, {})
+            if candidate.get("input_hash") == signature:
+                other = args.reuse_from / output
+                if other.is_file() and digest(other) == candidate["sha256"]:
+                    shutil.copyfile(other, target)
+                    cached = candidate
         if not (target.exists() and cached.get("input_hash") == signature and cached.get("sha256") == digest(target)):
             print(f"Compile {output}", flush=True)
             # 对所有模块使用相同顺序；先清理复合状态，再构造 SSA 并执行完整 -O。
@@ -214,13 +223,15 @@ def main():
             except Exception as error:
                 errors.append(str(error))
     old.update(metadata)
-    metadata_file.write_text(json.dumps(old, indent=2), encoding="utf-8")
+    pending = metadata_file.with_suffix(".pending")
+    pending.write_text(json.dumps(old, indent=2), encoding="utf-8")
+    pending.replace(metadata_file)
     if errors:
         raise RuntimeError("\n".join(errors))
     if args.install:
         install([directory / name for name in metadata],
-                [ROOT / "Assets/Shaders"], metadata, directory)
-    print(f"Validated {len(metadata)} modules" + ("; installed into Assets/Shaders" if args.install else ""))
+                [args.destination or ROOT / "Assets/Shaders"], metadata, directory)
+    print(f"Validated {len(metadata)} modules" + ("; installed" if args.install else ""))
 
 
 if __name__ == "__main__":

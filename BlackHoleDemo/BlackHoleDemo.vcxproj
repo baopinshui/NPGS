@@ -1,0 +1,85 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{5D5CF8E6-EFA6-4D18-A2A2-338019AA9099}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword>
+    <RootNamespace>BlackHoleDemo</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Debug'">true</UseDebugLibraries>
+    <UseDebugLibraries Condition="'$(Configuration)'!='Debug'">false</UseDebugLibraries>
+    <PlatformToolset>v143</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="PropertySheets">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <PropertyGroup>
+    <EngineRoot>$(ProjectDir)..\NPGS\</EngineRoot>
+    <VcpkgEnableManifest>true</VcpkgEnableManifest>
+    <VcpkgManifestRoot>$(EngineRoot)</VcpkgManifestRoot>
+    <OutDir>$(ProjectDir)bin\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(ProjectDir)obj\$(Platform)\$(Configuration)\</IntDir>
+    <LocalDebuggerWorkingDirectory>$(OutDir)</LocalDebuggerWorkingDirectory>
+    <ShaderPython Condition="'$(ShaderPython)' == ''">python</ShaderPython>
+    <IncludePath>$(ProjectDir)Sources;$(EngineRoot)Sources;$(EngineRoot)Sources\Program;$(IncludePath)</IncludePath>
+    <ExternalIncludePath>$(VULKAN_SDK)\Include;$(ExternalIncludePath)</ExternalIncludePath>
+    <LibraryPath>$(VULKAN_SDK)\Lib;$(LibraryPath)</LibraryPath>
+    <LibSuffix Condition="'$(Configuration)'=='Debug'">d</LibSuffix>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <LanguageStandard>stdcpplatest</LanguageStandard>
+      <WarningLevel>Level3</WarningLevel>
+      <ConformanceMode>true</ConformanceMode>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <PreprocessorDefinitions>NPGS_SINGLE_FILE_DEMO;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PrecompiledHeader>Use</PrecompiledHeader>
+      <PrecompiledHeaderFile>stdafx.h</PrecompiledHeaderFile>
+      <ForcedIncludeFiles>stdafx.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <AdditionalDependencies>vulkan-1.lib;spirv-cross-core$(LibSuffix).lib;spirv-cross-cpp$(LibSuffix).lib;spirv-cross-glsl$(LibSuffix).lib;spirv-cross-reflect$(LibSuffix).lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="Sources\main.cpp" />
+    <ClInclude Include="Sources\DemoArgs.h" />
+    <ClInclude Include="Sources\DemoCamera.inl" />
+    <ClInclude Include="Sources\DemoRenderer.inl" />
+    <ClCompile Include="..\NPGS\Sources\stdafx.cpp">
+      <PrecompiledHeader>Create</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\NPGS\Sources\Engine\**\*.cpp" />
+    <ClCompile Include="..\NPGS\Sources\ExternalImpl\*.cpp" />
+    <ClCompile Include="..\NPGS\Sources\Program\*.cpp" Exclude="..\NPGS\Sources\Program\main.cpp" />
+    <None Include="..\NPGS\Sources\Engine\Shaders\新黑洞单文件\*.glsl" />
+    <None Include="BuildShaders.py" />
+    <None Include="README.md" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Import Project="..\NPGS\RuntimeDependencies.targets" />
+  <Target Name="PrepareDemoAssets" AfterTargets="Build" Condition="'$(SkipShaderBuild)' != 'true'">
+    <Exec Command="&quot;$(ShaderPython)&quot; &quot;$(ProjectDir)BuildShaders.py&quot; --output &quot;$(OutDir)Assets\Shaders&quot;" />
+    <ItemGroup>
+      <DemoAsset Include="$(EngineRoot)Assets\**\*" Exclude="$(EngineRoot)Assets\Shaders\**\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(DemoAsset)" DestinationFiles="@(DemoAsset->'$(OutDir)Assets\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

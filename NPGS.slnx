@@ -7,4 +7,9 @@
     <Platform Name="x86" />
   </Configurations>
   <Project Path="NPGS/NPGS.vcxproj" Id="e762c31b-f438-43b2-ab99-ac3f0dacc2c3" />
+  <Project Path="BlackHoleDemo/BlackHoleDemo.vcxproj" Id="5d5cf8e6-efa6-4d18-a2a2-338019aa9099">
+    <BuildType Solution="Package|*" Project="Release" />
+    <Platform Project="x64" />
+    <Build Solution="*|x86" Project="false" />
+  </Project>
 </Solution>

@@ -59,6 +59,9 @@ public:
     void UploadWorldScene(const World::FWorldSceneGpu& Scene, const World::FWorldSurfacesGpu& Surfaces = {});
     void SetWorldCatalog(const World::FCatalogFrame& Frame);
     void SetSceneEnabled(bool Enabled) { _SceneEnabled = Enabled; }
+#ifdef NPGS_SINGLE_FILE_DEMO
+    void SelectSingleMethod(bool Separated);
+#endif
     void SetDemoBackground(int Mode) { _DemoBackground = Mode; }
     bool IsWorldSkyReady() const;
     const std::vector<World::FCatalogObservationQuery>& ObservationQueries() const { return _ObservationQueries; }
@@ -79,6 +82,10 @@ public:
 private:
     void InitializeAttachments();
     bool _SceneEnabled = true;
+#ifdef NPGS_SINGLE_FILE_DEMO
+    void BindDemoTextures();
+    bool _Separated = false;
+#endif
     int _DemoBackground = 0;
     void LoadAssets();
     void CreatePipelines();
