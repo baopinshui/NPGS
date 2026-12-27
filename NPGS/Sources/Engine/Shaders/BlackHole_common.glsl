@@ -26,7 +26,7 @@ fixed position even between the inner and outer static limits.
 
 [ 哈密顿方程法的已知问题 / Known Issues with the Hamiltonian Method ]
 
-1. 对于角动量接近临界值的光线，先进和推迟 Kerr–Schild 坐标下的积分都可能
+1. 对于角动量接近临界值的光线，内流和外流 Kerr–Schild 坐标下的积分都可能
    在内视界附近失去数值稳定性，画面中会出现黑线。
    For rays with near-critical angular momentum, integration can become unstable
    near the inner horizon in both ingoing and outgoing Kerr–Schild coordinates.
@@ -45,6 +45,10 @@ fixed position even between the inner and outer static limits.
 4. 对于反复穿越视界的束缚光线，守恒量的数值漂移会使画面中黑色月牙的边缘扭曲。
    For bound rays that repeatedly cross the horizons, numerical drift in the
    constants of motion can distort the edge of the black crescent.
+
+5. 在虚电荷等特殊情况下，哈密顿方程法的数值误差较大。
+   Numerical errors in the Hamiltonian method are larger in special cases
+   such as those involving imaginary charge.
 
 --------------------------------------------------------------------------------
 
