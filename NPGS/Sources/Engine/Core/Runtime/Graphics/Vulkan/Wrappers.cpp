@@ -995,7 +995,12 @@ FVulkanBuffer::FVulkanBuffer(const vk::BufferCreateInfo& CreateInfo)
 
 FVulkanBuffer::FVulkanBuffer(vk::Device Device, const vk::PhysicalDeviceMemoryProperties& PhysicalDeviceMemoryProperties,
                              const vk::BufferCreateInfo& CreateInfo)
-    : Base(Device), _PhysicalDeviceMemoryProperties(&PhysicalDeviceMemoryProperties)
+    :
+    Base(Device),
+    _PhysicalDeviceMemoryProperties(&PhysicalDeviceMemoryProperties),
+    _Allocator(nullptr),
+    _Allocation(nullptr),
+    _AllocationInfo{}
 {
     _ReleaseInfo = "Buffer destroyed successfully.";
     _Status      = CreateBuffer(CreateInfo);
@@ -1479,7 +1484,12 @@ FVulkanImage::FVulkanImage(vk::ImageCreateInfo& CreateInfo)
 
 FVulkanImage::FVulkanImage(vk::Device Device, const vk::PhysicalDeviceMemoryProperties& PhysicalDeviceMemoryProperties,
                            const vk::ImageCreateInfo& CreateInfo)
-    : Base(Device), _PhysicalDeviceMemoryProperties(&PhysicalDeviceMemoryProperties)
+    :
+    Base(Device),
+    _PhysicalDeviceMemoryProperties(&PhysicalDeviceMemoryProperties),
+    _Allocator(nullptr),
+    _Allocation(nullptr),
+    _AllocationInfo{}
 {
     _ReleaseInfo = "Image destroyed successfully.";
     _Status      = CreateImage(CreateInfo);
