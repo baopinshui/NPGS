@@ -503,7 +503,8 @@ FVulkanDeviceMemory::FVulkanDeviceMemory(vk::Device Device, const vk::PhysicalDe
     _PhysicalDeviceMemoryProperties(&PhysicalDeviceMemoryProperties),
     _MappedDataMemory(nullptr),
     _MappedTargetMemory(nullptr),
-    _bPersistentlyMapped(false)
+    _bPersistentlyMapped(false),
+    _bHostingVma(false)
 {
     _ReleaseInfo = "Device memory freed successfully.";
     _Status      = AllocateDeviceMemory(AllocateInfo);
@@ -526,7 +527,8 @@ FVulkanDeviceMemory::FVulkanDeviceMemory(VmaAllocator Allocator, const VmaAlloca
     _PhysicalDeviceMemoryProperties(&FVulkanCore::GetClassInstance()->GetPhysicalDeviceMemoryProperties()),
     _MappedDataMemory(nullptr),
     _MappedTargetMemory(nullptr),
-    _bPersistentlyMapped(false)
+    _bPersistentlyMapped(false),
+    _bHostingVma(false)
 {
     _ReleaseInfo = "Device memory freed successfully.";
     _Status      = AllocateDeviceMemory(AllocationCreateInfo, MemoryRequirements);
