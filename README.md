@@ -93,9 +93,9 @@ NPGS is still in early development, and many features remain experimental. A sub
 
 Visual results alone are a poor guide to the reliability of the underlying physical models and numerical methods. Before using this code as a reference or porting it, carefully check the physical assumptions, the range of validity of the algorithms and the implementation details.
 
-**在我负责的部分中，目前最值得参考的可能仍是黑洞渲染。**
+**在我(baopinsui)负责的部分中，目前最值得参考的可能仍是黑洞渲染。**
 
-**Of the parts of this project I’m responsible for, the black hole renderer may still be the most useful reference.**
+**Of the parts of this project I (baopinsui) am responsible for, the black hole renderer may still be the most useful reference.**
 
 ## 编译与启动 / Build and run
 
