@@ -116,27 +116,30 @@ static FPenGrid BuildPenroseGrid(const Pen::Model& m, Pen::Band band,
 static void PenroseControls(Pen::Session& session)
 {
     auto& state=session.Plot;
-    if(ImGui::CollapsingHeader("Penrose: conformal coordinates / 3-cycle"))
+    if(ImGui::CollapsingHeader("Penrose 共形图 / Conformal map (3-cycle)"))
     {
-        ImGui::TextWrapped("Symmetry-axis Kerr-Newman (1+1), with THREE identified universes. This is not a causal projection of every 4D direction.");
-        ImGui::Checkbox("Global Killing-time rolling",&state.FollowTime);
+        ImGui::TextWrapped("仅表示对称轴上的因果结构 / Kerr-Newman axis only (1+1), 3 universes");
+        ImGui::Checkbox("跟随 Killing 时间 / Follow Killing time",&state.FollowTime);
         ImGui::SameLine();
-        if(ImGui::Button("Reset time offset"))state.RollingTime=0.0;
-        ImGui::Text("Shared time offset: %.8g Rs/c",state.RollingTime);
-        ImGui::InputDouble("Equal-t spacing",&state.GridTimeStep,0.5,2.0,"%.3f");
+        if(ImGui::Button("重置偏移 / Reset offset"))state.RollingTime=0.0;
+        ImGui::Text("时间偏移 / Offset: %.8g Rs/c",state.RollingTime);
+        ImGui::SetNextItemWidth(170.0f);
+        ImGui::InputDouble("等时线间距 / t spacing",&state.GridTimeStep,0.5,2.0,"%.3f");
         state.GridTimeStep=std::clamp(state.GridTimeStep,0.01,1e6);
-        ImGui::Text("Trace: %zu steps / %zu chart switches / %zu horizon crossings",
+        ImGui::Text("步数 Steps %zu | 换系 KS switches %zu | 穿越视界 Crossings %zu",
                     session.AcceptedSteps,session.ChartChanges,session.HorizonCrossings);
-        ImGui::Text("Scene universe: %d | diagram: %d",session.SceneUniverse,
+        ImGui::Text("宇宙 Universe %d | 图中 Diagram %d",session.SceneUniverse,
                     state.Physics.Kind==Pen::Geometry::NoHorizon?session.SceneUniverse:
                     Pen::Mod3(session.Current.UniverseIndex));
         ImGui::TextWrapped("%s",session.Status.c_str());
-        ImGui::TextWrapped("%s",state.Message.c_str());
-        static const char* choices="I (right exterior)\0I' (left exterior)\0II\0III (left inner)\0III' (right inner)\0IV\0Extremal exterior\0Extremal interior\0No horizon\0\0";
-        ImGui::Combo("Initial atlas block",&state.AnchorChoice,choices);
-        if(ImGui::Button("Re-anchor here / clear trail"))
+        if (state.Message != session.Status)
+            ImGui::TextWrapped("%s",state.Message.c_str());
+        static const char* choices="I (右外区 Right exterior)\0I' (左外区 Left exterior)\0II\0III (左内区 Left inner)\0III' (右内区 Right inner)\0IV\0极端外区 Extremal exterior\0极端内区 Extremal interior\0无视界 No horizon\0\0";
+        ImGui::SetNextItemWidth(280.0f);
+        ImGui::Combo("起始区 / Initial block",&state.AnchorChoice,choices);
+        if(ImGui::Button("重新定位并清空轨迹 / Re-anchor & clear trail"))
             session.Reanchor(static_cast<Pen::Region>(state.AnchorChoice));
-        ImGui::TextWrapped("Re-anchor only chooses a new initial sheet. Subsequent cells come from ordered numerical path events, never from CausalSign.");
+        ImGui::TextWrapped("仅重设起点，后续区域由穿越事件决定 / Only the start changes. Crossings determine later blocks.");
     }
 }
 
@@ -154,22 +157,22 @@ static void DrawPenrosePanel(ImDrawList* draw, ImVec2 topLeft, ImVec2 size,
     const ImU32 outer=IM_COL32(255,130,110,220), inner=IM_COL32(120,170,255,220);
     const ImU32 extremal=IM_COL32(240,200,100,230), zero=IM_COL32(240,110,180,230);
     const ImU32 trail=IM_COL32(0,220,240,210), now=IM_COL32(255,225,65,255);
-    draw->AddText(ImVec2(topLeft.x+8,topLeft.y+7),white,"Carter-Penrose: local window / 3-cycle");
+    draw->AddText(ImVec2(topLeft.x+8,topLeft.y+7),white,"Penrose 图 / 3-cycle");
     char label[200];
-    const char* kind=m.Kind==Pen::Geometry::TwoSimpleHorizons?"simple horizons":
-                     m.Kind==Pen::Geometry::DoubleHorizon?"double horizon":"no horizon";
-    std::snprintf(label,sizeof(label),"%s | universe %d | t0 %.4g",kind,
+    const char* kind=m.Kind==Pen::Geometry::TwoSimpleHorizons?"双视界 2H":
+                     m.Kind==Pen::Geometry::DoubleHorizon?"重根 Ext.":"无视界 0H";
+    std::snprintf(label,sizeof(label),"%s | 宇宙 U%d | t0 %.4g",kind,
                   !showObserver||m.Kind==Pen::Geometry::NoHorizon?session.SceneUniverse:Pen::Mod3(sample.UniverseIndex),state.RollingTime);
     draw->AddText(ImVec2(topLeft.x+8,topLeft.y+24),white,label);
     if(!showObserver)
-        draw->AddText(ImVec2(topLeft.x+8,topLeft.y+42),white,"Spacetime geometry / free camera");
+        draw->AddText(ImVec2(topLeft.x+8,topLeft.y+42),white,"自由相机 / Free camera");
     else if(!state.HasAnchor)
-        draw->AddText(ImVec2(topLeft.x+8,topLeft.y+42),outer,"Atlas unresolved: open Penrose controls.");
+        draw->AddText(ImVec2(topLeft.x+8,topLeft.y+42),outer,"未定位 / Check Penrose");
     else
     {
-        std::snprintf(label,sizeof(label),"Block %s | %zu samples | %s",
+        std::snprintf(label,sizeof(label),"区 %s | %zu 点 | %s",
             Pen::RegionName(m.CellRegion(state.CurrentCell)),state.History.size(),
-            session.Geodesic?"integrator trace":sample.TimeKind==Pen::Clock::OutgoingKS?"outgoing KS":"ingoing KS");
+            session.Geodesic?"轨迹 Trace":sample.TimeKind==Pen::Clock::OutgoingKS?"外流 Out KS":"内流 In KS");
         draw->AddText(ImVec2(topLeft.x+8,topLeft.y+42),white,label);
     }
     Pen::Point observerPoint;
@@ -355,19 +358,22 @@ static void DrawPenrosePanel(ImDrawList* draw, ImVec2 topLeft, ImVec2 size,
     if(haveObserverPoint)
         draw->AddCircleFilled(screenXY(observerPoint.X(),centerT),4.5f,now);
     draw->PopClipRect();
-    draw->AddText(ImVec2(topLeft.x+8,bottomRight.y-19),white,
-                  m.Spherical()?"t: blue | r: gray | r=0 singular: pink":
-                                "t: blue | r: gray | r=0 regular: pink");
+    ImVec2 legend(topLeft.x+8, bottomRight.y-19);
+    draw->AddText(legend, gridT | IM_COL32_A_MASK, "t");
+    legend.x += ImGui::CalcTextSize("t  ").x;
+    draw->AddText(legend, gridR | IM_COL32_A_MASK, "r");
+    legend.x += ImGui::CalcTextSize("r  ").x;
+    draw->AddText(legend, zero, m.Spherical() ? "r=0 奇点 Singular" : "r=0 正则 Regular");
     draw->PopClipRect();
 }
 // ---------- BL / de-dragged top-view adapter ----------
 namespace Orb = Npgs::DebugOrbit;
 static void OrbitControls(Orb::Session& state)
 {
-    ImGui::Text("XZ trajectory  [KS/BL hotfix 2]");
+    ImGui::Text("XZ 轨迹 / Orbit");
     ImGui::RadioButton("Boyer-Lindquist##XZ_BL",&state.Mode,0);
-    if(ImGui::GetContentRegionAvail().x>=460.0f)ImGui::SameLine();
-    ImGui::RadioButton("BL minus ZAMO (radius preserved)##XZ_ZAMO",&state.Mode,1);
+    if(ImGui::GetContentRegionAvail().x>=510.0f)ImGui::SameLine();
+    ImGui::RadioButton("BL - ZAMO (去除拖拽 / de-dragged)##XZ_ZAMO",&state.Mode,1);
 }
 static std::vector<double> EquatorialCTCRoots(const Pen::Model& m)
 {
@@ -460,6 +466,15 @@ static void DrawTopSpecialSurfaces(ImDrawList* draw,const ImVec2& center,double 
     if(m.A!=0.0)circle(std::abs(m.A),IM_COL32(255,0,255,255),1.8f);
 }
 
+static void DrawTopLegend(ImDrawList* draw, ImVec2 origin, ImU32 yellow, ImU32 green, ImU32 cyan)
+{
+    draw->AddText(origin, yellow, "视线 Look");
+    origin.x += ImGui::CalcTextSize("视线 Look  ").x;
+    draw->AddText(origin, green, "速度 v");
+    origin.x += ImGui::CalcTextSize("速度 v  ").x;
+    draw->AddText(origin, cyan, "轨迹 Trail");
+}
+
 template<class THistory>
 static void DrawFreeKSTopPanel(ImDrawList* draw,ImVec2 topLeft,ImVec2 size,
                                const Pen::Model& m,const glm::vec3& camPos,
@@ -471,8 +486,8 @@ static void DrawFreeKSTopPanel(ImDrawList* draw,ImVec2 topLeft,ImVec2 size,
     draw->AddRectFilled(topLeft,bottomRight,IM_COL32(15,20,30,255));
     const ImU32 text=IM_COL32(215,220,235,235),yellow=IM_COL32(255,230,30,255);
     const ImU32 green=IM_COL32(50,245,90,255),axis=IM_COL32(100,100,110,150);
-    draw->AddText(ImVec2(topLeft.x+8,topLeft.y+7),text,"Top view: current Kerr-Schild (free camera)");
-    draw->AddText(ImVec2(topLeft.x+8,topLeft.y+25),text,"Direct KS (x,-z): no BL / ZAMO transform");
+    draw->AddText(ImVec2(topLeft.x+8,topLeft.y+7),text,"俯视 Top | Kerr-Schild");
+    draw->AddText(ImVec2(topLeft.x+8,topLeft.y+25),text,"直接投影 Direct (x,-z)");
 
     const float header=52.0f,footer=20.0f;
     if(size.x<40.0f||size.y<=header+footer){draw->PopClipRect();return;}
@@ -511,7 +526,7 @@ static void DrawFreeKSTopPanel(ImDrawList* draw,ImVec2 topLeft,ImVec2 size,
     arrow(camVel,green,true);arrow(camDir,yellow,false);
     draw->AddCircleFilled(current,4.5f,yellow);
     draw->PopClipRect();
-    draw->AddText(ImVec2(topLeft.x+8,bottomRight.y-17),text,"Yellow: KS look | Green: KS velocity | Cyan: KS trail");
+    DrawTopLegend(draw, ImVec2(topLeft.x+8,bottomRight.y-17), yellow, green, IM_COL32(0,210,245,210));
     draw->PopClipRect();
 }
 
@@ -525,10 +540,10 @@ static void DrawOrbitPanel(ImDrawList* draw,ImVec2 topLeft,ImVec2 size,
     const ImU32 text=IM_COL32(215,220,235,235),yellow=IM_COL32(255,230,30,255);
     const ImU32 green=IM_COL32(50,245,90,255),cyan=IM_COL32(0,210,245,210);
     draw->AddText(ImVec2(topLeft.x+8,topLeft.y+7),text,state.Mode==0?
-                  "Top view: Boyer-Lindquist":"Top: BL - ZAMO / same radius");
+                  "俯视 Top | Boyer-Lindquist":"俯视 Top | BL - ZAMO");
     if(!state.Ready)
     {
-        draw->AddText(ImVec2(topLeft.x+8,topLeft.y+26),text,"Waiting for first snapshot.");
+        draw->AddText(ImVec2(topLeft.x+8,topLeft.y+26),text,"等待首帧 / Waiting for frame");
         draw->PopClipRect();return;
     }
     const auto& m=state.Physics;
@@ -547,11 +562,11 @@ static void DrawOrbitPanel(ImDrawList* draw,ImVec2 topLeft,ImVec2 size,
             if(!u.Limit)
                 std::snprintf(label,sizeof(label),"U^Z (0,r): %.5g  %.5g",
                     u.Components[0],u.Components[1]);
-            else std::snprintf(label,sizeof(label),"U^Z: horizon limit (scaled direction below)");
+            else std::snprintf(label,sizeof(label),"U^Z: 视界极限 / Horizon limit");
             draw->AddText(ImVec2(topLeft.x+8,topLeft.y+25),text,label);
             if(!u.Limit)
                 std::snprintf(label,sizeof(label),"U^Z (theta,phi): %.5g  %.5g",u.Components[2],u.Components[3]);
-            else std::snprintf(label,sizeof(label),"Direction evaluated from sqrt(|Delta|) U^Z");
+            else std::snprintf(label,sizeof(label),"方向 Dir: sqrt(|Delta|) U^Z");
             draw->AddText(ImVec2(topLeft.x+8,topLeft.y+42),text,label);
             Orb::Vec4 local=u.Scaled;
             const double denom=local[0];
@@ -560,12 +575,12 @@ static void DrawOrbitPanel(ImDrawList* draw,ImVec2 topLeft,ImVec2 size,
                 for(int j=1;j<4;++j)local[j]/=denom;
                 std::snprintf(label,sizeof(label),"v^Z (r,theta,phi): %.4g  %.4g  %.4g",local[1],local[2],local[3]);
             }
-            else std::snprintf(label,sizeof(label),"U^Z_0 = 0: velocity arrow shows spatial U direction");
+            else std::snprintf(label,sizeof(label),"U^Z_0 = 0 | 方向 Dir: U^i");
             draw->AddText(ImVec2(topLeft.x+8,topLeft.y+59),text,label);
             velocity=Orb::DisplayLocal(g,g.Phi+state.Correction,local);
             haveVelocity=std::isfinite(Orb::Norm3(velocity))&&Orb::Norm3(velocity)>1e-12;
         }
-        else draw->AddText(ImVec2(topLeft.x+8,topLeft.y+25),text,"ZAMO angular frame singular at this event.");
+        else draw->AddText(ImVec2(topLeft.x+8,topLeft.y+25),text,"ZAMO 标架奇异 / Singular frame");
         if(d.Valid)
         {
             // Keep the complete optical forward FOUR-vector, including its
@@ -576,8 +591,8 @@ static void DrawOrbitPanel(ImDrawList* draw,ImVec2 topLeft,ImVec2 size,
     }
     else
     {
-        draw->AddText(ImVec2(topLeft.x+8,topLeft.y+25),text,"Trajectory / arrows transformed from the current KS chart.");
-        draw->AddText(ImVec2(topLeft.x+8,topLeft.y+42),text,"Unresolved BL horizon winding is not joined by a chord.");
+        draw->AddText(ImVec2(topLeft.x+8,topLeft.y+25),text,"轨迹与箭头 / KS -> BL");
+        draw->AddText(ImVec2(topLeft.x+8,topLeft.y+42),text,"视界处断线 / Horizon gaps");
         velocity=Orb::BLDirection(m,g,state.Current,tangent,state.Clock);
         look=Orb::BLDirection(m,g,state.Current,lookAxis,state.Clock);
         haveVelocity=std::isfinite(Orb::Norm3(velocity))&&Orb::Norm3(velocity)>1e-12;
@@ -588,10 +603,10 @@ static void DrawOrbitPanel(ImDrawList* draw,ImVec2 topLeft,ImVec2 size,
         std::snprintf(blGap,sizeof(blGap),"%.3g",state.LastBLChartGap);
     if(std::isfinite(state.LastDeDraggedChartGap))
         std::snprintf(zGap,sizeof(zGap),"%.3g",state.LastDeDraggedChartGap);
-    std::snprintf(label,sizeof(label),"KS changes: %zu | BL gap %s | Z gap %s Rs",
+    std::snprintf(label,sizeof(label),"换系 KS %zu | 偏差 Gap BL %s Z %s Rs",
         state.ChartChanges,blGap,zGap);
     draw->AddText(ImVec2(topLeft.x+8,topLeft.y+76),text,label);
-    std::snprintf(label,sizeof(label),"Trace restarts: %zu | angular integration gaps: %zu",
+    std::snprintf(label,sizeof(label),"重启 Resets %zu | 角积分断点 Gaps %zu",
         state.Discontinuities,state.AngularFailures);
     draw->AddText(ImVec2(topLeft.x+8,topLeft.y+93),text,label);
     const double radius=std::max({1.5,
@@ -656,7 +671,7 @@ static void DrawOrbitPanel(ImDrawList* draw,ImVec2 topLeft,ImVec2 size,
         draw->AddCircleFilled(p,4.5f,yellow);
     }
     draw->PopClipRect();
-    draw->AddText(ImVec2(topLeft.x+8,bottomRight.y-32),text,"Yellow: look axis | Green: velocity | Cyan: trail");
+    DrawTopLegend(draw, ImVec2(topLeft.x+8,bottomRight.y-32), yellow, green, cyan);
     draw->AddText(ImVec2(topLeft.x+8,bottomRight.y-16),cyan,state.Status.c_str());
     draw->PopClipRect();
 }
@@ -748,13 +763,31 @@ void FApplication::RenderDebugUI()
         ImGui::SetNextWindowPos(ImVec2(20.0f, std::max(20.0f, float(_WindowSize.height) - 540.0f)),
             ImGuiCond_FirstUseEver);
     }
-    if(!ImGui::Begin("Black Hole Topology Map"))
+    if(!ImGui::Begin("黑洞拓扑图 / Black Hole Topology Map"))
     { ImGui::End(); return; }
 
     // BL/ZAMO modes apply only to the geodesic observer. Free/orbit camera
     // always shows the currently used KS spatial coordinates directly.
     if(_bGeodesicMode) OrbitControls(_Debug.Orbit);
-    else ImGui::TextUnformatted("XZ view: current Kerr-Schild coordinates (free camera)");
+    else
+    {
+        // 用本帧主画面的分片符号；相机本身的类光极限与类空镜头的零能接缝分开显示。
+        const char* camera = "未知 N/A";
+        if (View && _World.ObserverValid)
+        {
+            if (View->Observer.OpticalScale == 0.0)
+                camera = "类光极限 Null limit";
+            else if (_World.Gpu.CausalSign < 0)
+                camera = "类时 Timelike";
+            else if (_World.Gpu.CameraEnergyScale == 0.0)
+                camera = "类空 Spacelike | 接缝 Seam";
+            else
+                camera = _World.Gpu.CameraTopology.w < 0
+                    ? "类空 Spacelike | 分片 Sheet -"
+                    : "类空 Spacelike | 分片 Sheet +";
+        }
+        ImGui::Text("相机 Camera: %s  |  XZ: Kerr-Schild", camera);
+    }
     ImGui::Separator();
     if(!ImGui::BeginChild("##DebugUIBody",ImVec2(0.0f,0.0f),false))
     { ImGui::EndChild(); ImGui::End(); return; }
@@ -790,14 +823,14 @@ void FApplication::RenderDebugUI()
     glm::vec3 camPos;
     glm::vec3 camDir;
     glm::vec3 camVel;
-    float physical_speed = 0.0f;
+    double physical_speed = 0.0;
 
     if (View)
     {
         camPos = glm::vec3(Position);
         camDir = glm::normalize(glm::vec3(View->Look));
         camVel = glm::vec3(Tangent);
-        physical_speed = _bGeodesicMode ? float(_Geodesic.LocalSpeed(a, Q))
+        physical_speed = _bGeodesicMode ? _Geodesic.LocalSpeed(a, Q)
             : float(glm::length(glm::dvec3(Tangent)) / std::abs(Tangent.w));
     }
     else if (_bGeodesicMode)
@@ -807,7 +840,7 @@ void FApplication::RenderDebugUI()
         camDir = glm::vec3(_Geodesic.LookRay(_FreeCamera->GetOrientation()));
         if (glm::length(camDir) > 1e-6f) camDir = glm::normalize(camDir);
         camVel = glm::vec3(_Geodesic.Tangent());
-        physical_speed = static_cast<float>(_Geodesic.LocalSpeed(a, Q));
+        physical_speed = _Geodesic.LocalSpeed(a, Q);
     }
     else
     {
@@ -876,21 +909,21 @@ void FApplication::RenderDebugUI()
         t_BL = Position.w + dir * 0.5 * F_r;
     }
 
-    if(ImGui::CollapsingHeader("Coordinates / physics / propulsion", ImGuiTreeNodeFlags_DefaultOpen))
+    if(ImGui::CollapsingHeader("坐标、物理与推进 / Coordinates, physics & propulsion", ImGuiTreeNodeFlags_DefaultOpen))
     {
-    ImGui::Text("--- Coordinates & Physics ---");
+    ImGui::Text("坐标与物理 / Coordinates & physics");
 
     if (_bGeodesicMode || View)
     {
         // 1. 判断并高亮显示当前处于哪个坐标系 (Chart)
         const char* chartName =
-            Outgoing ? "Outgoing Kerr-Schild" : "Ingoing Kerr-Schild";
-        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.0f, 1.0f), "[Chart]: %s", chartName);
+            Outgoing ? "外流 Outgoing KS" : "内流 Ingoing KS";
+        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.0f, 1.0f), "坐标片 Chart: %s", chartName);
         // 2. 显示 4-坐标 X^\mu = (t, x, y, z)
-        ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.8f, 1.0f), "4-Position X^mu (t, x, y, z):");
+        ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.8f, 1.0f), "X^mu (t, x, y, z):");
         ImGui::Text("  %.5f,  %.4f, %.4f, %.4f", Position.w, Position.x, Position.y, Position.z);
         // 3. 显示 4-速度 U^\mu = (U^t, U^x, U^y, U^z)
-        ImGui::TextColored(ImVec4(0.8f, 0.5f, 1.0f, 1.0f), "4-Velocity U^mu (U^t, U^x, U^y, U^z):");
+        ImGui::TextColored(ImVec4(0.8f, 0.5f, 1.0f, 1.0f), "U^mu (U^t, U^x, U^y, U^z):");
         auto tangent = Tangent;
         ImGui::Text("  %.5f,  %.5f, %.5f, %.5f", tangent.w, tangent.x, tangent.y, tangent.z);
 
@@ -954,56 +987,67 @@ void FApplication::RenderDebugUI()
 
         ImGui::PopStyleColor(2);
 
-        ImGui::Text(_Geodesic.CausalSign == -1 && !_Geodesic.BridgeActive ? "Proper Time (tau): %.5f" : "Path parameter (s): %.5f", tau);
+        ImGui::Text(_Geodesic.CausalSign == -1 && !_Geodesic.BridgeActive ? "固有时 Proper time (tau): %.5f" : "路径参数 Path (s): %.5f", tau);
     }
 
     ImGui::Text("r (BL): %.5f Rs", r_ui);
     ImGui::Text("x: %.4f | y: %.4f | z: %.4f (Rs)", camPos.x, camPos.y, camPos.z);
     float zenithAngleDeg = (glm::length(camPos) > 0.0f) ? glm::degrees(acosf(camPos.y / glm::length(camPos))) : 0.0f;
-    ImGui::Text("Zenith Angle: %.4f", zenithAngleDeg);
-    ImGui::Text("Spin (a*): %.4f | Charge (Q*): %.4f%s", 2.0 * a, 2.0 * Q, Q2 < 0.0f ? "i" : "");
-    ImGui::Text(View && !_bGeodesicMode ? "Coordinate speed: %.6f c" : "Local reference speed: %.6f c", physical_speed);
-    ImGui::Checkbox("Auto orbit when geodesic integration stops", &_Settings.AutoOrbitOnGeodesicFailure);
+    ImGui::Text("天顶角 Zenith: %.4f", zenithAngleDeg);
+    ImGui::Text("自旋 Spin (a*): %.4f | 电荷 Charge (Q*): %.4f%s", 2.0 * a, 2.0 * Q, Q2 < 0.0f ? "i" : "");
+    ImGui::Text(View && !_bGeodesicMode ? "坐标速度 Coordinate speed: %.6f c" : "局部参考速度 Local speed: %.6f c", physical_speed);
+    ImGui::Checkbox("积分中止时自动绕转 / Auto-orbit on integration failure", &_Settings.AutoOrbitOnGeodesicFailure);
 
     if (_bGeodesicMode)
     {
         ImGui::Separator();
         static const double kBridgeBandMin = 0.001, kBridgeBandMax = 0.05;
-        ImGui::Text("Camera: %s", _Geodesic.CurrentCausalSign() == 0 ? "Null limit" :
-                    _Geodesic.CurrentCausalSign() == 1 ? "Spacelike (+,+,- frame)" : "Timelike (+,+,+ frame)");
-        ImGui::Text("Integrator: Gauss-Legendre 6 (X, p)");
-        if (_Geodesic.IntegrationFailed) ImGui::TextColored(ImVec4(1,0.4f,0.3f,1), "Integration stopped: stage solve failed");
+        ImGui::Text("相机 Camera: %s", _Geodesic.CurrentCausalSign() == 0 ? "类光极限 Null limit" :
+                    _Geodesic.CurrentCausalSign() == 1 ? "类空 Spacelike (+,+,-)" : "类时 Timelike (+,+,+)");
+        ImGui::Text("积分器 / Gauss-Legendre 6 (X, p)");
+        if (_Geodesic.IntegrationFailed) ImGui::TextColored(ImVec4(1,0.4f,0.3f,1), "积分中止 / Stage solve failed");
         if (std::abs(_Geodesic.UnadvancedTime) > 1e-8)
-            ImGui::Text("Unadvanced parameter: %.6g Rs/c", _Geodesic.UnadvancedTime);
+            ImGui::Text("未推进量 Pending: %.6g Rs/c", _Geodesic.UnadvancedTime);
         if (!_BlackHoleDemo)
-            ImGui::SliderScalar("Near-c band", ImGuiDataType_Double, &_Geodesic.BridgeBand,
+            ImGui::SliderScalar("近光速区间 / Near-c band", ImGuiDataType_Double, &_Geodesic.BridgeBand,
                                 &kBridgeBandMin, &kBridgeBandMax, "%.3f");
-        ImGui::Text("Crossing: 1 real second; spacetime position and proper time frozen");
-        bool canBridge = !_Geodesic.BridgeActive && std::abs(physical_speed - 1.0) <= _Geodesic.BridgeBand;
+        ImGui::Text("跨越耗时 1 秒，时空位置和固有时冻结 / 1 s crossing, event and tau fixed");
+        const double band = _Geodesic.BridgeBand;
+        const bool canBridge = !_Geodesic.BridgeActive && std::abs(physical_speed - 1.0) <= band;
         ImGui::BeginDisabled(!canBridge);
-        if (ImGui::Button(_Geodesic.CausalSign == 1 ? "Cross light cone to timelike" : "Cross light cone to spacelike"))
+        if (ImGui::Button(_Geodesic.CausalSign == 1 ? "跨光锥至类时 / Cross to timelike" : "跨光锥至类空 / Cross to spacelike"))
             _Geodesic.StartCausalBridge(a, Q);
         ImGui::EndDisabled();
         if (_Geodesic.BridgeActive)
             ImGui::ProgressBar(float(_Geodesic.BridgeElapsed/_Geodesic.BridgeDuration));
+        else
+        {
+            char requirement[96];
+            std::snprintf(requirement, sizeof(requirement), "启用条件 / Requires: %gc <= v <= %gc", 1.0 - band, 1.0 + band);
+            if (ImGui::GetItemRectSize().x + ImGui::GetStyle().ItemSpacing.x + ImGui::CalcTextSize(requirement).x
+                <= ImGui::GetContentRegionAvail().x)
+                ImGui::SameLine();
+            ImGui::TextUnformatted(requirement);
+        }
         if (_Geodesic.UsesSpacelikeView())
         {
             ImGui::BeginDisabled(_Geodesic.BridgeActive);
             int mode=_Geodesic.SpacelikeMode;
-            if(ImGui::Combo("Spacelike view",&mode,"A: cross singular seam\0B: fixed chart\0"))
+            ImGui::SetNextItemWidth(260.0f);
+            if(ImGui::Combo("类空视野 / Spacelike view",&mode,"A: 跨接缝 / Cross seam\0B: 固定分片 / Fixed sheet\0"))
                 _Geodesic.SetSpacelikeMode(mode);
-            ImGui::Text("Chart: %c; shared FOV controls hyperbolic extent",_Geodesic.SpacelikeChart<0?'-':'+');
-            if(ImGui::Button("Reset view")) _Geodesic.ResetSpacelikeView(_Geodesic.SpacelikeChart);
+            ImGui::Text("分片 Sheet %c | 双曲视野 / Hyperbolic FOV",_Geodesic.SpacelikeChart<0?'-':'+');
+            if(ImGui::Button("重置视野 / Reset view")) _Geodesic.ResetSpacelikeView(_Geodesic.SpacelikeChart);
             ImGui::SameLine();
-            if(ImGui::Button("Initialize opposite chart")) _Geodesic.ResetSpacelikeView(-_Geodesic.SpacelikeChart);
+            if(ImGui::Button("初始化另一分片 / Init opposite sheet")) _Geodesic.ResetSpacelikeView(-_Geodesic.SpacelikeChart);
             ImGui::EndDisabled();
-            if(_Geodesic.ViewLimit) ImGui::TextWrapped("Finite frame limit: move back from the seam before switching or crossing.");
+            if(_Geodesic.ViewLimit) ImGui::TextWrapped("标架已达极限，请退离接缝再切换 / Frame limit, move away from the seam first.");
             if(std::abs(_Geodesic.CameraProjection().y)<1e-4)
-                ImGui::TextWrapped("Zero-energy seam: singular screen limit; directional thrust paused.");
-            ImGui::TextUnformatted("Polarization disabled for spacelike cameras.");
+                ImGui::TextWrapped("零能接缝，跨光锥与定向推力暂停 / Zero-energy seam, crossing and thrust paused.");
+            ImGui::TextUnformatted("类空观者禁用偏振 / Polarization off for spacelike observers");
         }
         ImGui::Separator();
-        ImGui::Text("--- Propulsion ---");
+        ImGui::Text("推进 / Propulsion");
 
         // 提取固有加速度
         double ax = _Geodesic.ProperAcceleration[0];
@@ -1011,7 +1055,7 @@ void FApplication::RenderDebugUI()
         double az = _Geodesic.ProperAcceleration[2];
         double A_code = _GeodesicThrust;
 
-        ImGui::Text("Proper Accel: %.4f", A_code);
+        ImGui::Text("固有加速度 Proper accel.: %.4f", A_code);
 
         if (A_code > 1e-6)
         {
@@ -1027,30 +1071,31 @@ void FApplication::RenderDebugUI()
             double timeTo01c_sec = tau_phys_sec / std::fmax(1e-9f, _Settings.GameArgs.TimeRate);
 
             if (timeTo01c_sec < 60.0)
-                ImGui::Text("Real time to 0.1c: %.2f sec", timeTo01c_sec);
+                ImGui::Text("加速至 0.1c / Real time to 0.1c: %.2f sec", timeTo01c_sec);
             else if (timeTo01c_sec < 3600.0)
-                ImGui::Text("Real time to 0.1c: %.2f min", timeTo01c_sec / 60.0);
+                ImGui::Text("加速至 0.1c / Real time to 0.1c: %.2f min", timeTo01c_sec / 60.0);
             else if (timeTo01c_sec < 86400.0)
-                ImGui::Text("Real time to 0.1c: %.2f hours", timeTo01c_sec / 3600.0);
+                ImGui::Text("加速至 0.1c / Real time to 0.1c: %.2f hours", timeTo01c_sec / 3600.0);
             else if (timeTo01c_sec < 31536000.0)
-                ImGui::Text("Real time to 0.1c: %.2f days", timeTo01c_sec / 86400.0);
+                ImGui::Text("加速至 0.1c / Real time to 0.1c: %.2f days", timeTo01c_sec / 86400.0);
             else
-                ImGui::Text("Real time to 0.1c: %.2f years", timeTo01c_sec / 31536000.0);
+                ImGui::Text("加速至 0.1c / Real time to 0.1c: %.2f years", timeTo01c_sec / 31536000.0);
         }
         else
         {
-            ImGui::Text("Real time to 0.1c: N/A (No thrust)");
+            ImGui::Text("加速至 0.1c / To 0.1c: 无推力 No thrust");
         }
 
         ImGui::Separator();
-        ImGui::Text("--- Instantaneous Boost (Rapidity) ---");
+        ImGui::Text("瞬时加速 / Instant boost");
 
-        ImGui::InputFloat("Add Rapidity (dy)", &_Debug.TargetRapidity, 0.1f, 1.0f, "%.4f");
+        ImGui::SetNextItemWidth(190.0f);
+        ImGui::InputFloat("快度增量 / Rapidity (dy)", &_Debug.TargetRapidity, 0.1f, 1.0f, "%.4f");
 
         // 我们提供两种加速方式：沿视线、沿轨道切向
-        bool bBoostLook = ImGui::Button("Boost along Look Dir (Forward)");
+        bool bBoostLook = ImGui::Button("沿视线 / Boost along view");
         ImGui::SameLine();
-        bool bBoostTangent = ImGui::Button("Boost along Tangent (Velocity)");
+        bool bBoostTangent = ImGui::Button("沿速度 / Boost along velocity");
 
         if (bBoostLook || bBoostTangent)
         {
@@ -1184,18 +1229,18 @@ void FApplication::RenderDebugUI()
                        ImVec2(canvas_p0.x + thirdWidth * 2.0f, canvas_p0.y + canvas_sz.y), IM_COL32(200, 200, 200, 255),
                        2.0f);
     draw_list->AddText(ImVec2(centerSide.x + 10, canvas_p0.y + 10), IM_COL32(255, 255, 255, 255),
-                       "Meridian (Y-X) Plane");
-    std::string univText = !isAntiverse ? "Universe " : "Antiverse ";
+                       "子午面 Meridian (Y-X)");
+    std::string univText = !isAntiverse ? "宇宙 Universe " : "反宇宙 Antiverse ";
     univText += std::to_string(Universe);
     if (View && !_bGeodesicMode && double(r_ui) * (r_ui - 1.0) + View->A * View->A + View->Q2 < 0.0)
         univText += Outgoing ? "  IV" : "  II";
     draw_list->AddText(ImVec2(centerSide.x + 10, canvas_p0.y + 30),
                        !isAntiverse ? IM_COL32(200, 255, 200, 255) : IM_COL32(255, 150, 150, 255), univText.c_str());
     // 图例说明
-    draw_list->AddText(ImVec2(centerSide.x + 10, canvas_p0.y + 50), IM_COL32(255, 255, 0, 255), "Yellow: Look Dir");
-    draw_list->AddText(ImVec2(centerSide.x + 10, canvas_p0.y + 65), IM_COL32(0, 255, 0, 255), "Green: Velocity");
+    draw_list->AddText(ImVec2(centerSide.x + 10, canvas_p0.y + 50), IM_COL32(255, 255, 0, 255), "视线 Look");
+    draw_list->AddText(ImVec2(centerSide.x + 10, canvas_p0.y + 65), IM_COL32(0, 255, 0, 255), "速度 Velocity");
     draw_list->AddText(ImVec2(centerSide.x + 10, canvas_p0.y + 80), IM_COL32(0, 200, 255, 255),
-                       "Cyan: Trajectory (600 Rs)");
+                       "轨迹 Trail (600 Rs)");
 
     auto SheetAlpha=[&](double r,int active,int inactive)
     { return (std::abs(r)<1e-12||((r<0.0)==isAntiverse))?active:inactive; };

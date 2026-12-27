@@ -199,7 +199,7 @@ int FGeodesicCamera::AdvanceNavigation(const glm::dvec4& Start, const glm::dvec4
     for (int I = 0; I < Count; ++I)
     {
         const auto& E = Events[I];
-        // 从 I 进 II 走先进图，沿反向时间进上一 IV 走推迟图。内侧的顺序相反。
+        // 从 I 进 II 走内流坐标片，沿反向时间进上一 IV 走外流坐标片。内侧的顺序相反。
         // 暂停移动没有时间方向，沿用当前实际坐标片。
         if ((E.Inner != E.Inward || Outer == Inner) && End.w != Start.w)
             IsOutgoing = E.Inward == (End.w < Start.w);

@@ -339,9 +339,9 @@ inline const char* RegionName(Region r)
     case Region::I: return "I"; case Region::IPrime: return "I'";
     case Region::II: return "II"; case Region::III: return "III";
     case Region::IIIPrime: return "III'"; case Region::IV: return "IV";
-    case Region::ExtremeExterior: return "Exterior";
-    case Region::ExtremeInterior: return "Interior";
-    case Region::Naked: return "No horizon";
+    case Region::ExtremeExterior: return "外区 Ext.";
+    case Region::ExtremeInterior: return "内区 Int.";
+    case Region::Naked: return "无视界 No horizon";
     }
     return "?";
 }
@@ -407,9 +407,9 @@ struct State
     Cell CurrentCell;
     Sample Previous;
     std::deque<Recorded> History;
-    std::string Message="Select an atlas anchor; default is exterior I.";
+    std::string Message="选择起始区（默认 I） / Select initial block (I)";
 
-    void Clear(const char* message="History cleared; atlas anchor required.")
+    void Clear(const char* message="轨迹已清空，请定位 / Trail cleared, select block")
     {
         HasAnchor=false; History.clear(); Distance=0.0;
         LastWallTime=NaN; RollingTime=0.0; ViewReady=false; Message=message;
@@ -418,12 +418,12 @@ struct State
     {
         const Cell c=m.MakeCell(region,s.UniverseIndex);
         if (!m.CellFits(c,s.R,s.UniverseIndex))
-        { Message="Anchor does not match r / index / geometry."; return false; }
+        { Message="起始区不符 / Block conflicts with r, index or geometry"; return false; }
         Clear(); Physics=m; HasModel=true; CurrentCell=c;
         AnchorChoice=static_cast<int>(region);
         Previous=s; HasAnchor=true;
         History.push_back({s,c,true,0.0});
-        Message="Atlas anchored. KS-inferred transitions are conditional, not authoritative.";
+        Message="已定位，换区由 KS 推断 / Anchored, transitions inferred from KS";
         return true;
     }
     bool Adjacent(Cell a,Cell b) const
@@ -432,15 +432,15 @@ struct State
     void Push(const Model& m,const Sample& s)
     {
         if (!m.Valid() || !m.ValidRadius(s.R) || !std::isfinite(s.Time))
-        { Clear("Invalid/singular sample: no point fabricated."); return; }
+        { Clear("跳过无效或奇异点 / Invalid or singular point skipped"); return; }
         if (!HasModel || !Physics.Same(m))
         {
-            Clear("Metric changed: old samples belong to a different spacetime.");
+            Clear("度规变化，轨迹已清空 / Metric changed, trail cleared");
             Physics=m; HasModel=true;
         }
         if (HasAnchor && (s.ResetSerial!=Previous.ResetSerial ||
             ((s.TimeKind==Clock::BoyerLindquist)!=(Previous.TimeKind==Clock::BoyerLindquist))))
-            Clear("Reset or camera mode changed: select a new atlas anchor.");
+            Clear("重置或切换模式，请重新定位 / Reset or mode change, re-anchor");
 
         if (!HasAnchor)
         {
@@ -448,7 +448,7 @@ struct State
             {
                 CurrentCell=s.AtlasCell; HasAnchor=true; Previous=s;
                 History.push_back({s,CurrentCell,true,Distance});
-                Message="Authoritative atlas cell.";
+                Message="区域已确认 / Block confirmed";
             }
             // Do NOT infer a left/right branch from UniverseSign or IsOutgoing.
             return;
@@ -459,19 +459,19 @@ struct State
         if (s.HasAtlasCell)
         {
             if (!m.CellFits(s.AtlasCell,s.R,s.UniverseIndex))
-            { Clear("Authoritative cell conflicts with radius/index."); return; }
+            { Clear("区域与半径或编号不符 / Block conflicts with r or index"); return; }
             next=s.AtlasCell;
             // Endpoints alone cannot reconstruct a multi-cell path.
             breakBefore=next!=CurrentCell && !Adjacent(CurrentCell,next);
-            Message=breakBefore ? "Missing intermediate atlas events: segment omitted." :
-                                 "Authoritative atlas cell.";
+            Message=breakBefore ? "事件缺失，轨迹断开 / Missing events, segment omitted" :
+                                 "区域已确认 / Block confirmed";
         }
         else if (!m.CellFits(CurrentCell,s.R,s.UniverseIndex))
         {
             if (!AllowRegularKSInference || s.TimeKind==Clock::BoyerLindquist ||
                 s.TimeKind!=Previous.TimeKind)
             {
-                Clear("Ambiguous crossing: supply atlas event or re-anchor; no guessed segment.");
+                Clear("穿越路径不明，请重新定位 / Ambiguous crossing, re-anchor");
                 return;
             }
             std::vector<Cell> candidates;
@@ -487,11 +487,11 @@ struct State
             }
             if (candidates.size()!=1)
             {
-                Clear("No unique adjacent block: missing crossing event / inconsistent index.");
+                Clear("穿越事件缺失或编号不符 / Missing crossing or index mismatch");
                 return;
             }
             next=candidates.front();
-            Message="Crossing lifted using unchanged regular KS chart (conditional).";
+            Message="由同一 KS 片推断穿越 / Crossing inferred in one KS chart";
         }
         CurrentCell=next;
         const double dx=s.X-Previous.X,dy=s.Y-Previous.Y,dz=s.Z-Previous.Z;

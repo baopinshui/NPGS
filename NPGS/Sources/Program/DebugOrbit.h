@@ -211,7 +211,7 @@ struct Session
     bool Ready=false, Geodesic=false, PendingBreak=false, NeedAnchor=false;
     int Mode=1, LastDeltaSide=1; // 0: BL, 1: radius-preserving de-dragged
     std::deque<Record> History;
-    std::string Status="Waiting for a path.";
+    std::string Status="等待轨迹 / Waiting for trail";
     std::uint64_t LastSerial=0;
     std::size_t AcceptedSteps=0, ChartChanges=0;
     // Runtime evidence: same-event jumps in plotting Rs, not screen pixels.
@@ -261,7 +261,7 @@ struct Session
         // integral may still start here with a declared zero KS phase offset.
         if(!std::isfinite(Correction))Correction=0.0;
         Correction=Wrap(Correction);Push(x,sign,true,true,false);
-        Status="BL and de-dragged trails recorded together.";
+        Status="同步记录 / BL & BL-ZAMO";
     }
     // Integrate smooth correction along ONE regular-coordinate dense path.
     // Disk/horizon/axis knots are supplied by Observe below.
@@ -308,7 +308,7 @@ struct Session
         if(!finite||pole||std::abs(halves-whole)>tol)
         {
             ++AngularFailures;PendingBreak=true;NeedAnchor=true;Current=x1;Sheet=sign;
-            Status="Angular integral unresolved (singularity or tolerance); trail segment broken.";
+            Status="角积分失败 / Angular gap";
             return false;
         }
         if(NeedAnchor)
@@ -350,7 +350,7 @@ struct Session
                 const double shift=BLShift(m,g.ChartR);
                 jump=(e.StartOutgoing?-2.0:2.0)*shift;
             }
-            if(!std::isfinite(jump)){PendingBreak=true;Status="KS azimuth gauge unresolved.";}
+            if(!std::isfinite(jump)){PendingBreak=true;Status="方位角不定 / KS azimuth gap";}
             else Correction=Wrap(Correction+jump);
             Clock=e.EndOutgoing?Penrose::Clock::OutgoingKS:Penrose::Clock::IngoingKS;
             const auto afterGeometry=At(m,e.End,e.EndSign);
@@ -409,7 +409,7 @@ struct Session
             ok=AdvanceInterval(e,lo,hi,sign)&&ok;
         }
         Current=e.End;Sheet=e.EndSign;
-        if(ok)Status="Accepted substeps: BL / radius-preserving ZAMO de-dragging.";
+        if(ok)Status="积分子步 / BL & BL-ZAMO";
     }
     void Snapshot(const Penrose::Model& m,const Vec4& x,double sign,Penrose::Clock clock,bool geodesic)
     {

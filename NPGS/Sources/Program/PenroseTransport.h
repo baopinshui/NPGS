@@ -158,7 +158,7 @@ struct Session
     std::size_t AcceptedSteps=0, ChartChanges=0, HorizonCrossings=0;
     int SceneUniverse=0;
     std::int64_t ExpectedIndex=0;
-    std::string Status="Waiting for the simulation.";
+    std::string Status="等待模拟 / Waiting for simulation";
 
     void Fail(const char* text)
     {
@@ -192,27 +192,27 @@ struct Session
         Plot.Clear();Plot.Physics=m;Plot.HasModel=true;
         Plot.AllowRegularKSInference=false;
         if(!m.Valid()||!m.ValidRadius(s.R)||!std::isfinite(s.Time))
-        {Current=s;HasCurrent=true;AwaitingValidInitial=true;Fail("Waiting for a valid nonsingular initial event.");return;}
+        {Current=s;HasCurrent=true;AwaitingValidInitial=true;Fail("等待非奇异初始事件 / Waiting for regular initial event");return;}
         const Region initial=DefaultAnchor(m,s); // declared reset convention only
-        if(!Plot.Anchor(m,s,initial)) {Current=s;HasCurrent=true;Fail("Choose a valid initial atlas block.");return;}
+        if(!Plot.Anchor(m,s,initial)) {Current=s;HasCurrent=true;Fail("请选择有效起始区 / Select a valid initial block");return;}
         Current=s;Current.HasAtlasCell=true;Current.AtlasCell=Plot.CurrentCell;
-        HasCurrent=true;Status="Accepted substeps / 3-cycle quotient";
+        HasCurrent=true;Status="积分子步 / Substeps (3-cycle)";
         Plot.Previous=Current;
         Plot.LastWallTime=s.WallTime;
-        Plot.Message="Initial KS-sheet convention; re-anchor controls can change the starting branch.";
+        Plot.Message="按 KS 片初始化，可重新定位 / Initial KS branch, re-anchor to change";
     }
     void Reanchor(Region r)
     {
         if(!HasCurrent)return;
         Sample s=Current;s.UniverseIndex=Mod3(s.UniverseIndex);s.ResetSerial=++ResetID;
         if(Plot.Anchor(Plot.Physics,s,r))
-        {ExpectedIndex=Plot.Physics.Kind==Geometry::NoHorizon?0:s.UniverseIndex;Faulted=false;Current=s;Current.HasAtlasCell=true;Current.AtlasCell=Plot.CurrentCell;Status="Explicitly re-anchored.";}
+        {ExpectedIndex=Plot.Physics.Kind==Geometry::NoHorizon?0:s.UniverseIndex;Faulted=false;Current=s;Current.HasAtlasCell=true;Current.AtlasCell=Plot.CurrentCell;Status="已手动定位 / Re-anchored";}
     }
     void Append(const Model& m,Sample s,Cell cell)
     {
         s.ResetSerial=ResetID;s.UniverseIndex=m.Index(cell);s.AtlasCell=cell;s.HasAtlasCell=true;
         Plot.Push(m,s);Current=s;HasCurrent=true;
-        if(!Plot.HasAnchor)Fail("Trace cell/radius inconsistency; no continuation fabricated.");
+        if(!Plot.HasAnchor)Fail("区域与半径不符，轨迹中止 / Block and r disagree, trace stopped");
     }
     void Observe(const FGeodesicTraceEvent& e,double wall,int sceneIndex)
     {
@@ -235,7 +235,7 @@ struct Session
             const auto a=m.ProjectKS(cell,before.R,before.Time,e.StartOutgoing,Plot.RollingTime);
             const auto b=m.ProjectKS(cell,after.R,after.Time,e.EndOutgoing,Plot.RollingTime);
             if(!a.Valid()||!b.Valid()||std::abs(a.X()-b.X())+std::abs(a.T()-b.T())>2e-7)
-            {Fail("KS switch changed the projected event; check coordinate precision.");return;}
+            {Fail("KS 换系后投影不符，请检查精度 / KS projection mismatch, check precision");return;}
             // A chart change is NOT a physical displacement or a new region.
             Plot.Previous=after;Plot.Previous.ResetSerial=ResetID;
             Append(m,after,cell);++ChartChanges;return;
@@ -284,7 +284,7 @@ struct Session
         {
             const auto& knot=knots[k];const double s=double(knot.S);
             if(s<0.0||s>1.0)continue;
-            if(knot.Type==3){Fail("Spherical r=0 is a singular boundary, not a traversable seam.");return;}
+            if(knot.Type==3){Fail("球对称奇点不可穿越 / Singular boundary at r=0");return;}
             auto x=e.At(s);Sample sample=Make(m,x,sign,e.StartOutgoing,wall,e.CausalSign);
             if(knot.Type==0)
             {
@@ -294,7 +294,7 @@ struct Session
                     const double margin=128*std::numeric_limits<double>::epsilon()*std::max(1.0,std::abs(sample.R));
                     if(std::abs(sample.R-m.RPlus)<=margin)sample.R=m.RPlus;
                     else if(m.Kind==Geometry::TwoSimpleHorizons&&std::abs(sample.R-m.RMinus)<=margin)sample.R=m.RMinus;
-                    else {Fail("Unresolved dense-path crossing; no guessed line.");return;}
+                    else {Fail("步内穿越未确定，轨迹断开 / Unresolved crossing, trail split");return;}
                 }
                 Append(m,sample,Plot.CurrentCell);if(Faulted)return;
                 continue;
@@ -329,19 +329,19 @@ struct Session
                 if(!m.CellFits(old,rr,m.Index(old)))
                 {
                     if(!m.CellFits(next,rr,m.Index(next)))
-                    {Fail("Horizon event does not lead to an adjacent atlas cell.");return;}
+                    {Fail("穿越视界后区域不相邻 / Nonadjacent blocks at horizon");return;}
                     Append(m,sample,next);++HorizonCrossings;
                 }
             }
             if(Faulted)return;
         }
         if((sign<0)!=(e.EndSign<0))
-        {Fail("Dense disk crossings disagree with the integrator sheet sign.");return;}
+        {Fail("穿盘与积分分支不符 / Disk crossing and sheet disagree");return;}
         // Exactly-on-boundary endpoints are counted by the integrator convention
         // and resolved on the next substep; allow that one pending boundary.
         if(m.Index(Plot.CurrentCell)!=ExpectedIndex && m.RadialBand(Current.R)!=Band::Horizon)
-        {Fail("Substep atlas/index mismatch: upstream crossing count differs.");return;}
-        Status="Accepted Gauss substeps; ordered horizon and KS events.";
+        {Fail("穿越计数与区域编号不符 / Crossing count and block index disagree");return;}
+        Status="Gauss 子步及事件序列 / Gauss substeps, ordered horizon and KS events";
     }
     // Navigation supplies a KS event and its sheet each frame, without an integrator trail.
     void LocateCamera(const Model& m, Sample s, int index)
@@ -386,14 +386,14 @@ struct Session
         {
             // No frame-level crossing inference. All motion must already be traced.
             if(!m.CellFits(Plot.CurrentCell,s.R,m.Index(Plot.CurrentCell)))
-            {Fail("Missing numerical trace events before frame snapshot.");return;}
+            {Fail("缺失帧前轨迹事件 / Missing trace events before snapshot");return;}
             Append(m,s,Plot.CurrentCell);
         }
         else
         {
             // Free-camera time is BL, not a horizon-regular KS time.
             if(!m.CellFits(Plot.CurrentCell,s.R,m.Index(Plot.CurrentCell)))
-            {Fail("Free BL camera crossed a horizon: re-anchor this discontinuous path.");return;}
+            {Fail("BL 相机穿越视界，请重新定位 / BL horizon crossing, re-anchor");return;}
             Append(m,s,Plot.CurrentCell);
         }
         Plot.UpdateRolling(Current);
