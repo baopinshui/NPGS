@@ -65,9 +65,6 @@ void SetWorldMaterial(int domain)
 #define iReddening CurrentWorldMaterial.Reddening
 #define iRedShiftColorExponent CurrentWorldMaterial.RedshiftColor
 #define iRedShiftIntensityExponent CurrentWorldMaterial.RedshiftIntensity
-// 只改变材质时间原点；局部运动学与世界光路仍使用原来的事件。
-float SingleAnimationTime;
-#define NPGS_SINGLE_ANIMATION_TIME SingleAnimationTime
 #define NPGS_BH_WORLD_RAY
 #define CubicInterpolate SingleMaterialCubicInterpolate
 #define WavelengthToRgb SingleMaterialWavelengthToRgb
@@ -80,7 +77,6 @@ float SingleAnimationTime;
 #undef WavelengthToRgb
 #undef CubicInterpolate
 #undef NPGS_BH_WORLD_RAY
-#undef NPGS_SINGLE_ANIMATION_TIME
 #undef iDensestarsurfaceR
 #undef NPGS_DENSE_SURFACE_TEMPERATURE
 #undef iInterRadiusRs
@@ -103,7 +99,6 @@ float SingleAnimationTime;
 #undef iSpin
 #undef iBlackHoleMassSol
 #undef iQ2
-#undef iBlackHoleTime
 #undef iQuality
 #undef iDEBUG
 #undef iWhitehole

@@ -3,6 +3,7 @@
 // accepted Gauss position polynomials already supplied by the previous ZIP.
 // Coordinates: (x,y,z,t), spin axis +y, positive azimuth atan2(-z,x).
 #include "PenroseTransport.h"
+#include "Engine/Shaders/BlackHole/SingleChart.h"
 #include <array>
 #include <deque>
 #include <functional>
@@ -100,7 +101,7 @@ inline double BLShift(const Penrose::Model& m,double r)
     else if(d<-engineEPS)
     {
         const double k=std::sqrt(-d);
-        twiceG=(2.0*m.A/k)*std::atan((r-m.M)/k);
+        twiceG=2.0*m.A*NakedKerrPhaseIntegral(r-m.M,k);
     }
     else
     {
@@ -263,14 +264,30 @@ struct Session
         Correction=Wrap(Correction);Push(x,sign,true,true,false);
         Status="同步记录 / BL & BL-ZAMO";
     }
+    // 高速绕转时，显示轨迹所需的点远多于角积分所需的点。
+    // 在区间中点的归一化坐标 u∈[-1,1] 上插值修正率，原函数供绘图细分共用。
+    struct AngularIntegral
+    {
+        double Center, Half, A, B, C, D;
+
+        double Rate(double u) const { return ((D*u+C)*u+B)*u+A; }
+        double At(double s) const
+        {
+            double u=(s-Center)/Half;
+            return Half*u*(A+u*(B/2+u*(C/3+u*D/4)));
+        }
+    };
+
     // Integrate smooth correction along ONE regular-coordinate dense path.
     // Disk/horizon/axis knots are supplied by Observe below.
-    bool AdvanceInterval(const FGeodesicTraceEvent& e,double lo,double hi,double sign,int depth=0)
+    bool AdvanceInterval(const FGeodesicTraceEvent& e,double lo,double hi,double sign,int depth=0,
+                         const AngularIntegral* curve=nullptr)
     {
         auto rate=[&](double s)
         {
             Vec4 v{};for(int i=0;i<4;++i)v[i]=(3*e.Position[i][3]*s+2*e.Position[i][2])*s+e.Position[i][1];
-            auto x=e.At(s);
+            // 修正率只用 dr 和 dt，位置和导数在同一个子午面内求值。
+            auto x=e.PositionPolynomial(s);
             // At the r=0 disk, y=0 alone does not choose the polar chart.
             // Take the one-sided y sign of THIS integration interval.
             if(x[1]==0.0 && x[0]*x[0]+x[2]*x[2]<Physics.A*Physics.A)
@@ -285,8 +302,36 @@ struct Session
         constexpr double n8[]={.1834346424956498049,.5255324099163289858,.7966664774136267396,.9602898564975362317};
         constexpr double w8[]={.3626837833783619830,.3137066458778872873,.2223810344533744705,.1012285362903762592};
         double whole=0.0,halves=0.0;
-        for(int i=0;i<2;++i)whole+=half*w4[i]*(rate(mid-half*n4[i])+rate(mid+half*n4[i]));
-        for(int i=0;i<4;++i)halves+=half*w8[i]*(rate(mid-half*n8[i])+rate(mid+half*n8[i]));
+        AngularIntegral local{};
+        if(curve)
+        {
+            halves=whole=curve->At(hi)-curve->At(lo);
+        }
+        else
+        {
+            double even[2],odd[2];
+            for(int i=0;i<2;++i)
+            {
+                double left=rate(mid-half*n4[i]),right=rate(mid+half*n4[i]);
+                whole+=half*w4[i]*(left+right);
+                even[i]=0.5*(right+left);
+                odd[i]=0.5*(right-left)/n4[i];
+            }
+            double u2=n4[0]*n4[0],span=n4[1]*n4[1]-u2;
+            double c=(even[1]-even[0])/span,d=(odd[1]-odd[0])/span;
+            local={mid,half,even[0]-u2*c,odd[0]-u2*d,c,d};
+            double residual=0.0;
+            for(int i=0;i<4;++i)
+            {
+                double left=rate(mid-half*n8[i]),right=rate(mid+half*n8[i]);
+                halves+=half*w8[i]*(left+right);
+                residual=std::max({residual,std::abs(left-local.Rate(-n8[i])),
+                                   std::abs(right-local.Rate(n8[i]))});
+            }
+            // 另用八点公式逐点核对。变化过快的区间继续独立求积。
+            if(e.Azimuth[1]!=0.0 && residual*(hi-lo)<=2e-11*(hi-lo)+2e-10*std::abs(halves))
+                curve=&local;
+        }
         const auto x0=e.At(lo),x1=e.At(hi),xm=e.At(mid);
         const auto g0=At(Physics,x0,sign),g1=At(Physics,x1,sign),gm=At(Physics,xm,sign);
         const bool finite=std::isfinite(whole)&&std::isfinite(halves)&&g0.Valid&&g1.Valid&&gm.Valid;
@@ -301,8 +346,9 @@ struct Session
                          rawAngle>0.12||bend>0.005*std::max(1.0,gm.Rho)||(blDetail&&depth<8);
         if(split&&depth<12&&hi-lo>1e-12)
         {
-            const bool left=AdvanceInterval(e,lo,mid,sign,depth+1);
-            const bool right=AdvanceInterval(e,mid,hi,sign,depth+1);
+            if(!finite||pole||std::abs(halves-whole)>tol)curve=nullptr;
+            const bool left=AdvanceInterval(e,lo,mid,sign,depth+1,curve);
+            const bool right=AdvanceInterval(e,mid,hi,sign,depth+1,curve);
             return left&&right;
         }
         if(!finite||pole||std::abs(halves-whole)>tol)

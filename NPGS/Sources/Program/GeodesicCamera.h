@@ -21,6 +21,10 @@ struct FKerrPoint
 };
 FKerrPoint KerrPoint(const glm::dvec3& X, double A, double Sheet, bool Outgoing);
 
+// 在单洞局部 KS 系中，按光学标架的列序给出 (W,E) 和 dr/dλ。
+bool BuildKerrRayFrame(const glm::dvec3& Position, double A, double Q2, double Sheet, bool Outgoing,
+                       const glm::dmat4& Frame, glm::mat4& AngularEnergy, glm::vec4& Radial);
+
 class FGeodesicCamera
 {
     friend struct Npgs::FSceneSnapshotAccess;
@@ -118,9 +122,21 @@ public:
     void InitializeGeodesicState(glm::vec3 pos, glm::vec3 vel, double a, double Q);
     bool StepGauss(double dtau, double a, double Q);
     bool InnerHorizonOffset(const double Start[20], const double End[20], double StartSign,
-                            double EndSign, double a, double Q, int& Offset);
+                            double EndSign, double a, double Q, int& Offset, double Azimuth = 0.0);
 
 private:
+    // 从 State 派生。高速绕转时避免每帧从约 10⁵ 的笛卡尔分量相减恢复 E 和 L。
+    struct FAxialStep
+    {
+        double Source[20]{}, Y[20]{};
+        double Spin = 0.0, Charge2 = 0.0, Sheet = 1.0;
+        bool Outgoing = false, Valid = false;
+
+        bool Matches(const FGeodesicCamera& Camera, double A, double Q2) const;
+        void Bind(const FGeodesicCamera& Camera, double A, double Q2);
+        bool SwitchChart(const double* Target);
+    } Axial;
+    bool IntegrateGauss(double dtau, double a, double Q, bool UseAxial);
     bool StepMidpoint(double dtau, double a, double Q);
     glm::dvec4 ReferenceDirection(const double Down[4][4], const double Up[4][4]) const;
     std::uint64_t _TraceSerial = 0;

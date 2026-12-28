@@ -238,9 +238,30 @@ Supply the vector **from the camera to the hole** in camera coordinates. `iInver
 
 Use the camera’s local KS position directly in the same field. For the example in section 2, supply `(0, 0, 40, 0)` and a separate tetrad. The basic interface takes lens-aligned contravariant columns in the order shown above. For timelike observers the first three are spatial. For spacelike observers the third is timelike H and the fourth is spacelike U. Check orthogonality and signature in the local metric. The disk axes and inverse camera rotation still orient the sky.
 
-分离变量版在 `iCameraProjection.w = 0` 时也使用基础接口。非零时，`HasCausalCamera` 启用机身标架、`iCameraView` 和桥接投影。`x` 选择双曲视场，`y` 保存分片系数或时间定向，`z` 为桥接逆洛伦兹因子，`w` 的符号标记机身 U 的模方符号。`abs(w) = 2` 时还需提供 `iCameraRayFrame` 和 `iCameraRadialFrame`。完整上传示例见 [DemoCamera.inl](../../../../../BlackHoleDemo/Sources/DemoCamera.inl)。
+分离变量版在 `iCameraProjection.w = 0` 时也使用基础接口。非零时，`HasCausalCamera` 启用机身标架、`iCameraView` 和桥接投影。`x` 选择双曲视场，`y` 保存分片系数或时间定向，`z` 为桥接逆洛伦兹因子，`w` 的符号标记机身 U 的模方符号。`abs(w) = 2` 或 `3` 时还需提供 `iCameraRayFrame` 和 `iCameraRadialFrame`。完整上传示例见 [DemoCamera.inl](../../../../../BlackHoleDemo/Sources/DemoCamera.inl)。
 
-The separated version also uses the basic interface when `iCameraProjection.w = 0`. A nonzero value selects the body frame, `iCameraView` and bridge projection. The components encode the hyperbolic lens flag, sheet coefficient or time orientation, inverse bridge Lorentz factor and sign of the body tangent norm. For `abs(w) = 2` supply both extra ray and radial frames. See `UploadDemoFrame` for the complete upload sequence.
+The separated version also uses the basic interface when `iCameraProjection.w = 0`. A nonzero value selects the body frame, `iCameraView` and bridge projection. The components encode the hyperbolic lens flag, sheet coefficient or time orientation, inverse bridge Lorentz factor and sign of the body tangent norm. For `abs(w) = 2` or `3`, supply both extra ray and radial frames. See `UploadDemoFrame` for the complete upload sequence.
+
+**近视界的光线初值 / Near-horizon ray data**
+
+类时和类空观者都可以使用这组初值。当 KS 标架分量很大时，先在 CPU 上用双精度处理每根轴 `k`，再按 `(U, e1, e2, e3)` 的列序上传。令 `p = g · k`，`N` 为相机位置在辅助单位球上的方向，`ρ = sqrt(r² + a²)`。
+
+Both timelike and spacelike cameras can use these initial values. For large KS frame components, compute the following quantities in double precision on the CPU for each axis `k`. Upload the columns in `(U, e1, e2, e3)` order. Here `p = g · k`, `N` is the camera direction on the auxiliary unit sphere and `ρ = sqrt(r² + a²)`.
+
+```text
+W₀ = (ρ pₓ, r pᵧ, ρ p_z)
+W  = W₀ − N (N · W₀)
+iCameraRayFrame[j]    = (W, −p_t)
+iCameraRadialFrame[j] = ∇r · k.xyz
+```
+
+着色器用生成光线的同一组系数组合这四列，得到角向动量、守恒能量和径向导数。这样可以避免从单精度四动量中相减两个大数。独立演示程序在严格 KN 区域内（`|r| < 100`），且标架的最大分量绝对值达到 16 时启用此接口。
+
+The shader combines these columns with the same coefficients used to construct the ray. This gives the angular momentum data, conserved energy and radial derivative without subtracting large terms in single precision. The standalone demo enables this input in the exact KN region (`|r| < 100`) when the largest absolute frame component reaches 16.
+
+独立演示使用 `abs(w) = 3`，还会在 CPU 上用双精度计算有符号 BL 半径与 1/2 的差，把 `float(r − 0.5)` 写入 `iBlackHoleRelativePosRs.w`。极限黑洞的视界就在 `r = 1/2`。靠近视界时，着色器用这个偏移和径向导数判断光线在哪两个转向点之间，避免把束缚光线误判为能逃逸。`abs(w) = 2` 仍从 KS 空间坐标计算半径，无需填写这个分量。
+
+The demo uses `abs(w) = 3`. It subtracts 1/2 from the signed BL radius in double precision on the CPU and writes `float(r − 0.5)` to `iBlackHoleRelativePosRs.w`. Near an extremal horizon at `r = 1/2`, the shader uses this offset and the radial derivative to locate the ray between its turning points. This helps distinguish bound rays from escaping ones. With `abs(w) = 2`, the shader still derives the radius from the KS position and ignores this component.
 
 **视场与分片 / FOV and sheets.** `iFovRadians` 为水平视场角。若宿主提供垂直视场角 `f`，令 `A = width/height`、`t = tan(f/2)`，按下式换算。类空分片由镜头相对实际 U 的方向决定，与内流、外流坐标片及宇宙编号是不同的概念。
 

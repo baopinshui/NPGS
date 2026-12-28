@@ -2,6 +2,7 @@
 
 #extension GL_EXT_samplerless_texture_functions : enable
 #include "MaterialTransmission.glsl"
+#include "SingleChart.h"
 #include "../Common/CoordConverter.glsl"
 #include "../Common/NumericConstants.glsl"
 
@@ -535,12 +536,12 @@ void transformKerrSchild_YSpin(inout vec4 X, in float r_sign, inout vec4 P,
         
     } else if (delta_disc < -EPS) {
         // [情形 B: 裸奇点 (无视界)]
-        float K = sqrt(-delta_disc);
+        float K = sqrt(NakedKerrGapSquared(M, a, Q2));
         float ln_Delta = log(abs_Delta_safe);
         float atan_arg = atan((r - M) / K);
 
         F_r = 2.0 * M * ln_Delta + (2.0 * (2.0 * M2 - Q2) / K) * atan_arg;
-        g_r = (2.0 * a / K) * atan_arg;
+        g_r = 2.0 * a * NakedKerrPhaseIntegral(r - M, K);
         
     } else {
         // [情形 C: 极端黑洞]
@@ -1355,7 +1356,7 @@ float HorizonGridPhase(vec4 HitX, float HorizonR, float a,
 {
     float OmegaH = a / (HorizonR * HorizonR + a * a);
     float Phi = atan(HitX.z, abs(HitX.x) + abs(HitX.z) > 1e-12 ? HitX.x : 1.0);
-    Phi += OmegaH * HitX.w + OmegaH * iBlackHoleTime;
+    Phi += OmegaH * HitX.w + OmegaH * SingleAnimationTime;
     if (a == 0.0 || isoutgoing != IngoingBranch) return Phi;
 
     float OtherHorizonR = 2.0 * CONST_M - HorizonR;
@@ -1577,7 +1578,7 @@ vec4 GridColorSimple(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
 
                 float Phi_raw = atan(PatternPos.z, abs(PatternPos.x) + abs(PatternPos.z) > 1e-12 ? PatternPos.x : 1.0);
                 float BaseOmega = IsHorizonGrid[i] ? Omega : GetZamoOmega(TargetSignedR, PhysicalSpinA, PhysicalQ2, 0.0);
-                float Phi = Phi_raw + Omega * PatternTime + BaseOmega * iBlackHoleTime;
+                float Phi = Phi_raw + Omega * PatternTime + BaseOmega * SingleAnimationTime;
                 if (IsHorizonGrid[i]) {
                     Phi = HorizonGridPhase(HitX, TargetSignedR, PhysicalSpinA, isoutgoing, IngoingBranch);
                 }
@@ -1836,7 +1837,7 @@ vec4 GridColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
 
                 float Phi_raw = atan(PatternPos.z, abs(PatternPos.x) + abs(PatternPos.z) > 1e-12 ? PatternPos.x : 1.0);
                 float BaseOmega = IsHorizonGrid[i] ? Omega : GetZamoOmega(TargetSignedR, PhysicalSpinA, PhysicalQ2, 1.0);
-                float Phi = Phi_raw + Omega * PatternTime + BaseOmega * iBlackHoleTime;
+                float Phi = Phi_raw + Omega * PatternTime + BaseOmega * SingleAnimationTime;
                 if (IsHorizonGrid[i]) {
                     Phi = HorizonGridPhase(HitX, TargetSignedR, PhysicalSpinA, isoutgoing, IngoingBranch);
                 }
@@ -2495,10 +2496,10 @@ vec2 KN_HorizonPrimitive(float r,float a,float q2) {
         dt=((rp*rp+a*a)*lp-(rm*rm+a*a)*lm)/(2.0*h);
         dp=a*(lp-lm)/(2.0*h);
     } else if (disc < -1e-12) {
-        float h=sqrt(-disc);
+        float h=sqrt(NakedKerrGapSquared(0.5,a,q2));
         float angle=atan((r-0.5)/h);
         dt=0.5*log(max(abs(r*r-r+a*a+q2),1e-30))+(0.5-q2)*angle/h;
-        dp=a*angle/h;
+        dp=a*NakedKerrPhaseIntegral(r-0.5,h);
     } else {
         float z=r-0.5;
         z=(z<0.0?-1.0:1.0)*max(abs(z),1e-30);

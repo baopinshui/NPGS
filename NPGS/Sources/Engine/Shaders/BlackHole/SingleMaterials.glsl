@@ -10,11 +10,7 @@
 
 float SingleMaterialTime(float offset)
 {
-#ifdef NPGS_SINGLE_ANIMATION_TIME
-    return NPGS_SINGLE_ANIMATION_TIME + offset;
-#else
-    return iBlackHoleTime + offset;
-#endif
+    return SingleAnimationTime + offset;
 }
 
 // 与沿途动量共用归一化；旧相机仍采用单位观测能量。

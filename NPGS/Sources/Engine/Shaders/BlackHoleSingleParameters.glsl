@@ -27,10 +27,10 @@ layout(set = 0, binding = 1) uniform BlackHoleArgs
     vec4 iU_up; // 机身单位四速；桥接 boost 另行应用。
 
     mat4x4 iCameraView; // 镜头的机身系数；类空为 -cU/缩放R/缩放V/缩放H
-    vec4 iCameraProjection; // x:类空双曲视场, y:c或时间定向, z:桥接1/gamma, sign(w):机身U²；abs(w)=2启用RayFrame
+    vec4 iCameraProjection; // x:类空双曲视场, y:c或时间定向, z:桥接1/gamma, sign(w):机身U²；abs(w)≥2 启用 RayFrame，3 时 iBlackHoleRelativePosRs.w 传 r−1/2
 
-    mat4x4 iCameraRayFrame; // 近视界类空机身的 (W,E)，由 CPU double 消去径向大分量。
-    vec4 iCameraRadialFrame; // 各机身轴的 dr/dlambda。
+    mat4x4 iCameraRayFrame; // 每列为一根标架轴的 (W,E)，CPU 用 double 消去径向大分量。
+    vec4 iCameraRadialFrame; // 与 iCameraRayFrame 同列序的 dr/dlambda。
     int iCamDataCoordisOutgoing; //1代表上述相机和标架信息在outgoing系，0代表ingoing
 
     int iDEBUG;
@@ -104,6 +104,7 @@ float SingleChargeSquared;
 float SingleMassSol;
 float SingleQuality;
 float SingleFadeRadius;
+float SingleAnimationTime; // 材质和网格共用的时间原点，光线事件仍记录相对时间。
 int SingleExtension;
 int SingleUniverse;
 int SingleGrid;
@@ -130,6 +131,7 @@ void SetSingleParameters(float spin, float chargeSquared, float massSol, float q
 
 void InitializeSingleParameters()
 {
+    SingleAnimationTime = iBlackHoleTime;
     SetSingleParameters(iSpin, iQ2, iBlackHoleMassSol, iQuality, iInWhichUniverse,
                         iWhitehole, iGrid, iDEBUG, 0.0);
 }

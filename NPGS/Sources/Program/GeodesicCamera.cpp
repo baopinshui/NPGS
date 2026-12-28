@@ -1,4 +1,5 @@
 #include "GeodesicCamera.h"
+#include "Engine/Shaders/BlackHole/SingleChart.h"
 
 #include <algorithm>
 #include <cmath>
@@ -67,6 +68,7 @@ void FGeodesicCamera::NotifyTraceReset(double a, double Q)
     event.CausalSign=CurrentCausalSign(); event.Serial=++_TraceSerial;
     DebugTrace(event);
 }
+
 namespace
 {
 constexpr double EPS = 1e-16;
@@ -460,9 +462,247 @@ void FGeodesicCamera::ComputeChristoffel(const double X[4], double a, double Q, 
         }
     }
 }
+
+namespace
+{
+// 单洞 KS 度规只在闵氏度规上加一项 f l⊗l。用同一个主零方向完成升降指标。
+struct FKerrMetric
+{
+    FKerrPoint Point;
+    double F;
+
+    FKerrMetric(const double* X, double A, double Q2, double Fade, double Sheet, bool Outgoing)
+        : Point(KerrPoint({X[0], X[1], X[2]}, A, Sheet, Outgoing)),
+          F((Point.R - Q2) * Fade / Point.Sigma)
+    {}
+
+    glm::dvec4 Lower(const glm::dvec4& U) const
+    {
+        double Shift = F * (glm::dot(Point.Null, glm::dvec3(U)) + U.w);
+        return glm::dvec4(glm::dvec3(U) + Shift * Point.Null, Shift - U.w);
+    }
+
+    glm::dvec4 Raise(const glm::dvec4& P) const
+    {
+        double Shift = F * (glm::dot(Point.Null, glm::dvec3(P)) - P.w);
+        return glm::dvec4(glm::dvec3(P) - Shift * Point.Null, Shift - P.w);
+    }
+
+    double MomentumNorm(const glm::dvec4& P, double& Scale) const
+    {
+        glm::dvec3 V(P);
+        double L = glm::dot(Point.Null, V) - P.w;
+        double Spatial = glm::dot(V, V);
+        Scale = Spatial + P.w * P.w + std::abs(F) * L * L;
+        return (Spatial - P.w * P.w) - F * L * L;
+    }
+};
+
+glm::dvec4 ReadAxis(const double* Y)
+{
+    return {Y[0], Y[1], Y[2], Y[3]};
+}
+
+void WriteAxis(double* Y, const glm::dvec4& V)
+{
+    for (int I = 0; I < 4; ++I) Y[I] = V[I];
+}
+
+// 轴对称 KN 中，位置仍取 KS 柱半径、高度、方位增量和时间。
+// 动量与三根机身轴则用 (r, θ, χ, v) 的协变分量，v=t+s r，χ=φ−s atan2(a,r)。
+// s 是坐标片方向，和 r 的符号无关。这样快速方位运动不进入其他分量的导数。
+struct FAxialKerr
+{
+    double R, A, D, Delta, Sigma, F, Sign;
+    double Sin, Cos, Rho, Radius;
+
+    FAxialKerr(const double* X, double Spin, double Q2, double Sheet, bool Outgoing)
+    {
+        A = Spin;
+        Sign = Outgoing ? -1.0 : 1.0;
+        Rho = X[0];
+        auto Point = KerrPoint({Rho, X[1], 0.0}, A, Sheet, Outgoing);
+        R = Point.R;
+        Sigma = Point.Sigma;
+        D = R * R + A * A;
+        Radius = std::sqrt(D);
+        Cos = Point.Mu;
+        Sin = Rho / Radius;
+        Delta = (R - 0.5) * (R - 0.5) - (0.25 - A * A - Q2);
+        F = (R - Q2) / Sigma;
+    }
+
+    // V 的空间分量依次沿柱径、高度、方位方向。p_r = s l_μ V^μ。
+    glm::dvec4 Momentum(glm::dvec4 V) const
+    {
+        double Q = R * Sin / Radius * V.x + Cos * V.y + Sign * (V.w - A * Sin / Radius * V.z);
+        double Shift = Sign * F * Q;
+        return {Q, Radius * Cos * V.x - R * Sin * V.y,
+                Rho * V.z - A * Sin * Sin * Shift, Shift - V.w};
+    }
+
+    glm::dvec4 Velocity(glm::dvec4 P) const
+    {
+        double Dr = (Delta * P.x + Sign * (A * P.z + D * P.w)) / Sigma;
+        double Dtheta = P.y / Sigma;
+        double Shift = Sign * F * P.x;
+        return {R * Sin / Radius * Dr + Radius * Cos * Dtheta, Cos * Dr - R * Sin * Dtheta,
+                (P.z + A * Sin * Sin * Shift) / Rho, Shift - P.w};
+    }
+
+    // Σ g^{μν} p_ν 中只有 r 和 θ 参与变化。
+    glm::dvec4 Raise(glm::dvec4 P) const
+    {
+        double Angular = P.z + A * Sin * Sin * P.w;
+        return glm::dvec4(Delta * P.x + Sign * (A * P.z + D * P.w), P.y,
+                          Angular / (Sin * Sin) + Sign * A * P.x, A * Angular + Sign * D * P.x) / Sigma;
+    }
+
+    glm::dvec4 Lower(glm::dvec4 U) const
+    {
+        double Along = U.w - A * Sin * Sin * U.z;
+        double Shift = Sign * U.x + F * Along;
+        return {Sign * Along, Sigma * U.y, Sin * Sin * (D * U.z - A * Shift), Shift - U.w};
+    }
+
+    double Norm(glm::dvec4 P, double& Scale) const
+    {
+        double Angular = P.z / Sin + A * Sin * P.w;
+        double Positive = P.y * P.y + Angular * Angular;
+        double Linear = 2.0 * Sign * (A * P.z + D * P.w);
+        Scale = (std::abs(Delta) * P.x * P.x + std::abs(Linear * P.x) + Positive) / Sigma;
+        return ((Delta * P.x + Linear) * P.x + Positive) / Sigma;
+    }
+
+    void Derivatives(const FGeodesicCamera& Camera, const double* Y, double* Rate) const
+    {
+        // 2ΣH = Δ p_r² + 2s(aL + D p_t)p_r + p_θ² + (L/sinθ + a sinθ p_t)²。
+        // 无外力时 L 和 p_t 的导数直接为零，折返时也不需要给径向根号选符号。
+        auto P = ReadAxis(Y + 4);
+        auto U = Raise(P);
+        auto Local = Velocity(P);
+        Local.z /= Rho;
+        WriteAxis(Rate, Local);
+
+        double MassShell = glm::dot(P, U);
+        glm::dvec4 Force(((0.5 - R) * P.x * P.x - 2.0 * Sign * R * P.w * P.x + R * MassShell) / Sigma,
+                         (P.z * P.z / (Sin * Sin) - A * A * Sin * Sin * (P.w * P.w + MassShell)) * Cos / (Sin * Sigma),
+                         0.0, 0.0);
+        glm::dvec4 Lorentz(0.0);
+        if (Camera.CameraCharge != 0.0)
+        {
+            double Electric = (R * R - A * A * Cos * Cos) / (Sigma * Sigma);
+            double Magnetic = 2.0 * A * R * Cos / (Sigma * Sigma);
+            double E = Camera.ElectricCharge * Electric + Camera.MagneticCharge * Magnetic;
+            double B = Camera.MagneticCharge * Electric - Camera.ElectricCharge * Magnetic;
+            double Charge = Camera.ImaginaryCharges ? -Camera.CameraCharge : Camera.CameraCharge;
+            Lorentz = Charge * glm::dvec4(Sign * P.x * E, -B * (P.z / Sin + A * Sin * P.w),
+                A * Sin * Sin * E * U.x + D * Sin * B * U.y, -E * U.x - A * Sin * B * U.y);
+            Force += Lorentz;
+        }
+
+        // 对协变机身轴 b，以 G=Σ g^{-1} 的两个偏导直接计算平行输运。
+        // 2 db_i = −b·(∂_i g^{-1})p + g_{ij}[(e·∂ g^{-1})p − (U·∂ g^{-1})b]^j。
+        auto Radial = [&](glm::dvec4 V) {
+            return glm::dvec4((2.0 * R - 1.0) * V.x + 2.0 * Sign * R * V.w, 0, 0, 2.0 * Sign * R * V.x);
+        };
+        auto Polar = [&](glm::dvec4 V) {
+            return glm::dvec4(0, 0, -2.0 * Cos * V.z / (Sin * Sin * Sin), 2.0 * A * A * Sin * Cos * V.w);
+        };
+        glm::dvec4 Dr = Radial(P), Dt = Polar(P);
+        glm::dvec4 Gradient(2.0 * R, -2.0 * A * A * Sin * Cos, 0, 0);
+        for (int Axis = 0; Axis < 3; ++Axis)
+        {
+            int Offset = 8 + 4 * Axis;
+            auto B = ReadAxis(Y + Offset);
+            auto E = Raise(B);
+            auto Transport = Lower(E.x * Dr - U.x * Radial(B) + E.y * Dt - U.y * Polar(B));
+            Transport.x -= glm::dot(B, Dr);
+            Transport.y -= glm::dot(B, Dt);
+            Transport += glm::dot(B, U) * Gradient + glm::dot(Gradient, U) * B - glm::dot(Gradient, E) * P;
+            double Acceleration = Camera.ProperAcceleration[Axis];
+            Force += Acceleration * B;
+            if (Camera.CausalSign > 0 && Axis == 2) Acceleration = -Acceleration;
+            double Projection = Acceleration + glm::dot(Lorentz, E);
+            WriteAxis(Rate + Offset, (0.5 / Sigma) * Transport - (Camera.CausalSign * Projection) * P);
+        }
+        WriteAxis(Rate + 4, Force);
+    }
+};
+
+// 单洞 KN 的协变动量方程。利用主零方向的膨胀与旋度直接缩并联络，
+// 不假定 Gauss 迭代中的 U 已归一化，或三根机身轴已经正交。
+void KerrDerivatives(const FGeodesicCamera& Camera, const double Y[20], double A, double Q2,
+                     double Fade, double Sheet, bool Outgoing, double dY[20])
+{
+    FKerrMetric Metric(Y, A, Q2, Fade, Sheet, Outgoing);
+    const auto& Point = Metric.Point;
+    const auto& N = Point.Null;
+    double R = Point.R, F = Metric.F;
+    double InvSigma = 1.0 / Point.Sigma;
+    glm::dvec3 GradientSigma = 4.0 * R * Point.Gradient - 2.0 * glm::dvec3(Y[0], Y[1], Y[2]);
+    glm::dvec3 GradientF = (Fade * Point.Gradient - F * GradientSigma) * InvSigma;
+
+    glm::dvec4 P = ReadAxis(Y + 4);
+    glm::dvec3 Spatial(P);
+    double Along = glm::dot(N, Spatial);
+    double L = Along - P.w;
+    glm::dvec4 U(glm::dvec3(P) - F * L * N, F * L - P.w);
+    WriteAxis(dY, U);
+
+    // J_ij = ∂_i n_j，J p = B − (curl n × p)/2。
+    glm::dvec3 B = ((Outgoing ? -R : R) * InvSigma) * (Spatial - Along * N);
+    glm::dvec3 Curl = (-2.0 * A * N.y * InvSigma) * N;
+    glm::dvec3 Twist = glm::cross(Curl, Spatial);
+    glm::dvec4 Force(L * (0.5 * L * GradientF + F * (B - 0.5 * Twist)), 0.0);
+
+    glm::dvec4 Lorentz(0.0);
+    if (Camera.CameraCharge != 0.0)
+    {
+        // 单位电势 A_μ = φ l_μ。电磁对偶将 (E,B) 变为 (B,−E)。
+        double Phi = -Fade * R * InvSigma;
+        glm::dvec3 Electric = (-Fade * Point.Gradient - Phi * GradientSigma) * InvSigma;
+        glm::dvec3 Magnetic = glm::cross(Electric, N) + Phi * Curl;
+        glm::dvec3 E = Camera.ElectricCharge * Electric + Camera.MagneticCharge * Magnetic;
+        glm::dvec3 H = Camera.ElectricCharge * Magnetic - Camera.MagneticCharge * Electric;
+        double Charge = Camera.ImaginaryCharges ? -Camera.CameraCharge : Camera.CameraCharge;
+        Lorentz = Charge * glm::dvec4(U.w * E + glm::cross(glm::dvec3(U), H), -glm::dot(E, glm::dvec3(U)));
+        Force += Lorentz;
+    }
+
+    // 2Γ(U,e) 的公共项。推力先在机身标架中合成，再统一降指标。
+    glm::dvec3 Transport = F * Twist - L * GradientF;
+    glm::dvec3 Radial = 2.0 * F * B + L * GradientF;
+    glm::dvec3 Rotation = F * L * Curl;
+    double D = glm::dot(Spatial, GradientF);
+    glm::dvec4 Thrust(0.0);
+    for (int Axis = 0; Axis < 3; ++Axis)
+    {
+        int Offset = 8 + 4 * Axis;
+        glm::dvec4 E = ReadAxis(Y + Offset);
+        glm::dvec3 V(E);
+        double H = glm::dot(N, V) + E.w;
+        double K = glm::dot(Radial, V) + D * H;
+        glm::dvec4 Connection(H * Transport + K * N + glm::cross(Rotation, V), -K);
+        double Acceleration = Camera.ProperAcceleration[Axis];
+        Thrust += Acceleration * E;
+        if (Camera.CausalSign > 0 && Axis == 2) Acceleration = -Acceleration;
+        double Projection = Acceleration + glm::dot(Lorentz, E);
+        WriteAxis(dY + Offset, -0.5 * Connection - (Camera.CausalSign * Projection) * U);
+    }
+    WriteAxis(dY + 4, Force + Metric.Lower(Thrust));
+}
+}
+
 void FGeodesicCamera::EvaluateDerivatives(const double Input[20], double a, double Q, double fade, double signR, bool isOut,
                                           double dY[20], bool Momentum)
 {
+    if (Momentum && !Geometry)
+    {
+        KerrDerivatives(*this, Input, a, ChargeSquared(Q), fade, signR, isOut, dY);
+        return;
+    }
+
     double Y[20];
     std::copy(Input, Input + 20, Y);
     double gd[4][4], gu[4][4], radius;
@@ -539,18 +779,12 @@ void FGeodesicCamera::EvaluateDerivatives(const double Input[20], double a, doub
         }
     }
 }
-void FGeodesicCamera::GramSchmidt(double Y[20], double a, double Q, double fade, double signR, bool isOut,
-                                   bool NormalizeVelocity)
+
+namespace
 {
-    double gd[4][4], gu[4][4], radius;
-    ComputeMetric(Y, a, Q, fade, signR, isOut, gd, gu, radius);
-    auto dot = [&](const double* u, const double* v)
-    {
-        double value = 0.0;
-        for (int i = 0; i < 4; ++i)
-            for (int j = 0; j < 4; ++j) value += gd[i][j] * u[i] * v[j];
-        return value;
-    };
+template<typename FDot>
+void Orthonormalize(double* Y, int CausalSign, bool NormalizeVelocity, FDot dot)
+{
     if (NormalizeVelocity)
     {
         double scale = 1.0 / std::sqrt(std::abs(dot(Y + 4, Y + 4)));
@@ -573,6 +807,23 @@ void FGeodesicCamera::GramSchmidt(double Y[20], double a, double Q, double fade,
         for (int i = 0; i < 4; ++i) e[i] *= scale;
     }
 }
+}
+
+void FGeodesicCamera::GramSchmidt(double Y[20], double a, double Q, double fade, double signR, bool isOut,
+                                   bool NormalizeVelocity)
+{
+    double gd[4][4], gu[4][4], radius;
+    ComputeMetric(Y, a, Q, fade, signR, isOut, gd, gu, radius);
+    auto dot = [&](const double* u, const double* v)
+    {
+        double value = 0.0;
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j) value += gd[i][j] * u[i] * v[j];
+        return value;
+    };
+    Orthonormalize(Y, CausalSign, NormalizeVelocity, dot);
+}
+
 // 与 GLSL 严格一致的换系函数
 void FGeodesicCamera::TransformKS(double X[4], double P[4], double signR, double M, double a, double Q, bool out_to_in)
 {
@@ -581,8 +832,8 @@ void FGeodesicCamera::TransformKS(double X[4], double P[4], double signR, double
     double a2 = a * a, M2 = M * M, Q2 = ChargeSquared(Q);
     auto Point = KerrPoint({x, y, z}, a, signR, out_to_in);
     double r = Point.R;
-    double Delta = r * r - 2.0 * M * r + a2 + Q2;
-    double safe_Delta = (Delta >= 0 ? 1 : -1) * std::fmax(std::abs(Delta), EPS);
+    double Delta = (r - M) * (r - M) - (M2 - a2 - Q2);
+    if (Delta == 0.0) return; // 该视界上的事件没有另一张 KS 图中的有限坐标。
     const auto& grad_r = Point.Gradient;
     double delta_disc = M2 - a2 - Q2;
     double F_r = 0.0, g_r = 0.0;
@@ -599,7 +850,7 @@ void FGeodesicCamera::TransformKS(double X[4], double P[4], double signR, double
         double K = std::sqrt(-delta_disc);
         double atan_arg = std::atan((r - M) / K);
         F_r = 2.0 * M * std::log(abs_Delta_safe) + (2.0 * (2.0 * M2 - Q2) / K) * atan_arg;
-        g_r = (2.0 * a / K) * atan_arg;
+        g_r = 2.0 * a * NakedKerrPhaseIntegral(r - M, K);
     }
     else
     {
@@ -609,10 +860,10 @@ void FGeodesicCamera::TransformKS(double X[4], double P[4], double signR, double
         g_r = -2.0 * a / safe_rM;
     }
     g_r += 2.0 * std::atan2(a, r);
-    double F_prime = 2.0 * (2.0 * M * r - Q2) / safe_Delta;
-    double g_prime = 2.0 * a / safe_Delta - 2.0 * a / (r * r + a * a);
+    double F_prime = 2.0 * (2.0 * M * r - Q2) / Delta;
+    // g′ = a F′/(r²+a²)。先合并能量与角动量，再乘近视界的大因子。
     double Ly = z * px - x * pz;
-    double K_p = F_prime * pt + g_prime * Ly;
+    double K_p = F_prime * (pt + a * Ly / (r * r + a * a));
     double dir = out_to_in ? -1.0 : 1.0;
 
     double angle = -dir * g_r;
@@ -642,57 +893,37 @@ void FGeodesicCamera::CheckAndSwitchCoords(double Y[20], double a, double Q, dou
 {
     if (Geometry) return;
 
-    double g_down[4][4], g_up[4][4], dummy_r;
-    ComputeMetric(Y, a, Q, fade, signR, isOut, g_down, g_up, dummy_r);
-
-    // 计算当前系下的速度分量之和，用于发散判定
-    double current_Sum = 0;
-    for (int i = 0; i < 4; ++i)
-        current_Sum += std::abs(Y[4 + i]);
-
+    // 先只比较两张图中的四速，确定换系后再变换三根机身轴。
+    double Q2 = ChargeSquared(Q);
+    FKerrMetric Source(Y, a, Q2, fade, signR, isOut);
+    double R = Source.Point.R;
+    if ((R - 0.5) * (R - 0.5) == 0.25 - a * a - Q2) return;
+    double X_orig[4] = {Y[0], Y[1], Y[2], Y[3]};
     double Y_test[20];
-    for (int i = 0; i < 20; ++i)
-        Y_test[i] = Y[i];
-
-    // 1. 将所有向量降指标 (使用原坐标系的 g_down)
-    ChangeIndex(Y_test + 4, g_down);
-    for (int k = 0; k < 3; ++k)
-    {
-        ChangeIndex(Y_test + 8 + 4 * k, g_down);
-    }
-
-    // 2. 提前保存原坐标的完美副本
-    double X_orig[4] = {Y_test[0], Y_test[1], Y_test[2], Y_test[3]};
-
-    // 3. 变换时空坐标 X 本身和四维速度 U
-    // 这一步执行后，Y_test[0..3] 会被正确更新为目标系的新坐标
+    std::copy(X_orig, X_orig + 4, Y_test);
+    WriteAxis(Y_test + 4, Source.Lower(ReadAxis(Y + 4)));
     TransformKS(Y_test, Y_test + 4, signR, 0.5, a, Q, isOut);
 
-    // 4. 变换空间标架 E1, E2, E3
-    // 必须每次喂入原坐标副本 dummyX，确保 Jacobian 矩阵的计算依赖的是原系坐标
-    for (int k = 0; k < 3; ++k)
+    FKerrMetric Target(Y_test, a, Q2, fade, signR, !isOut);
+    WriteAxis(Y_test + 4, Target.Raise(ReadAxis(Y_test + 4)));
+    double current_Sum = 0.0, test_Sum = 0.0;
+    for (int i = 4; i < 8; ++i)
     {
-        double dummyX[4] = {X_orig[0], X_orig[1], X_orig[2], X_orig[3]};
-        TransformKS(dummyX, Y_test + 8 + 4 * k, signR, 0.5, a, Q, isOut);
+        current_Sum += std::abs(Y[i]);
+        test_Sum += std::abs(Y_test[i]);
     }
-
-    // 5. 计算目标系度规并升指标
-    double test_g_down[4][4], test_g_up[4][4];
-    ComputeMetric(Y_test, a, Q, fade, signR, !isOut, test_g_down, test_g_up, dummy_r);
-
-    ChangeIndex(Y_test + 4, test_g_up);
-    for (int k = 0; k < 3; ++k)
-    {
-        ChangeIndex(Y_test + 8 + 4 * k, test_g_up);
-    }
-
-    // 6. 检验目标系是否更加平滑 (发散抑制)
-    double test_Sum = 0;
-    for (int i = 0; i < 4; ++i)
-        test_Sum += std::abs(Y_test[4 + i]);
 
     if (current_Sum > 2.0 * test_Sum)
     {
+        for (int I = 8; I < 20; I += 4)
+        {
+            double X[4] = {Y[0], Y[1], Y[2], Y[3]};
+            WriteAxis(Y_test + I, Source.Lower(ReadAxis(Y + I)));
+            TransformKS(X, Y_test + I, signR, 0.5, a, Q, isOut);
+            WriteAxis(Y_test + I, Target.Raise(ReadAxis(Y_test + I)));
+        }
+        if (Y == State && Axial.Matches(*this, a, Q2) && !Axial.SwitchChart(Y_test)) return;
+
         // 确实更加平滑，确认换系，将 test 状态覆盖回真实状态 Y
         for (int i = 0; i < 20; ++i)
             Y[i] = Y_test[i];
@@ -936,8 +1167,23 @@ void FGeodesicCamera::InitializeGeodesicState(glm::vec3 pos, glm::vec3 vel, doub
     GramSchmidt(State, a, Q, 1.0, UniverseSign, IsOutgoing);
     NotifyTraceReset(a, Q);
 }
+
+namespace
+{
+void RotateAzimuth(double* Y, double Angle)
+{
+    double C = std::cos(Angle), S = std::sin(Angle);
+    for (int I = 0; I < 20; I += 4)
+    {
+        double X = Y[I], Z = Y[I + 2];
+        Y[I] = C * X + S * Z;
+        Y[I + 2] = C * Z - S * X;
+    }
+}
+}
+
 bool FGeodesicCamera::InnerHorizonOffset(const double Start[20], const double End[20], double StartSign,
-                                       double EndSign, double a, double Q, int& Offset)
+                                       double EndSign, double a, double Q, int& Offset, double Azimuth)
 {
     Offset = 0;
     if (Geometry) return true;
@@ -946,15 +1192,15 @@ bool FGeodesicCamera::InnerHorizonOffset(const double Start[20], const double En
     // 极端重根 r=M 仍是编号边界，沿用次极端内视界的有向穿越约定。
     double inner = (a*a+ChargeSquared(Q))/(0.5+std::sqrt(discriminant));
     if (inner == 0.0 && a == 0.0) return true; // 严格 Schwarzschild 不作穿盘事件。
-    double gd[4][4], gu[4][4], r0, r1;
-    ComputeMetric(Start,a,Q,1.0,StartSign,IsOutgoing,gd,gu,r0);
-    ComputeMetric(End,a,Q,1.0,EndSign,IsOutgoing,gd,gu,r1);
+    double r0 = KerrPoint({Start[0], Start[1], Start[2]}, a, StartSign, IsOutgoing).R;
+    double r1 = KerrPoint({End[0], End[1], End[2]}, a, EndSign, IsOutgoing).R;
     bool wasInside = r0 < inner, isInside = r1 < inner;
     if (wasInside == isInside) return true;
     // 游戏的自动绕转在弦与内视界的实际交点接管位置，不依赖数值积分失败。
-    auto StopAtEvent = [&](const double* event) {
+    auto StopAtEvent = [&](const double* event, double fraction) {
         if (!StopAtInnerHorizon || !isInside) return false;
         std::copy(event, event + 20, State);
+        if (Azimuth != 0.0) RotateAzimuth(State, fraction * Azimuth);
         ReachedInnerHorizon = true;
         return true;
     };
@@ -968,7 +1214,7 @@ bool FGeodesicCamera::InnerHorizonOffset(const double Start[20], const double En
         if (fraction < 0.0 || fraction > 1.0) return false;
         double event[20];
         for (int i=0;i<20;++i) event[i]=Start[i]+fraction*(End[i]-Start[i]);
-        if (StopAtEvent(event)) return true;
+        if (StopAtEvent(event, fraction)) return true;
         double cos2 = 1.0-(event[0]*event[0]+event[2]*event[2])/(a*a);
         if (!(cos2 > 0.0)) return false;
         // cos(theta)=y/r 沿穿盘连续，用非零端点确定方向，不能在盘上取 0/0。
@@ -994,7 +1240,7 @@ bool FGeodesicCamera::InnerHorizonOffset(const double Start[20], const double En
     double determinant=B*B-A*C;
     if (!(A>0.0) || determinant<0.0) return false;
     double root=-B-std::copysign(std::sqrt(determinant),B);
-    double roots[2]={root/A,root!=0.0 ? C/root : -B/A}, event[20], radius;
+    double roots[2]={root/A,root!=0.0 ? C/root : -B/A}, event[20], radius, gd[4][4], gu[4][4];
     bool found=false;
     for (double fraction : roots)
     {
@@ -1004,12 +1250,12 @@ bool FGeodesicCamera::InnerHorizonOffset(const double Start[20], const double En
         double side=GetIntermediateSign(Start,event,StartSign,a);
         double radialDirection=inner*glm::dot(weight*(start+fraction*delta),delta);
         if (side*inner<=0.0 || (radialDirection<0.0)!=isInside) continue;
+        if (StopAtEvent(event, fraction)) return true;
         ComputeMetric(event,a,Q,1.0,side,IsOutgoing,gd,gu,radius);
         found=true;
         break;
     }
     if (!found) return false;
-    if (StopAtEvent(event)) return true;
     double denominator=r2*r2+a*a*event[1]*event[1];
     glm::dvec3 gradient(inner*r2*event[0],inner*(r2+a*a)*event[1],inner*r2*event[2]);
     gradient/=denominator;
@@ -1026,10 +1272,61 @@ bool FGeodesicCamera::InnerHorizonOffset(const double Start[20], const double En
     return true;
 }
 
+namespace
+{
+// 方位速度占主导且 |ρ dφ/dτ| > 16 时，用笛卡尔分量求单位范数可能损失 8 位以上。
+// 快速绕转独立推进，近轴径向运动仍用笛卡尔 KS。返回 dφ/dτ 的绝对值。
+double AxialRate(const double* X, double A, double Rho, double& Speed)
+{
+    double Angular = X[2] * X[4] - X[0] * X[6];
+    if (A == 0.0 || std::abs(Angular) <= 16.0 * Rho) return 0.0;
+    double Radial = (X[0] * X[4] + X[2] * X[6]) / Rho;
+    Speed = std::hypot(Radial, X[5]);
+    return std::abs(Angular) > Rho * Speed ? std::abs(Angular) / (Rho * Rho) : 0.0;
+}
+}
+
+bool FGeodesicCamera::FAxialStep::Matches(const FGeodesicCamera& Camera, double A, double Q2) const
+{
+    return Valid && Spin == A && Charge2 == Q2 && Outgoing == Camera.IsOutgoing
+        && Sheet == Camera.UniverseSign && std::equal(Source, Source + 20, Camera.State);
+}
+
+void FGeodesicCamera::FAxialStep::Bind(const FGeodesicCamera& Camera, double A, double Q2)
+{
+    std::copy(Camera.State, Camera.State + 20, Source);
+    Spin = A;
+    Charge2 = Q2;
+    Sheet = Camera.UniverseSign;
+    Outgoing = Camera.IsOutgoing;
+    Valid = true;
+}
+
+bool FGeodesicCamera::FAxialStep::SwitchChart(const double* Target)
+{
+    FAxialKerr Point(Y, Spin, Charge2, Sheet, Outgoing);
+    if (Point.Delta == 0.0) return false;
+    // 保持 dr/dτ、pθ、L、pt，只有 p_r 随 KS 图的方向改变。
+    for (int I = 4; I < 20; I += 4)
+        Y[I] += 2.0 * Point.Sign * (Spin * Y[I + 2] + Point.D * Y[I + 3]) / Point.Delta;
+    Y[3] = Target[3];
+    Outgoing = !Outgoing;
+    std::copy(Target, Target + 20, Source);
+    return true;
+}
+
 bool FGeodesicCamera::StepGauss(double dtau, double a, double Q)
 {
+    double Speed = 0.0;
+    double Rho = std::hypot(State[0], State[2]);
+    bool UseAxial = !Geometry && AxialRate(State, a, Rho, Speed) > 0.0;
+    return IntegrateGauss(dtau, a, Q, UseAxial);
+}
+
+bool FGeodesicCamera::IntegrateGauss(double dtau, double a, double Q, bool UseAxial)
+{
     if (BridgeActive) return false;
-    // 三节点六阶 Gauss；中性无推力时 (X,p) 为正则哈密顿变量。
+    // 三节点六阶 Gauss。普通 KS 用 (X,p)，快速绕转时分开推进子午面与方位角。
     const double root = std::sqrt(15.0);
     const double A[3][3] = {
         {5.0/36.0, 2.0/9.0-root/15.0, 5.0/36.0-root/30.0},
@@ -1038,10 +1335,55 @@ bool FGeodesicCamera::StepGauss(double dtau, double a, double Q)
     const double b[3] = {5.0/18.0, 4.0/9.0, 5.0/18.0};
     double initial[20], gd[4][4], gu[4][4], radius;
     std::copy(State, State + 20, initial);
-    ComputeMetric(State, a, Q, 1.0, UniverseSign, IsOutgoing, gd, gu, radius);
-    ChangeIndex(initial + 4, gd);
+    double initialNorm = 0.0, initialScale = 0.0;
+    double Sin = 0.0, Cos = 1.0;
+    if (UseAxial)
+    {
+        double Rho = std::hypot(State[0], State[2]);
+        Sin = State[0] / Rho;
+        Cos = State[2] / Rho;
+        bool reuse = Axial.Matches(*this, a, ChargeSquared(Q));
+        if (reuse) std::copy(Axial.Y, Axial.Y + 20, initial);
+        else initial[0] = Rho;
+        initial[2] = 0.0;
+        FAxialKerr Start(initial, a, ChargeSquared(Q), UniverseSign, IsOutgoing);
+        if (!reuse)
+        {
+            for (int I = 4; I < 20; I += 4)
+            {
+                auto V = ReadAxis(State + I);
+                glm::dvec4 Local(Sin * V.x + Cos * V.z, V.y, Cos * V.x - Sin * V.z, V.w);
+                WriteAxis(initial + I, Start.Momentum(Local));
+            }
+        }
+        initialNorm = Start.Norm(ReadAxis(initial + 4), initialScale);
+    }
+    else if (!Geometry)
+    {
+        FKerrMetric Start(State, a, ChargeSquared(Q), 1.0, UniverseSign, IsOutgoing);
+        auto P = Start.Lower(ReadAxis(State + 4));
+        WriteAxis(initial + 4, P);
+        initialNorm = Start.MomentumNorm(P, initialScale);
+    }
+    else
+    {
+        ComputeMetric(State, a, Q, 1.0, UniverseSign, IsOutgoing, gd, gu, radius);
+        ChangeIndex(initial + 4, gd);
+        for (int i = 0; i < 4; ++i) initialNorm += initial[4+i] * State[4+i];
+    }
     double k[3][20], next[3][20], stage[20];
-    EvaluateDerivatives(initial, a, Q, 1.0, UniverseSign, IsOutgoing, k[0], true);
+    auto IntermediateSign = [&](const double* X) {
+        if (!UseAxial) return GetIntermediateSign(initial, X, UniverseSign, a);
+        double Meridian[4] = {X[0], X[1], 0.0, X[3]};
+        return GetIntermediateSign(initial, Meridian, UniverseSign, a);
+    };
+    auto Derivatives = [&](const double* X, double Side, double* Out) {
+        if (UseAxial)
+            FAxialKerr(X, a, ChargeSquared(Q), Side, IsOutgoing).Derivatives(*this, X, Out);
+        else
+            EvaluateDerivatives(X, a, Q, 1.0, Side, IsOutgoing, Out, true);
+    };
+    Derivatives(initial, UniverseSign, k[0]);
     std::copy(k[0], k[0] + 20, k[1]);
     std::copy(k[0], k[0] + 20, k[2]);
     bool converged = false;
@@ -1055,8 +1397,8 @@ bool FGeodesicCamera::StepGauss(double dtau, double a, double Q)
                 stage[i] = initial[i];
                 for (int m = 0; m < 3; ++m) stage[i] += dtau * A[j][m] * k[m][i];
             }
-            double side = GetIntermediateSign(initial, stage, UniverseSign, a);
-            EvaluateDerivatives(stage, a, Q, 1.0, side, IsOutgoing, next[j], true);
+            double side = IntermediateSign(stage);
+            Derivatives(stage, side, next[j]);
             for (int i = 0; i < 20; ++i)
             {
                 if (!std::isfinite(next[j][i])) return false;
@@ -1073,34 +1415,72 @@ bool FGeodesicCamera::StepGauss(double dtau, double a, double Q)
         stage[i] = initial[i];
         for (int j = 0; j < 3; ++j) stage[i] += dtau * b[j] * k[j][i];
     }
-    double side = GetIntermediateSign(initial, stage, UniverseSign, a);
-    ComputeMetric(stage, a, Q, 1.0, side, IsOutgoing, gd, gu, radius);
-    double initialNorm = 0.0, finalNorm = 0.0, normScale = 0.0;
-    for (int i = 0; i < 4; ++i)
+    double side = IntermediateSign(stage);
+    double finalNorm = 0.0, normScale = 0.0;
+    double Meridian[20];
+    double* Candidate = stage;
+    if (UseAxial)
     {
-        initialNorm += initial[4+i] * State[4+i];
-        for (int j = 0; j < 4; ++j)
+        FAxialKerr End(stage, a, ChargeSquared(Q), side, IsOutgoing);
+        finalNorm = End.Norm(ReadAxis(stage + 4), normScale);
+        normScale = std::max(initialScale, normScale);
+        Orthonormalize(stage, CausalSign, false, [&](const double* B, const double* P) {
+            return glm::dot(ReadAxis(B), End.Raise(ReadAxis(P)));
+        });
+
+        // 先把两端放在同一子午面内求交，避免把绕转的弦误判为向内运动。
+        WriteAxis(Meridian, {stage[0] * Sin, stage[1], stage[0] * Cos, stage[3]});
+        for (int I = 4; I < 20; I += 4)
         {
-            double term = gu[i][j] * stage[4+i] * stage[4+j];
-            finalNorm += term;
-            normScale += std::abs(term);
+            auto V = End.Velocity(ReadAxis(stage + I));
+            WriteAxis(Meridian + I, {Sin * V.x + Cos * V.z, V.y,
+                                     Cos * V.x - Sin * V.z, V.w});
         }
+        Candidate = Meridian;
+    }
+    else if (!Geometry)
+    {
+        FKerrMetric End(stage, a, ChargeSquared(Q), 1.0, side, IsOutgoing);
+        auto P = ReadAxis(stage + 4);
+        finalNorm = End.MomentumNorm(P, normScale);
+        normScale = std::max(initialScale, normScale);
+        WriteAxis(stage + 4, End.Raise(P));
+    }
+    else
+    {
+        ComputeMetric(stage, a, Q, 1.0, side, IsOutgoing, gd, gu, radius);
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j)
+            {
+                double term = gu[i][j] * stage[4+i] * stage[4+j];
+                finalNorm += term;
+                normScale += std::abs(term);
+            }
+        ChangeIndex(stage + 4, gu);
     }
     // 迭代收敛不代表步长足够小；近视界还须保持四速的因果范数。
     // 世界淡出与含时场不再具有单洞的守恒结构，使用更紧的逐步范数容差限制累计漂移。
     double NormTolerance = Geometry ? 2e-12 : 2e-8;
     if (!std::isfinite(finalNorm) || std::abs(finalNorm-initialNorm) >
         NormTolerance * std::max(1.0, std::abs(initialNorm)) + 2e-14 * normScale) return false;
-    ChangeIndex(stage + 4, gu);
     // 只整理标架；不再缩放四速，从而不额外改动能量和角动量。
-    GramSchmidt(stage, a, Q, 1.0, side, IsOutgoing, false);
-    for (double value : stage) if (!std::isfinite(value)) return false;
+    if (!UseAxial) GramSchmidt(stage, a, Q, 1.0, side, IsOutgoing, false);
+    for (int i = 0; i < 20; ++i) if (!std::isfinite(Candidate[i])) return false;
     int offset;
-    if (!InnerHorizonOffset(State,stage,UniverseSign,side,a,Q,offset)) return false;
+    double angle = UseAxial ? stage[2] : 0.0;
+    if (!std::isfinite(angle) || !InnerHorizonOffset(State, Candidate, UniverseSign, side, a, Q, offset, angle))
+        return false;
     if (ReachedInnerHorizon) return true;
     const double traceStartSign=UniverseSign;
-    std::copy(stage, stage + 20, State);
+    if (UseAxial)
+    {
+        std::copy(stage, stage + 20, Axial.Y);
+        RotateAzimuth(Candidate, angle);
+    }
+    std::copy(Candidate, Candidate + 20, State);
     UniverseSign = side;
+    if (UseAxial) Axial.Bind(*this, a, ChargeSquared(Q));
+    else Axial.Valid = false;
     UniverseOffset += offset;
     if (DebugTrace)
     {
@@ -1114,7 +1494,7 @@ bool FGeodesicCamera::StepGauss(double dtau, double a, double Q)
         event.Serial=++_TraceSerial;
         const double nodes[3]={0.5-root/10.0,0.5,0.5+root/10.0};
         // Integrate the three Lagrange basis polynomials of the *converged*
-        // collocation derivatives. Position is cubic; no extra physics step.
+        // collocation derivatives. Each integration coordinate is cubic.
         for(int component=0;component<4;++component)
         {
             event.Position[component][0]=initial[component];
@@ -1126,6 +1506,15 @@ bool FGeodesicCamera::StepGauss(double dtau, double a, double Q)
                 event.Position[component][1]+=factor*u*v;
                 event.Position[component][2]-=factor*(u+v)*0.5;
                 event.Position[component][3]+=factor/3.0;
+            }
+        }
+        if (UseAxial)
+        {
+            event.Azimuth = event.Position[2];
+            for (int j = 0; j < 4; ++j)
+            {
+                event.Position[2][j] = event.Position[0][j] * Cos;
+                event.Position[0][j] *= Sin;
             }
         }
         DebugTrace(event);
@@ -1432,8 +1821,13 @@ void FGeodesicCamera::Advance(double DeltaProperTime, double a, double Q)
         double scaled_R = std::fmax(R / 2.0, 1.0);
         double max_dtau_gravity = 0.005 * scaled_R * std::sqrt(scaled_R);
 
-        double U_spatial_mag = glm::length(glm::dvec3(Tangent()));
-        double max_dtau_kinematic = (0.05 * R) / std::fmax(1e-6, U_spatial_mag);
+        CheckAndSwitchCoords(State, a, Q, 1.0, UniverseSign, IsOutgoing);
+        double Speed = 0.0;
+        double Rate = Geometry ? 0.0 : AxialRate(State, a, rho, Speed);
+        // 限制一步内的绕转相位，子午面内仍按到轴和奇环的距离限制位移。
+        double max_dtau_kinematic = Rate > 0.0
+            ? std::min(1.5 / Rate, 0.05 * std::min(rho, R) / std::fmax(1e-6, Speed))
+            : 0.05 * R / std::fmax(1e-6, glm::length(glm::dvec3(Tangent())));
 
         double safe_dtau = std::min(max_dtau_gravity, max_dtau_kinematic);
         safe_dtau = std::min(safe_dtau, 5.0);
@@ -1442,9 +1836,8 @@ void FGeodesicCamera::Advance(double DeltaProperTime, double a, double Q)
         double current_step = std::min(dtau_remaining, safe_dtau);
 
         // 执行单步积分
-        CheckAndSwitchCoords(State, a, Q, 1.0, UniverseSign, IsOutgoing);
         while (!(explicit_step > 0.0 ? StepMidpoint(current_step * dtau_sign, a, Q)
-                                    : StepGauss(current_step * dtau_sign, a, Q)))
+                                    : IntegrateGauss(current_step * dtau_sign, a, Q, Rate > 0.0)))
         {
             if (GeometryPending)
             {
@@ -1553,31 +1946,41 @@ glm::dmat4 FGeodesicCamera::CameraBaseFrame() const
     return BridgeActive && BridgeElapsed>=0.5 ? Basis(State)*BridgeEndBasis : Basis(State);
 }
 
-bool FGeodesicCamera::CameraRayData(double a, double Q, glm::mat4& AngularEnergy, glm::vec4& Radial)
+bool BuildKerrRayFrame(const glm::dvec3& Position, double A, double Q2, double Sheet, bool Outgoing,
+                       const glm::dmat4& Frame, glm::mat4& AngularEnergy, glm::vec4& Radial)
 {
-    AngularEnergy=glm::mat4(0.0f); Radial=glm::vec4(0.0f);
-    if (!UsesSpacelikeView()) return false;
-    auto body=CameraBaseFrame();
-    double largest=0.0;
-    for (int j=0;j<4;++j) for (int i=0;i<4;++i) largest=std::max(largest,std::abs(body[j][i]));
-    if (largest<16.0) return false;
-    double gd[4][4],gu[4][4],r;
-    ComputeMetric(State,a,Q,1.0,UniverseSign,IsOutgoing,gd,gu,r);
-    if (std::abs(r)<1e-3 || std::abs(r)>=100.0) return false;
-    double radius=std::sqrt(r*r+a*a),sigma=r*r+a*a*State[1]*State[1]/(r*r);
-    glm::dvec3 n(State[0]/radius,State[1]/r,State[2]/radius);
-    glm::dvec3 gradient(r*State[0]/sigma,(r*r+a*a)*State[1]/(r*sigma),r*State[2]/sigma);
-    // 先在 double 中消去大的径向分量，再把有限的角动量与能量交给 GPU。
-    for (int j=0;j<4;++j)
+    // 大分量相消取决于标架在 KS 系中的分量，类时和类空观者都可能遇到。
+    double Largest = 0.0;
+    for (int Axis = 0; Axis < 4; ++Axis)
+        for (int I = 0; I < 4; ++I)
+            Largest = std::max(Largest, std::abs(Frame[Axis][I]));
+    if (Largest < 16.0) return false;
+
+    auto Point = KerrPoint(Position, A, Sheet, Outgoing);
+    if (std::abs(Point.R) >= 100.0 || Point.Sigma == 0.0) return false;
+
+    // p_μ = η_μν k^ν + f (l_ν k^ν) l_μ。先在 double 中去掉径向大分量，
+    // 再把球面切向量 W、守恒能量 -p_t 和 dr/dλ 交给每个像素线性组合。
+    double F = (Point.R - Q2) / Point.Sigma;
+    double Radius = std::hypot(Point.R, A);
+    glm::dvec3 N(Position.x / Radius, Point.Mu, Position.z / Radius);
+    for (int Axis = 0; Axis < 4; ++Axis)
     {
-        glm::dvec4 p(0.0);
-        for (int i=0;i<4;++i) for (int k=0;k<4;++k) p[i]+=gd[i][k]*body[j][k];
-        glm::dvec3 w=glm::dvec3(p)*glm::dvec3(radius,r,radius);
-        w-=glm::dot(n,w)*n;
-        AngularEnergy[j]=glm::vec4(w,-p.w);
-        Radial[j]=float(glm::dot(gradient,glm::dvec3(body[j])));
+        const auto& K = Frame[Axis];
+        double Shift = F * (glm::dot(Point.Null, glm::dvec3(K)) + K.w);
+        glm::dvec3 P = glm::dvec3(K) + Shift * Point.Null;
+        glm::dvec3 W = P * glm::dvec3(Radius, Point.R, Radius);
+        W -= glm::dot(N, W) * N;
+        AngularEnergy[Axis] = glm::vec4(W, K.w - Shift);
+        Radial[Axis] = float(glm::dot(Point.Gradient, glm::dvec3(K)));
     }
     return true;
+}
+
+bool FGeodesicCamera::CameraRayData(double a, double Q, glm::mat4& AngularEnergy, glm::vec4& Radial)
+{
+    return BuildKerrRayFrame({State[0], State[1], State[2]}, a, ChargeSquared(Q), UniverseSign, IsOutgoing,
+                             CameraBaseFrame(), AngularEnergy, Radial);
 }
 
 glm::dvec4 FGeodesicCamera::CameraBoostAxis() const

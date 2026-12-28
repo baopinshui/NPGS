@@ -4,6 +4,7 @@ layout(early_fragment_tests) in;
 
 #include "WorldScene_parameters.glsl"
 #include "WorldScene_ray.glsl"
+#include "WorldScene_lens.glsl"
 #define NPGS_WORLD_TRANSPORT
 #include "WorldScene_motion.glsl"
 #undef NPGS_WORLD_TRANSPORT
@@ -66,7 +67,8 @@ void main()
     float fadeRadius = WorldFadeRadiusRs();
     bool outgoing = true;
     vec4 covector;
-    if (WorldSingleCamera(domain) && ray.Crossings == 0)
+    bool camera = WorldSingleCamera(domain) && ray.Crossings == 0;
+    if (camera)
     {
         outgoing = Scene.CameraTopology.x < 0;
         event = vec4(Scene.CameraSinglePosition, 0.0);
@@ -83,12 +85,32 @@ void main()
     }
     BlackHoleRay inputRay = MakeBlackHoleRay(event, covector,
         float(WorldObserverEnergySign()) * ray.ObserverEnergy, float(ray.SpaceSide), outgoing);
+    if (camera && abs(iCameraProjection.w) >= 2.0)
+    {
+        // 与 WorldInitialRay 使用同一个采样点。粗采样落在对应全分辨率像素的中心。
+        vec2 pixel = Tile.Sampling == 1u ? float(WorldGridStride()) * floor(gl_FragCoord.xy) + 0.5
+                                        : gl_FragCoord.xy;
+        vec3 view = WorldLensDirection(pixel, Scene.Resolution, Scene.FovRadians, Scene.CausalSign);
+        vec4 coefficients = Scene.CausalSign < 0 ? vec4(1.0, -view) : vec4(-view.z, -view.xy, 1.0);
+
+        // CPU 已在本洞 KS 系求出每根镜头轴的初值。换域后的光线继续使用实际入射动量。
+        vec4 angularEnergy = iCameraRayFrame * coefficients;
+        inputRay.Covector.w = -angularEnergy.w;
+        inputRay.Observation.RayW = angularEnergy.xyz;
+        inputRay.Observation.RayDr = dot(iCameraRadialFrame, coefficients);
+        inputRay.Observation.RayReady = true;
+    }
     inputRay.Materials = false;
     inputRay.Debug = WorldSingleDebug();
     inputRay.Extension = (content & 2) != 0 ? 1 : 0;
     inputRay.Grid = NPGS_BH_GRID_MODE;
     inputRay.FadeRadius = fadeRadius;
     inputRay.BoundaryRadius = sqrt(fadeRadius * fadeRadius + spinA * spinA);
+#if NPGS_BH_GRID_MODE != 0
+    // 与哈密顿路径一样，以光线进入单洞时的天体动画时间为网格的时间原点。
+    SingleAnimationTime = WorldAnimationTime(object.AnimationClock,
+        (origin.w - Scene.FrameTime) + originLow.w, 1.0 / unit);
+#endif
     WorldPathTurn = vec4(0.0);
     BlackHoleResult result = TraceSingleBlackHole(inputRay, dimensionlessSpin, chargeSquared,
         iBlackHoleMassSol * unit, Scene.Quality, -ray.UniverseOffset);

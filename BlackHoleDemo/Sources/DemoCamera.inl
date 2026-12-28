@@ -24,7 +24,7 @@ void FApplication::UploadDemoFrame(const FSingleCameraFrame& Single, const World
     Args.BackgroundBrightmut *= std::exp2(_DemoSkyExposure - 46.0f);
     Args.BlendWeight = 1.0f;
 
-    // 绕转、静态和自由相机直接走 shader 内的 KS 正交化。
+    // 三维相机通常在 shader 内正交化。分离变量法遇到大分量标架时，改用下方的四维接口。
     // 世界到黑洞的差和换系在 double 中完成，三速为黑洞坐标系下的 dx/dt。
     const auto LocalToWorld = glm::mat3_cast(Single.Chart.WorldFromLocal);
     const auto WorldToCamera = glm::mat3_cast(glm::dquat(_FreeCamera->GetOrientation()));
@@ -34,23 +34,51 @@ void FApplication::UploadDemoFrame(const FSingleCameraFrame& Single, const World
     Args.BlackHoleRelativeDiskNormal = glm::vec4(LocalToCamera[1], 0.0);
 
     Args.CameraProjection = glm::vec4(0.0f);
-    if (_bGeodesicMode && Single.Separated)
+    bool Geodesic = _bGeodesicMode && Single.Separated;
+    glm::dmat4 Body(0.0);
+    bool UseRayFrame = false;
+    if (Single.Separated && (_bGeodesicMode || _World.ObserverValid))
     {
-        // 分离变量版由 shader 处理远区度规淡出，传入未经淡出的测地线标架。
-        // 在 double 中求径向分量和守恒量，避免视界附近由 float 大数相减恢复。
+        // 测地线以输运的机身轴为基，镜头和桥接 boost 在 shader 内合成。
+        // 自由相机的标架已包含镜头旋转，按屏幕方向直接组合四列即可。
+        Body = Geodesic ? _Geodesic.CameraBaseFrame() : World::ToLocalObserver(Single.Chart, Observer).Frame;
+        if (!Geodesic && Observer.CausalSign > 0)
+            Body[0] *= -double(_World.Gpu.CameraTopology.w);
+        UseRayFrame = BuildKerrRayFrame(SinglePosition, Single.A, Single.Q2, _Geodesic.UniverseSign,
+                                        _Geodesic.IsOutgoing, Body, Args.CameraRayFrame, Args.CameraRadialFrame);
+    }
+    if (Geodesic || UseRayFrame)
+    {
         Args.ObserverMode = -1;
-        Args.BlackHoleRelativePosRs = glm::vec4(SinglePosition, _Geodesic.State[3]);
-        const auto Body = _Geodesic.CameraBaseFrame();
+        Args.BlackHoleRelativePosRs = glm::vec4(SinglePosition, Args.BlackHoleTime);
         Args.iU_up = glm::vec4(Body[0]);
         Args.ie1_up = glm::vec4(Body[1]);
         Args.ie2_up = glm::vec4(Body[2]);
         Args.ie3_up = glm::vec4(Body[3]);
-        Args.CameraView = glm::mat4(_Geodesic.CameraView(_FreeCamera->GetOrientation()));
-        Args.CameraProjection = glm::vec4(_Geodesic.CameraProjection());
-        Args.CameraVelocity = glm::vec4(_Geodesic.CameraBoostAxis());
-        double Charge = 0.5 * std::hypot(_Settings.ElectricCharge, _Settings.MagneticCharge);
-        if (_Geodesic.CameraRayData(Single.A, Charge, Args.CameraRayFrame, Args.CameraRadialFrame))
-            Args.CameraProjection.w *= 2.0f;
+        if (Geodesic)
+        {
+            Args.CameraView = glm::mat4(_Geodesic.CameraView(_FreeCamera->GetOrientation()));
+            Args.CameraProjection = glm::vec4(_Geodesic.CameraProjection());
+            Args.CameraVelocity = glm::vec4(_Geodesic.CameraBoostAxis());
+        }
+        else
+        {
+            // 类时镜头使用后轴。类空镜头的 U 已乘分片系数 c，接收量保留 c 的符号。
+            bool Space = Observer.CausalSign > 0;
+            Args.CameraView = glm::mat4(1.0f);
+            if (!Space) Args.CameraView[3].w = -1.0f;
+            else Args.CameraView[0].x = -float(_World.Gpu.CameraTopology.w);
+            Args.CameraProjection = glm::vec4(Space ? 1.0f : 0.0f, Args.CameraView[0].x,
+                                              float(Observer.OpticalScale), float(Observer.CausalSign));
+            Args.CameraVelocity = glm::vec4(0.0f);
+        }
+        if (UseRayFrame)
+        {
+            // 与 (W,E,dr/dλ) 使用同一个相机事件，先在 double 中减去极限视界半径。
+            auto Point = KerrPoint(SinglePosition, Single.A, _Geodesic.UniverseSign, _Geodesic.IsOutgoing);
+            Args.BlackHoleRelativePosRs.w = float(Point.R - 0.5);
+            Args.CameraProjection.w *= 3.0f;
+        }
     }
     else if (!_bGeodesicMode && LocalDirection.w != 0.0 && _World.ObserverValid)
     {

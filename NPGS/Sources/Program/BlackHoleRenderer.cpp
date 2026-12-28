@@ -1336,6 +1336,11 @@ std::vector<float> FBlackHoleRenderer::CaptureHDR(FGameArgs& GameArgs, FBlackHol
         {
             CaptureArgs.BlackHoleMassSol = WorldMaterialMass;
             CaptureArgs.Grid = _FrameBlackHoleArgs.Grid;
+            // 截图可能从设置副本发起。相机初值应与本帧的世界光线使用同一标架。
+            CaptureArgs.CameraProjection.w = _FrameBlackHoleArgs.CameraProjection.w;
+            CaptureArgs.BlackHoleRelativePosRs.w = _FrameBlackHoleArgs.BlackHoleRelativePosRs.w;
+            CaptureArgs.CameraRayFrame = _FrameBlackHoleArgs.CameraRayFrame;
+            CaptureArgs.CameraRadialFrame = _FrameBlackHoleArgs.CameraRadialFrame;
         }
         UploadParameters(GameArgs, CaptureArgs);
         if (_WorldSceneActive)

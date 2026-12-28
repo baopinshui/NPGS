@@ -68,6 +68,7 @@ layout(set = 0, binding = 1) uniform BlackHoleArgs
     vec4  iBlackHoleRelativePosRs;       //黑洞相对相机的位置，单位 Rs。三维模式（0～3）传入相机坐标系下从相机指向黑洞的向量。
                                          //着色器取反后转到黑洞自旋坐标系，作为相机的 KS 空间坐标。
                                          //四维模式（-1）直接传入相机在指定 KS 系下的空间坐标，不取反、不旋转。
+                                         //当 abs(iCameraProjection.w) = 3 时，另在 w 中传入用双精度算出的 r−1/2。
     vec4  iBlackHoleRelativeDiskNormal;  //黑洞在相机系下吸积盘法向兼自旋正方向。单位倍Rs
     vec4  iBlackHoleRelativeDiskTangen;  //黑洞在相机系下吸积盘切向。单位倍Rs
 
@@ -82,9 +83,9 @@ layout(set = 0, binding = 1) uniform BlackHoleArgs
     vec4  iU_up ;                        // 机身单位四速；桥接 boost 另行应用。
 
     mat4x4 iCameraView;                  // 镜头的机身系数；类空为 -cU/缩放R/缩放V/缩放H
-    vec4  iCameraProjection;             // x:类空双曲视场, y:c或时间定向, z:桥接1/gamma, sign(w):机身U²；abs(w)=2启用RayFrame
+    vec4  iCameraProjection;             // x:类空双曲视场, y:c或时间定向, z:桥接1/gamma, sign(w):机身U²；abs(w)≥2 启用 RayFrame
 
-    mat4x4 iCameraRayFrame;              // 近视界类空机身的 (W,E)，由 CPU double 消去径向大分量。
+    mat4x4 iCameraRayFrame;              // 类时或类空标架各轴的 (W,E)，由 CPU 以双精度消去径向大分量。
     vec4  iCameraRadialFrame;            // 各机身轴的 dr/dlambda。
     int   iCamDataCoordisOutgoing;       //位置、速度及标架所用的 KS 系，0 为 Ingoing，1 为 Outgoing。静态和落体固定用 Ingoing。
 
@@ -1147,7 +1148,8 @@ vec4 GetInitialMomentum(vec3 ViewDir, mat3 CameraToLocal, ObserverLens Lens,
         }
 
         vec4 P_cov = LowerIndex(P_up, geo);
-        if (abs(iCameraProjection.w) == 2.0 && GravityFade == 1.0) {
+        // 用同一组镜头系数组合角向动量、能量和径向导数，避免从单精度 P 反推。
+        if (abs(iCameraProjection.w) >= 2.0 && GravityFade == 1.0) {
             vec4 AngularEnergy = iCameraRayFrame * Coefficients;
             Seed.W = AngularEnergy.xyz;
             Seed.Dr = dot(iCameraRadialFrame, Coefficients);
@@ -1405,6 +1407,7 @@ struct OrbitStepState {
 // 径向势与转向参数由整段求积和沿途步进共用。
 struct NearRayOrbit {
     float a, Q2, E, L, K, B, C;
+    float HalfP; // P(1/2)，P(r) = (r²+a²)E − aL。
     float Root, Side, Scale, Bottleneck, Width, RootP, RootDerivative, HorizonOffset;
     bool HasRoot;
     bool Compact;
@@ -1449,6 +1452,29 @@ bool SharedRequest = false;
 bool SharedPlanReady = false;
 
 
+// 极限视界附近，先把 KS 位置转成单精度再求 r 会丢掉相机距视界的偏移。
+// 初始半径和 P(1/2) 使用同一个偏移；换域后的光线仍从实际入射位置开始。
+float SeparatedStartRadius(float r, float a, float q2, bool camera) {
+    if (camera && abs(iCameraProjection.w) == 3.0 && a * a + q2 == 0.25 && abs(r - 0.5) <= 0.25)
+        return 0.5 + iBlackHoleRelativePosRs.w;
+    return r;
+}
+
+// P(r)=(r²+a²)E−aL。极限 KN 视界附近，单精度的 E、L 相减会丢掉 P(1/2)。
+// 相机已独立给出 v=Σ dr/dλ。由 v²=P²−ΔK 求 |P|，用 P=Δ l^μ p_μ−s v 判定符号。
+// Δ=(r−1/2)²，s 在内流图为 +1，在外流图为 −1。
+float RadialHalfP(NearRayOrbit o, float r, float v, float principal, bool outgoing, bool camera) {
+    float u = r - 0.5;
+    if (!camera || o.a * o.a + o.Q2 != 0.25 || abs(u) > 0.25)
+        return fma(o.a, fma(o.a, o.E, -o.L), 0.25 * o.E);
+
+    if (abs(iCameraProjection.w) == 3.0)
+        u = iBlackHoleRelativePosRs.w;
+    float p = fma(u * u, principal, outgoing ? v : -v);
+    float magnitude = sqrt(fma(u * u, max(0.0, o.K), v * v));
+    return fma(-o.E * u, 1.0 + u, p < 0.0 ? -magnitude : magnitude);
+}
+
 // 近区 KN 的径向势 R。
 // 输入 r 和轨道 o，返回 (dr/dγ)²；
 // 近极端视界用 r−1/2 展开减少相消。
@@ -1471,8 +1497,7 @@ float NearRayPotential(float r, NearRayOrbit o) {
         vec2 delta = PairAdd(PairAdd(rr,aa),PairAdd(vec2(o.Q2,0),vec2(-r,0)));
         return PairAdd(PairMul(radialP,radialP),-PairMul(delta,vec2(o.K,0))).x;
     }
-    float hp = fma(o.a, fma(o.a, o.E, -o.L), 0.25 * o.E);
-    float p = fma(o.E * u, 1.0 + u, hp);
+    float p = fma(o.E * u, 1.0 + u, o.HalfP);
     float delta = fma(u, u, fma(o.a, o.a, o.Q2 - 0.25));
     return fma(-delta, o.K, p * p);
 }
@@ -1496,10 +1521,88 @@ float NearRayPrimitive(float r, NearRayOrbit o) {
 }
 
 
+// Δ=(r-1/2)² 时 R 分解为两个二次式；窄根对不能靠四次式驻点采样判别。
+// 使用 u=r-1/2 保留视界附近小位移，q-form 避免二次公式相消。
+void ExtremalFactorRoots(NearRayOrbit o, float factor, out vec2 offsets) {
+    float h = o.HalfP;
+    float b = o.E + factor * sqrt(max(0.0, o.K));
+    float d = fma(b, b, -4.0 * o.E * h);
+    offsets = vec2(1e30);
+    if (d < 0.0) return;
+    if (o.E == 0.0) {
+        if (b != 0.0)
+            offsets.x = -h / b;
+        return;
+    }
+    float q = -0.5 * (b + (b >= 0.0 ? 1.0 : -1.0) * sqrt(d));
+    if (q == 0.0)
+        offsets = vec2(0.0);
+    else
+        offsets = vec2(q / o.E, h / q);
+}
+
+// 取当前位置两侧最近的根，直接得到光线所在的径向区间。
+void ExtremalBounds(float r, NearRayOrbit o, float boundary, out float lower, out float upper) {
+    lower = -1e30;
+    upper = 1e30;
+    for (int factor = 0; factor < 2; factor++) {
+        vec2 offsets;
+        ExtremalFactorRoots(o, factor == 0 ? -1.0 : 1.0, offsets);
+        for (int j = 0; j < 2; j++) {
+            float root = 0.5 + offsets[j];
+            if (abs(root) > boundary)
+                continue;
+            // 转向点和起点可能舍入到同一个半径。R′ 的符号给出允许侧，
+            // 一个单根只能作为其中一个端点，不能同时截断两侧。
+            float slope = 0.0;
+            if (root == r) {
+                float u = offsets[j];
+                float p = fma(o.E * u, 1.0 + u, o.HalfP);
+                slope = fma(4.0 * o.E * root, p, -2.0 * u * o.K);
+            }
+            if (root < r || (root == r && slope >= 0.0))
+                lower = max(lower, root);
+            if (root > r || (root == r && slope <= 0.0))
+                upper = min(upper, root);
+        }
+    }
+}
+
+// 根半径可以舍入到视界；P(root) 和 R'(root) 仍从未丢失的小位移求出。
+void ExtremalRootState(inout NearRayOrbit o) {
+    float h = o.HalfP;
+    float best = 1e30;
+    for (int factor = 0; factor < 2; factor++) {
+        vec2 offsets;
+        ExtremalFactorRoots(o, factor == 0 ? -1.0 : 1.0, offsets);
+        for (int j = 0; j < 2; j++) {
+            float u = offsets[j];
+            if (u == 1e30) continue;
+            float r = 0.5 + u;
+            float p = fma(o.E * u, 1.0 + u, h);
+            float derivative = fma(4.0 * o.E * r, p, -2.0 * u * o.K);
+            float distance = abs(r - o.Root);
+            if (distance < best && o.Side * derivative >= 0.0) {
+                best = distance;
+                o.RootP = p;
+                o.RootDerivative = derivative;
+            }
+        }
+    }
+}
+
 // 找出包含当前位置的径向允许区间。
 // 输入 r、Boundary 和轨道 o，更新转向信息，输出 Lower、Upper；
 // 供逃逸/束缚分类使用。
 void NearRayRootBounds(float r, inout NearRayOrbit o, float Boundary, out float Lower, out float Upper) {
+    if (1.0 - 4.0 * (o.a * o.a + o.Q2) == 0.0) {
+        o.BoundedInterval = false;
+        o.Bottleneck = 0.5;
+        o.Width = 1e30;
+        ExtremalBounds(r, o, Boundary, Lower, Upper);
+        return;
+    }
+
     float p = o.B / (2.0 * o.E * o.E);
     float q = o.K / (4.0 * o.E * o.E);
     float disc = 0.25 * q * q + p * p * p / 27.0;
@@ -2028,6 +2131,7 @@ void InitializeSeparatedRay(vec3 X, vec4 P, float af, float qf, float Side, bool
     if (Seed.Ready) {
         float mu, Sigma;
         r = KerrSchildCoordinates(X, af * af, Side, mu, Sigma);
+        r = SeparatedStartRadius(r, af, qf, true);
         float radius = sqrt(r * r + af * af);
         N = normalize(vec3(X.x / radius, mu, X.z / radius));
         W = Seed.W - dot(N, Seed.W) * N;
@@ -2776,12 +2880,17 @@ bool SharedReadSample(SharedRaySample samplePoint, NearRayOrbit o, out vec4 X, o
 }
 
 
-// 细化沿途读取所用转向参数。
-// 输入/更新 o，保留根到视界的微小偏移，避免 float 相减把两者误合并。
-void SharedRootParameters(inout NearRayOrbit o) {
-    float E=o.E, a=o.a, Q2=o.Q2;
-    float gap2=1.0-4.0*(a*a+Q2);
-        o.RootP = fma(E * (o.Root - 0.5), 0.5 + o.Root, fma(a, fma(a, E, -o.L), 0.25 * E));
+// 细化近区转向根并保存视界间隙。
+// 输入/更新 o，修正 RootP、根导数、HorizonOffset 等，保护近临界内视界轨道。
+void RefineNearTurningPoint(inout NearRayOrbit o) {
+    float a = o.a, Q2 = o.Q2, E = o.E;
+    float gap2 = 1.0 - 4.0 * (a * a + Q2);
+    if (o.HasRoot && gap2 == 0.0) {
+        ExtremalRootState(o);
+        return;
+    }
+    if (o.HasRoot) {
+        o.RootP = fma(E * (o.Root - 0.5), 0.5 + o.Root, o.HalfP);
         o.RootDerivative = fma(4.0 * E * o.Root, o.RootP, (1.0 - 2.0 * o.Root) * o.K);
         if (gap2 > 0.0 && o.Side > 0.0) {
             float gap = sqrt(gap2), rm = (a * a + Q2) / (0.5 * (1.0 + gap));
@@ -2801,6 +2910,7 @@ void SharedRootParameters(inout NearRayOrbit o) {
                 o.HorizonOffset = delta;
             }
         }
+    }
 }
 
 struct SharedRadialPlanState {
@@ -2906,7 +3016,7 @@ bool SharedBoundedLeg(inout NearRayOrbit o, float ra, float direction, vec2 boun
     o.Root = lower ? bounds.x : bounds.y;
     o.HorizonOffset = -1.0;
     o.EntryDistance = -1.0;
-    SharedRootParameters(o);
+    RefineNearTurningPoint(o);
     o.Scale = o.Side * o.RootDerivative / max(abs(6.0 * o.E * o.E * o.Root * o.Root + o.B), o.E * o.E);
     o.Width = 0.0;
     rb = direction == o.Side ? middle : o.Root;
@@ -3429,10 +3539,12 @@ int SeparatedFullEndpoint(inout vec4 X, inout vec4 P, inout bool Outgoing, inout
         TransportChart(X, Side, P, CONST_M, a, Q2, true);
         Outgoing = false;
     }
-    float r0 = geo.r;
+    float r0 = SeparatedStartRadius(geo.r, a, Q2, Seed.Ready);
     float radius = sqrt(r0 * r0 + a * a);
     vec3 N = vec3(X.x / radius, geo.mu, X.z / radius);
-    vec3 W = P.xyz * vec3(radius, r0, radius);
+    // 提前终止判定和径向积分使用同一组相机初值。
+    vec3 W = Seed.Ready ? Seed.W : P.xyz * vec3(radius, r0, radius);
+    if (Seed.Ready) Dr = Seed.Dr;
     W -= dot(N, W) * N;
     vec3 J = cross(N, W);
     float Carter = dot(J.xz, J.xz) - a * a * E * E * N.y * N.y;
@@ -3442,7 +3554,11 @@ int SeparatedFullEndpoint(inout vec4 X, inout vec4 P, inout bool Outgoing, inout
     o.B = 2.0 * a * E * (a * E - J.y) - o.K;
     o.C = -(a * a * Carter + Q2 * o.K);
     if (HasTermination && Termination >= 0.5 && r0 > Termination && r0 < 100.0
-        && !SharedRequest && Dr > 0.0 && ReachesTermination(r0, Termination, o, P)) return 2;
+        && !SharedRequest && Dr > 0.0) {
+        float sigma = r0 * r0 + a * a * N.y * N.y;
+        o.HalfP = RadialHalfP(o, r0, sigma * Dr, dot(geo.l_up, P), Outgoing, Seed.Ready);
+        if (ReachesTermination(r0, Termination, o, P)) return 2;
+    }
 
     // 先统一高精度初始守恒量，再用同一径向势分类转向、逃逸与有限允许区间。
     vec3 accurate;
@@ -3464,6 +3580,8 @@ int SeparatedFullEndpoint(inout vec4 X, inout vec4 P, inout bool Outgoing, inout
     o.L = accurate.x; o.K = accurate.z;
     o.B = 2.0 * a * E * (a * E - o.L) - o.K;
     o.C = -(a * a * Carter + Q2 * o.K);
+    float sigma0 = r0 * r0 + a * a * N.y * N.y;
+    o.HalfP = RadialHalfP(o, r0, sigma0 * Dr, dot(geo.l_up, P), Outgoing, Seed.Ready);
     float initialPotential = NearRayPotential(r0,o);
     float initialSlope = fma(4.0 * E * E * r0 * r0 + 2.0 * o.B,r0,o.K);
     float potentialScale = E * E * r0 * r0 * r0 * r0 + abs(o.B)*r0*r0 + abs(o.K*r0) + abs(o.C);
@@ -3498,32 +3616,9 @@ int SeparatedFullEndpoint(inout vec4 X, inout vec4 P, inout bool Outgoing, inout
     o.RootP = 0.0;
     o.RootDerivative = 0.0;
     o.HorizonOffset = -1.0;
-    float gap2 = 1.0 - 4.0 * (a * a + Q2);
-    if (o.HasRoot) {
-        o.RootP = fma(E * (o.Root - 0.5), 0.5 + o.Root, fma(a, fma(a, E, -o.L), 0.25 * E));
-        o.RootDerivative = fma(4.0 * E * o.Root, o.RootP, (1.0 - 2.0 * o.Root) * o.K);
-        if (gap2 > 0.0 && o.Side > 0.0) {
-            float gap = sqrt(gap2), rm = (a * a + Q2) / (0.5 * (1.0 + gap));
-            float hp = E * (rm * rm + a * a) - a * o.L;
-            if (abs(o.Root - rm) < 0.01 * gap && hp * hp < 0.0025 * gap * gap * o.K
-                && abs(4.0 * E * rm * hp) < 0.5 * gap * o.K) {
-                float delta = hp * hp / (gap * o.K + 4.0 * E * rm * hp);
-                for (int i = 0; i < 4; i++) {
-                    o.Root = rm - delta;
-                    o.RootP = hp - E * delta * (rm + o.Root);
-                    o.RootDerivative = 4.0 * E * o.Root * o.RootP + (gap + 2.0 * delta) * o.K;
-                    delta += (o.RootP * o.RootP - delta * (gap + delta) * o.K) / o.RootDerivative;
-                }
-                o.Root = rm - delta;
-                o.RootP = hp - E * delta * (rm + o.Root);
-                o.RootDerivative = 4.0 * E * o.Root * o.RootP + (gap + 2.0 * delta) * o.K;
-                o.HorizonOffset = delta;
-            }
-        }
-    }
+    RefineNearTurningPoint(o);
     if (o.HasRoot && abs(o.Root) > 100.0) RefineFarRoot(o, r0);
     if (abs(r0) < 100.0 && o.HasRoot && abs(r0 - o.Root) < 0.001 * max(abs(r0), 1e-3)) {
-        float sigma0 = r0 * r0 + a * a * N.y * N.y;
         float velocity2 = sigma0 * sigma0 * Dr * Dr;
         float slope = o.Side * o.RootDerivative;
         float distance = velocity2 / slope;
@@ -3714,35 +3809,6 @@ float NearRayBoundary(float a, float Q2) {
 
 
 // 分离变量逐步推进与捕获判定。
-// 细化近区转向根并保存视界间隙。
-// 输入/更新 o，修正 RootP、根导数、HorizonOffset 等，保护近临界内视界轨道。
-void RefineNearTurningPoint(inout NearRayOrbit o) {
-    float a = o.a, Q2 = o.Q2, E = o.E;
-    float gap2 = 1.0 - 4.0 * (a * a + Q2);
-    if (o.HasRoot) {
-        o.RootP = fma(E * (o.Root - 0.5), 0.5 + o.Root, fma(a, fma(a, E, -o.L), 0.25 * E));
-        o.RootDerivative = fma(4.0 * E * o.Root, o.RootP, (1.0 - 2.0 * o.Root) * o.K);
-        if (gap2 > 0.0 && o.Side > 0.0) {
-            float gap = sqrt(gap2), rm = (a * a + Q2) / (0.5 * (1.0 + gap));
-            float hp = E * (rm * rm + a * a) - a * o.L;
-            if (abs(o.Root - rm) < 0.01 * gap && hp * hp < 0.0025 * gap * gap * o.K
-                && abs(4.0 * E * rm * hp) < 0.5 * gap * o.K) {
-                float delta = hp * hp / (gap * o.K + 4.0 * E * rm * hp);
-                for (int i = 0; i < 4; i++) {
-                    o.Root = rm - delta;
-                    o.RootP = hp - E * delta * (rm + o.Root);
-                    o.RootDerivative = 4.0 * E * o.Root * o.RootP + (gap + 2.0 * delta) * o.K;
-                    delta += (o.RootP * o.RootP - delta * (gap + delta) * o.K) / o.RootDerivative;
-                }
-                o.Root = rm - delta;
-                o.RootP = hp - E * delta * (rm + o.Root);
-                o.RootDerivative = 4.0 * E * o.Root * o.RootP + (gap + 2.0 * delta) * o.K;
-                o.HorizonOffset = delta;
-            }
-        }
-    }
-}
-
 // 沿途状态保留角向向量；近区使用有符号 r 或转向坐标，远区使用 1/r。
 struct NearVolumeState {
     OrbitStepState Ray;
@@ -3819,7 +3885,7 @@ OrbitStepState NearVolumeDerivative(OrbitStepState s, vec4 c, NearRayOrbit o, fl
 // 把 KS 初值转为后备分离积分状态。
 // 直接传入起点所在的空间侧 Side，盘上 r = 0 时不能从半径判断正反宇宙。
 void BeginNearVolume(vec4 X, vec4 P, float E, float a, float Q2, float Boundary, bool Outgoing,
-                     float Side, SeparatedRaySeed Seed, out NearVolumeState Stream) {
+                     float Side, float principal, SeparatedRaySeed Seed, out NearVolumeState Stream) {
     float r, Dr;
     vec3 Constants;
     InitializeSeparatedRay(X.xyz, P, a, Q2, Side, Outgoing,
@@ -3834,6 +3900,7 @@ void BeginNearVolume(vec4 X, vec4 P, float E, float a, float Q2, float Boundary,
     o.Compact = false;
     o.a = a; o.Q2 = Q2; o.E = E; o.L = J.y;
     o.K = Stream.Constants.z;
+    o.HalfP = RadialHalfP(o, r, InitialVelocity, principal, Outgoing, Seed.Ready);
     o.B = 2.0 * a * E * (a * E - J.y) - o.K;
     o.C = -a * a * Carter - Q2 * o.K;
     float Lower = -1e30, Upper = 1e30;
@@ -4068,17 +4135,18 @@ void StepNearVolume(inout vec4 X, inout vec4 P, float a, float Q2, bool Outgoing
 // 用守恒量和径向势判断外部光的捕获充分条件。
 // 输入 X/P、E、a、Q²、Horizon 和系方向，返回能否提前终止；
 // 沿途内容的取消/延后剔除由调用方处理。
-bool IsCapturedByHorizon(vec4 X, vec4 P, float E, float a, float Q2, float Horizon, bool Outgoing) {
+bool IsCapturedByHorizon(vec4 X, vec4 P, float E, float a, float Q2,
+                         float Horizon, bool Outgoing, SeparatedRaySeed Seed) {
     if (abs(E) < 1e-8) return false;
     KerrGeometry Geometry;
     ComputeGeometryScalars(X.xyz, a, Q2, 1.0, 1.0, Outgoing, Geometry);
-    float r = Geometry.r;
+    float r = SeparatedStartRadius(Geometry.r, a, Q2, Seed.Ready);
     if (abs(r) > 100.0) return false;
     ComputeRadialGradient(X.xyz, Geometry);
     if (r <= Horizon) return false;
     float Radius = sqrt(r * r + a * a);
     vec3 N = vec3(X.x / Radius, Geometry.mu, X.z / Radius);
-    vec3 W = P.xyz * vec3(Radius, r, Radius);
+    vec3 W = Seed.Ready ? Seed.W : P.xyz * vec3(Radius, r, Radius);
     W -= dot(N, W) * N;
     vec3 J = cross(N, W);
     float Carter = dot(J.xz, J.xz) - a * a * E * E * N.y * N.y;
@@ -4088,10 +4156,12 @@ bool IsCapturedByHorizon(vec4 X, vec4 P, float E, float a, float Q2, float Horiz
     Orbit.B = 2.0 * a * E * (a * E - J.y) - Orbit.K;
     Orbit.C = -a * a * Carter - Q2 * Orbit.K;
     float Lower, Upper;
+    float sigma = r * r + a * a * N.y * N.y;
+    float Dr = Seed.Ready ? Seed.Dr : dot(Geometry.grad_r, RaiseIndex(P, Geometry).xyz);
+    Orbit.HalfP = RadialHalfP(Orbit, r, sigma * Dr, dot(Geometry.l_up, P), Outgoing, Seed.Ready);
     NearRayRootBounds(r, Orbit, max(r + 1.0, NearRayBoundary(a, Q2)), Lower, Upper);
     float Scale = E * E * pow(max(abs(Orbit.Bottleneck), 1.0), 4.0) + abs(Orbit.C) + Orbit.K;
     if (Orbit.Bottleneck > Horizon && abs(Orbit.Width) < 1e-6 * Scale) return false;
-    float Dr = dot(Geometry.grad_r, RaiseIndex(P, Geometry).xyz);
     return Lower < Horizon && (Dr > 0.0 || Upper < 1e20);
 }
 
@@ -8558,6 +8628,7 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
     float TerminationR = -1.0; 
     bool HasTerminationR = false;
     float CameraStartR = KerrSchildRadius(RayPosLocal, PhysicalSpinA, CurrentUniverseSign);
+    CameraStartR = SeparatedStartRadius(CameraStartR, PhysicalSpinA, PhysicalQ2, Seed.Ready);
     
     if (bShouldContinueMarchRay)
     {
@@ -8576,7 +8647,8 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
 
     if (!bIsNakedSingularity && CurrentUniverseSign > 0.0 && bShouldContinueMarchRay
         && iGrid == 0 && iWhitehole == 0 && iEnableShadowCulling == 1
-        && IsCapturedByHorizon(X, P_cov, E_conserved, PhysicalSpinA, PhysicalQ2, EventHorizonR, isoutgoing)) {
+        && IsCapturedByHorizon(X, P_cov, E_conserved, PhysicalSpinA, PhysicalQ2,
+                               EventHorizonR, isoutgoing, Seed)) {
         bool HasDisk = IsAccretionDiskVisible(iInterRadiusRs, iOuterRadiusRs, iThinRs, iHopper, iBrightmut, iDarkmut);
         bool HasJet = IsJetVisible(iAccretionRate, iJetBrightmut);
         bool HasSurface = iDensestarsurfaceR != 0.0 || iUseImageDisk != 0;
@@ -8630,7 +8702,9 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
     // ----------------------------------------
     KerrGeometry geo;
     ComputeGeometryScalars(X.xyz, PhysicalSpinA, PhysicalQ2, GravityFade, CurrentUniverseSign, isoutgoing, geo);
-    bool RestoreCameraConstants = abs(iSpin) >= 0.5 && iSpin * iSpin + iQ2 <= 1.0 && iSpin * iSpin + iQ2 >= 0.98 && iEnableHeatHaze == 0 && iObserverMode == -1 && CameraStartR > 0.25 && CameraStartR < 0.9;
+    bool RestoreCameraConstants = !Seed.Ready && abs(iSpin) >= 0.5
+        && iSpin * iSpin + iQ2 <= 1.0 && iSpin * iSpin + iQ2 >= 0.98
+        && iEnableHeatHaze == 0 && iObserverMode == -1 && CameraStartR > 0.25 && CameraStartR < 0.9;
     if (RestoreCameraConstants) {
         // 先消去标架舍入留下的类光残差，再记录守恒量；直接求接近 1 的缩放修正。
         float LdotP = dot(geo.l_up.xyz, P_cov.xyz);
@@ -8709,7 +8783,7 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
     float NearBoundary = NearRayBoundary(PhysicalSpinA, PhysicalQ2);
     if (bShouldContinueMarchRay && !SharedActive) {
         BeginNearVolume(X, P_cov, E_conserved, PhysicalSpinA, PhysicalQ2, NearBoundary, isoutgoing,
-                        CurrentUniverseSign, Seed, NearStream);
+                        CurrentUniverseSign, dot(geo.l_up, P_cov), Seed, NearStream);
         StopOnRegionReturn = OrbitHasContent && NearStream.RegionReturn;
     }
     while (bShouldContinueMarchRay)

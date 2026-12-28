@@ -1369,6 +1369,20 @@ void FApplication::UpdateWorldParameters()
     UploadDemoFrame(*Single, Observer, SinglePosition, LocalDirection);
 #else
     auto MaterialArgs = _Settings.BlackHoleArgs;
+    MaterialArgs.CameraProjection.w = 0.0f;
+    if (Single && Single->Separated && _World.ObserverValid)
+    {
+        // 此时已完成镜头旋转和桥接 boost。按光线入口的列序在黑洞共动系降指标。
+        auto Local = World::ToLocalObserver(Single->Chart, Observer);
+        if (BuildKerrRayFrame(SinglePosition, Single->A, Single->Q2, _Geodesic.UniverseSign, _Geodesic.IsOutgoing,
+                              Local.Frame, MaterialArgs.CameraRayFrame, MaterialArgs.CameraRadialFrame))
+        {
+            // 在转成单精度前减去极限视界半径，避免由上传后的 KS 坐标反解微小偏移。
+            auto Point = KerrPoint(SinglePosition, Single->A, _Geodesic.UniverseSign, _Geodesic.IsOutgoing);
+            MaterialArgs.BlackHoleRelativePosRs.w = float(Point.R - 0.5);
+            MaterialArgs.CameraProjection.w = 3.0f * Observer.CausalSign;
+        }
+    }
     if (!_BlackHoleDemo || !_DemoBinary)
     {
         MaterialArgs.Grid = MaterialArgs.Grid > 0 ? 2 : 0;
