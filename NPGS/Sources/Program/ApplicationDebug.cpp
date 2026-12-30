@@ -750,6 +750,12 @@ void FApplication::CapturePenroseFrame()
     _Debug.Orbit.Snapshot(model,{sample.X,sample.Y,sample.Z,sample.Time},sign,sample.TimeKind,true);
 }
 
+void FApplication::DrawTimeDirectionHint() const
+{
+    if (_Geodesic.IsPastDirected())
+        ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.36f, 1.0f), "朝向过去，平动加速时光行差反向，推力方向不变。");
+}
+
 void FApplication::RenderDebugUI()
 {
     if (!_World.Enabled) SyncGeodesicParameters();
@@ -768,7 +774,11 @@ void FApplication::RenderDebugUI()
 
     // BL/ZAMO modes apply only to the geodesic observer. Free/orbit camera
     // always shows the currently used KS spatial coordinates directly.
-    if(_bGeodesicMode) OrbitControls(_Debug.Orbit);
+    if(_bGeodesicMode)
+    {
+        OrbitControls(_Debug.Orbit);
+        DrawTimeDirectionHint();
+    }
     else
     {
         // 用本帧主画面的分片符号；相机本身的类光极限与类空镜头的零能接缝分开显示。
@@ -823,15 +833,17 @@ void FApplication::RenderDebugUI()
     glm::vec3 camPos;
     glm::vec3 camDir;
     glm::vec3 camVel;
-    double physical_speed = 0.0;
+    bool hasStaticObserver = false;
+    const double motionA = View ? View->A : double(a);
+    const double motionQ = View ? std::sqrt(std::abs(View->Q2)) : double(Q);
+    double physical_speed = _bGeodesicMode ? _Geodesic.LocalSpeed(motionA, motionQ, &hasStaticObserver) : 0.0;
 
     if (View)
     {
         camPos = glm::vec3(Position);
         camDir = glm::normalize(glm::vec3(View->Look));
         camVel = glm::vec3(Tangent);
-        physical_speed = _bGeodesicMode ? _Geodesic.LocalSpeed(a, Q)
-            : float(glm::length(glm::dvec3(Tangent)) / std::abs(Tangent.w));
+        if (!_bGeodesicMode) physical_speed = glm::length(glm::dvec3(Tangent)) / std::abs(Tangent.w);
     }
     else if (_bGeodesicMode)
     {
@@ -840,7 +852,6 @@ void FApplication::RenderDebugUI()
         camDir = glm::vec3(_Geodesic.LookRay(_FreeCamera->GetOrientation()));
         if (glm::length(camDir) > 1e-6f) camDir = glm::normalize(camDir);
         camVel = glm::vec3(_Geodesic.Tangent());
-        physical_speed = _Geodesic.LocalSpeed(a, Q);
     }
     else
     {
@@ -995,7 +1006,14 @@ void FApplication::RenderDebugUI()
     float zenithAngleDeg = (glm::length(camPos) > 0.0f) ? glm::degrees(acosf(camPos.y / glm::length(camPos))) : 0.0f;
     ImGui::Text("天顶角 Zenith: %.4f", zenithAngleDeg);
     ImGui::Text("自旋 Spin (a*): %.4f | 电荷 Charge (Q*): %.4f%s", 2.0 * a, 2.0 * Q, Q2 < 0.0f ? "i" : "");
-    ImGui::Text(View && !_bGeodesicMode ? "坐标速度 Coordinate speed: %.6f c" : "局部参考速度 Local speed: %.6f c", physical_speed);
+    if (!_bGeodesicMode)
+        ImGui::Text("坐标速度 Coordinate speed: %.6f c", physical_speed);
+    else if (std::isnan(physical_speed))
+        ImGui::TextUnformatted("静态参考速度未定义，无法沿该方向跨越光锥 / No longitudinal speed");
+    else if (!hasStaticObserver)
+        ImGui::Text("速度参数 %.6f c", physical_speed);
+    else
+        ImGui::Text("静态参考速度 Static reference speed: %.6f c", physical_speed);
     ImGui::Checkbox("积分中止时自动绕转 / Auto-orbit on integration failure", &_Settings.AutoOrbitOnGeodesicFailure);
 
     if (_bGeodesicMode)
@@ -1013,17 +1031,17 @@ void FApplication::RenderDebugUI()
                                 &kBridgeBandMin, &kBridgeBandMax, "%.3f");
         ImGui::Text("跨越耗时 1 秒，时空位置和固有时冻结 / 1 s crossing, event and tau fixed");
         const double band = _Geodesic.BridgeBand;
-        const bool canBridge = !_Geodesic.BridgeActive && std::abs(physical_speed - 1.0) <= band;
+        const bool canBridge = !_Geodesic.BridgeActive && _Geodesic.InBridgeBand(physical_speed);
         ImGui::BeginDisabled(!canBridge);
         if (ImGui::Button(_Geodesic.CausalSign == 1 ? "跨光锥至类时 / Cross to timelike" : "跨光锥至类空 / Cross to spacelike"))
-            _Geodesic.StartCausalBridge(a, Q);
+            _Geodesic.StartCausalBridge(motionA, motionQ);
         ImGui::EndDisabled();
         if (_Geodesic.BridgeActive)
             ImGui::ProgressBar(float(_Geodesic.BridgeElapsed/_Geodesic.BridgeDuration));
         else
         {
             char requirement[96];
-            std::snprintf(requirement, sizeof(requirement), "启用条件 / Requires: %gc <= v <= %gc", 1.0 - band, 1.0 + band);
+            std::snprintf(requirement, sizeof(requirement), "启用条件 / Requires: %gc <= v <= %gc", 1.0 - band, 1.0 / (1.0 - band));
             if (ImGui::GetItemRectSize().x + ImGui::GetStyle().ItemSpacing.x + ImGui::CalcTextSize(requirement).x
                 <= ImGui::GetContentRegionAvail().x)
                 ImGui::SameLine();
@@ -1043,7 +1061,7 @@ void FApplication::RenderDebugUI()
             ImGui::EndDisabled();
             if(_Geodesic.ViewLimit) ImGui::TextWrapped("标架已达极限，请退离接缝再切换 / Frame limit, move away from the seam first.");
             if(std::abs(_Geodesic.CameraProjection().y)<1e-4)
-                ImGui::TextWrapped("零能接缝，跨光锥与定向推力暂停 / Zero-energy seam, crossing and thrust paused.");
+                ImGui::TextWrapped("零能接缝，定向推力暂停 / Zero-energy seam, directional thrust paused.");
             ImGui::TextUnformatted("类空观者禁用偏振 / Polarization off for spacelike observers");
         }
         ImGui::Separator();
@@ -1095,12 +1113,14 @@ void FApplication::RenderDebugUI()
         // 我们提供两种加速方式：沿视线、沿轨道切向
         bool bBoostLook = ImGui::Button("沿视线 / Boost along view");
         ImGui::SameLine();
+        ImGui::BeginDisabled(!(physical_speed > 0.0) || _Geodesic.BridgeActive);
         bool bBoostTangent = ImGui::Button("沿速度 / Boost along velocity");
+        ImGui::EndDisabled();
 
         if (bBoostLook || bBoostTangent)
         {
             _Geodesic.ApplyRapidity(
-                _Debug.TargetRapidity, bBoostLook, _FreeCamera->GetOrientation(), a, Q);
+                _Debug.TargetRapidity, bBoostLook, _FreeCamera->GetOrientation(), motionA, motionQ);
         }
     }
     ImGui::Separator();

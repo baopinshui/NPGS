@@ -92,7 +92,10 @@ void FBlackHoleRenderer::RecordPlanetCloudShadows(vk::CommandBuffer CommandBuffe
         CommandBuffer.bindPipeline(vk::PipelineBindPoint::eCompute,PipelineManager->GetPipeline("PlanetCloudShadowPreparePipeline"));
         CommandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute,Layout,0,
             CatalogComputeShaders[29]->GetDescriptorSets(CurrentFrame),{});
-        CommandBuffer.pushConstants(Layout,vk::ShaderStageFlagBits::eCompute,0,sizeof(Count),&Count);
+        // The count is a multiple of 64. The top bit only gates the local
+        // volume of light-space transmittance, never the global shadow map.
+        const std::uint32_t Args=Count|(_FrameWorldScene.PlanetVolumetricClouds==0 ? 0x80000000u : 0u);
+        CommandBuffer.pushConstants(Layout,vk::ShaderStageFlagBits::eCompute,0,sizeof(Args),&Args);
         CommandBuffer.dispatch((Count+63u)/64u,1,1);
         vk::MemoryBarrier2 Prepared(vk::PipelineStageFlagBits2::eComputeShader,vk::AccessFlagBits2::eShaderWrite,
             vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eDrawIndirect,

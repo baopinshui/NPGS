@@ -191,7 +191,10 @@ FCatalogJointMotionGpu FStellarCatalog::PrepareJointMotion(std::uint32_t Id, FIn
         }
         std::sort(Children.begin(), Children.end(), [](const auto& A, const auto& B) { return A->Begin < B->Begin; });
         Children.erase(std::unique(Children.begin(), Children.end()), Children.end());
-        if (!Worldline || Worldline->Children != Children)
+        std::size_t DirectoryWords = 3 * Children.size();
+        if (Trajectory.MergerContinuation)
+            DirectoryWords += Motion.RingCurveWords;
+        if (!Worldline || Worldline->Children != Children || Worldline->Coefficients.size() != DirectoryWords)
         {
             auto Directory = std::make_shared<FCatalogWorldlineBlock>();
             Directory->Model = Motion.ConicId;
@@ -199,7 +202,8 @@ FCatalogJointMotionGpu FStellarCatalog::PrepareJointMotion(std::uint32_t Id, FIn
             Directory->End = Children.back()->End;
             Directory->Stride = Children.front()->Stride;
             Directory->Range = glm::vec4(0.0f, float(Children.size()), 0.0f, 0.0f);
-            std::size_t Offset = 3 * Children.size();
+            Directory->Coefficients.reserve(DirectoryWords);
+            std::size_t Offset = DirectoryWords;
             auto Split = [](double Time) { return glm::vec2(float(Time), float(Time - double(float(Time)))); };
             for (const auto& Child : Children)
             {
@@ -210,6 +214,7 @@ FCatalogJointMotionGpu FStellarCatalog::PrepareJointMotion(std::uint32_t Id, FIn
                 for (unsigned I = 0; I < Bounds.size(); ++I)
                     Directory->Bounds[I] = std::max(Directory->Bounds[I], Child->Bounds[I]);
             }
+            Motion.AppendRingCurves(Directory->Coefficients);
             Directory->Children = std::move(Children);
             Worldline = std::move(Directory);
         }
@@ -335,6 +340,8 @@ bool FStellarCatalog::UpdateJointOrbit(std::uint32_t Id, const FCatalogJointOrbi
     auto Slot = std::size_t(Existing - _JointOrbits.data());
     _JointOrbits[Slot] = Orbit;
     _JointHistories[Slot] = Validate.History();
+    // Changing the individual charges can leave the orbital model unchanged.
+    if (Slot < _JointWorldlines.size()) _JointWorldlines[Slot].reset();
     _ObservedSystemTimes.erase(System->Id);
     if (auto It = _ObservationSlots.find(System->Id); It != _ObservationSlots.end())
     {
@@ -1879,8 +1886,7 @@ std::vector<FStellarCatalog::FSystemPlanet> FStellarCatalog::LoadSystem(
             // 以应用轨道倾角后的实际法向采样；生成器将潮汐锁定自转周期写成轨道周期。
             bool Synchronous = Source->GetPeriod() > 0.0f && Planet.Spin == Source->GetPeriod();
             if (Synchronous) Planet.Spin = float(Orbit.PeriodSeconds);
-            Planet.SpinAxis = GeneratePlanetSpinAxis(Orbit, Planet.Id,
-                static_cast<Astro::APlanet::EPlanetType>(Planet.EvolutionPhase), Synchronous);
+            Planet.SpinAxis = GeneratePlanetSpinAxis(Planet, Orbit, Synchronous);
             Planet.OrbitBound = Parent.OrbitBound + Orbit.Bound();
             Cached.push_back({Planet, Orbit, Physical.at(Planet.Id)});
             Planet.Motion = std::uint32_t(Cached.size());

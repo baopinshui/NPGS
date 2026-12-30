@@ -21,6 +21,8 @@ uint WorldProxyIndex(vec2 pixel)
 
 float WorldProxyDepth(vec2 pixel)
 {
+    // In a frame without transport the descriptor ends after the coverage mask.
+    if (uint(CoverageBits.length()) == CoverageGrid.w) return 1.0;
     return uintBitsToFloat(CoverageBits[WorldProxyIndex(pixel)]);
 }
 

@@ -892,8 +892,8 @@ FSceneSnapshot FWorldScene::EvaluateObjects(const std::vector<FWorldObjectDefini
         }
         Object.BinaryWeight = 1.0;
         Object.QueryRadiusMeters = 1.5 * Unit * std::max(
-            glm::length(Motion.X1_up - Binary.ConicPointCenter) + 2.0 * Fade * Motion.M1 * (1.0 + Motion.alpha),
-            glm::length(Motion.X2_up - Binary.ConicPointCenter) + 2.0 * Fade * Motion.M2 * (1.0 + Motion.alpha));
+            glm::length(Motion.X1_up - Binary.ConicPointCenter) + 2.0 * Fade * Motion.InteractionMass.x,
+            glm::length(Motion.X2_up - Binary.ConicPointCenter) + 2.0 * Fade * Motion.InteractionMass.y);
         Register(Object, !Separate, true);
         Result.Nodes.back().RadiusMeters = Result.Nodes.back().PickRadiusMeters = Unit *
             (std::max(glm::length(Motion.X1_up - Binary.ConicPointCenter),

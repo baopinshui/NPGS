@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace Npgs
 {
@@ -50,7 +51,7 @@ void FGeodesicCamera::SetFrame(const glm::dvec4& Event, const glm::dmat4& Frame,
     BridgeActive = false;
     BridgeElapsed = 0.0;
     ProperTime = 0.0;
-    TimeOrientation = GlobalTimeOrientation = 1.0;
+    GlobalTimeOrientation = 1.0;
     ViewCorrection = glm::dmat3(1.0);
     ResetSpacelikeView(1);
 }
@@ -86,11 +87,44 @@ glm::dmat4 Metric(const double g[4][4])
         for (int j = 0; j < 4; ++j) m[j][i] = g[i][j];
     return m;
 }
-glm::dvec4 ReferenceTime(const double g[4][4])
+// ξ = ∂t。在单洞局部图中它是同一根 Killing 矢量，世界回调中取当前坐标的静止方向。
+// 不归一化 ξ，静止极限面两侧都用 E = -ξ·U 和 D = E² - ξ²U²。
+struct FStaticMotion
 {
-    // Kerr-Schild 的平直时间轴减去 f l^mu/2，任意 f 下范数均为 -1。
-    return glm::dvec4(-0.5*g[0][3], -0.5*g[1][3], -0.5*g[2][3], 1.5+0.5*g[3][3]);
+    double Energy;
+    double D;
+
+    double Speed() const
+    {
+        if (D < 0.0 || (D == 0.0 && Energy == 0.0))
+            return std::numeric_limits<double>::quiet_NaN();
+        if (Energy == 0.0) return std::numeric_limits<double>::infinity();
+        return std::sqrt(D) / std::abs(Energy);
+    }
+
+    // 正快度沿 (E U + s ξ) / √D 增大 E，穿过 E = 0 时方向连续。
+    glm::dvec4 BoostDirection(const glm::dvec4& U, int Sign) const
+    {
+        glm::dvec4 V = Energy * U;
+        V.w += Sign;
+        return V / std::sqrt(D);
+    }
+};
+
+FStaticMotion StaticMotion(const glm::dmat4& G, const glm::dvec4& U, double Norm)
+{
+    double E = -glm::dot(G[3], U);
+    double D = std::fma(E, E, -G[3][3] * Norm);
+    // 接近坐标静止时，先解析消去 U^t，避免两个几乎相等的量相减。
+    if (D <= 0.5 * E * E)
+    {
+        glm::dvec3 V(U);
+        double B = glm::dot(glm::dvec3(G[3]), V);
+        D = std::fma(B, B, -G[3][3] * glm::dot(V, glm::dmat3(G) * V));
+    }
+    return {E, D};
 }
+
 double NormalDot(glm::dvec3 a, glm::dvec3 b)
 {
     return a.x*b.x+a.y*b.y-a.z*b.z;
@@ -123,12 +157,6 @@ bool CleanLorentz(glm::dmat3& j)
     return true;
 }
 
-}
-
-glm::dvec4 FGeodesicCamera::ReferenceDirection(const double Down[4][4], const double Up[4][4]) const
-{
-    if (!Geometry) return ReferenceTime(Down);
-    return -glm::dvec4(Up[0][3], Up[1][3], Up[2][3], Up[3][3]) / std::sqrt(-Up[3][3]);
 }
 
 double FGeodesicCamera::GetIntermediateSign(const double StartX[4], const double CurrentX[4], double CurrentSign,
@@ -969,10 +997,12 @@ void FGeodesicCamera::SetMassSign(double sign, double a, double Q)
     glm::dmat4 eta(1.0);eta[3][3]=-1.0;
     const auto toFlat=glm::dmat4(1.0)+0.5*eta*(Metric(oldMetric)-eta);
     const auto fromFlat=glm::dmat4(1.0)-0.5*eta*(Metric(newMetric)-eta);
-    const auto mapped=fromFlat*toFlat*Basis(State);
-    for(int j=0;j<4;++j)for(int i=0;i<4;++i)State[4+4*j+i]=mapped[j][i];
-    const auto axis=mapped[CausalSign==-1?0:3];
-    GlobalTimeOrientation=std::copysign(1.0,-glm::dot(axis,Metric(newMetric)*ReferenceTime(newMetric)));
+    const auto flat = toFlat * Basis(State);
+    const auto mapped = fromFlat * flat;
+    for (int j = 0; j < 4; ++j)
+        for (int i = 0; i < 4; ++i) State[4 + 4*j + i] = mapped[j][i];
+    // 等距映射保留时间定向。ξ 在能层内不能判别未来锥。
+    GlobalTimeOrientation = std::copysign(1.0, flat[CausalSign == -1 ? 0 : 3].w);
     NotifyTraceReset(a,Q);
 }
 
@@ -982,7 +1012,6 @@ void FGeodesicCamera::InitializeGeodesicState(glm::vec3 pos, glm::vec3 vel, doub
     BridgeActive = false;
     ResetSpacelikeView(1);
     ViewCorrection = glm::dmat3(1.0);
-    TimeOrientation = 1.0;
     GlobalTimeOrientation = 1.0;
     State[0] = pos.x;
     State[1] = pos.y;
@@ -1583,7 +1612,6 @@ void FGeodesicCamera::Teleport(double x, double y, double z, double t, double vx
     BridgeActive = false;
     ResetSpacelikeView(1);
     ViewCorrection = glm::dmat3(1.0);
-    TimeOrientation = 1.0;
     GlobalTimeOrientation = 1.0;
     // 1. 设置坐标位置与时间 (X^\mu)
     State[0] = x;
@@ -1616,21 +1644,13 @@ void FGeodesicCamera::Teleport(double x, double y, double z, double t, double vx
     }
     double discriminant = B * B - 4.0 * A * C;
     double Ut = 1.0;
-    if (discriminant >= 0.0)
+    if (A == 0.0 && B != 0.0)
+        Ut = -C / B;
+    else if (discriminant >= 0.0 && A != 0.0)
     {
-        double root1 = (-B - std::sqrt(discriminant)) / (2.0 * A);
-        double root2 = (-B + std::sqrt(discriminant)) / (2.0 * A);
-        // 判断哪个解对应的是指向未来的类时矢量 (要求协变能量分量 E = -U_t > 0 => U_t < 0)
-        auto checkEnergy = [&](double ut_val)
-        { return g_down[3][0] * vx + g_down[3][1] * vy + g_down[3][2] * vz + g_down[3][3] * ut_val; };
-        double E1 = checkEnergy(root1);
-        double E2 = checkEnergy(root2);
-        if (E1 < 0.0 && E2 >= 0.0)
-            Ut = root1;
-        else if (E2 < 0.0 && E1 >= 0.0)
-            Ut = root2;
-        else
-            Ut = std::fmax(root1, root2); // Fallback
+        // 取 -U_t ≥ 0 的根。B < 0 时有理化，靠近静止极限面仍保留有限根。
+        double root = std::sqrt(discriminant);
+        Ut = B < 0.0 ? 2.0 * C / (root - B) : -(B + root) / (2.0 * A);
     }
     else
     {
@@ -1732,28 +1752,20 @@ void FGeodesicCamera::ApplyRapidity(double Rapidity, bool AlongLook, const glm::
     double gd[4][4], gu[4][4], radius;
     ComputeMetric(State, a, Q, 1.0, UniverseSign, IsOutgoing, gd, gu, radius);
     glm::dmat4 g = Metric(gd), b = Basis(State);
-    glm::dvec4 direction(0.0);
+    glm::dvec4 direction;
+    double q;
     if (AlongLook)
     {
         glm::dvec3 coeff = ThrustCoefficients(glm::vec3(0,0,-1), Orientation);
         direction = coeff.x*b[1] + coeff.y*b[2] + coeff.z*b[3];
+        q = glm::dot(direction, g*direction);
     }
     else
     {
-        glm::dvec4 lab = ReferenceDirection(gd, gu);
-        direction = lab - glm::dot(lab,g*b[0])/double(CausalSign)*b[0];
-        if (CausalSign == -1) direction = -direction;
-    }
-    if (glm::length(direction) < 1e-12)
-    {
-        glm::dvec3 coeff = ThrustCoefficients(glm::vec3(0,0,-1), Orientation);
-        direction = coeff.x*b[1] + coeff.y*b[2] + coeff.z*b[3];
-    }
-    double q = glm::dot(direction,g*direction);
-    if (!AlongLook && std::abs(q) > 1e-12)
-    {
-        direction /= std::sqrt(std::abs(q));
-        q = q > 0.0 ? 1.0 : -1.0;
+        auto motion = StaticMotion(g, b[0], CausalSign);
+        if (!(motion.D > 0.0)) return;
+        direction = motion.BoostDirection(b[0], CausalSign);
+        q = -double(CausalSign);
     }
     double frequency2 = CausalSign*q;
     double S, C;
@@ -1866,9 +1878,20 @@ void FGeodesicCamera::BuildSpacelikeFrame(double a, double Q)
     ComputeMetric(State, a, Q, 1.0, UniverseSign, IsOutgoing, gd, gu, radius);
     glm::dmat4 g = Metric(gd);
     glm::dvec4 u(State[4], State[5], State[6], State[7]);
-    glm::dvec4 t = ReferenceDirection(gd, gu);
-    t -= glm::dot(t,g*u)*u;
-    t /= std::sqrt(-glm::dot(t,g*t));
+    auto motion = StaticMotion(g, u, 1.0);
+    glm::dvec4 t;
+    if (motion.D > 0.0)
+    {
+        t = (glm::dvec4(0, 0, 0, 1) + motion.Energy * u) / std::sqrt(motion.D);
+        if (gd[3][3] >= 0.0 && t.w < 0.0) t = -t;
+    }
+    else
+    {
+        // span(U, ξ) 无类时方向。只为补全光学标架，在 U 的正交补中取等时面法向的投影。
+        // 此处单洞 F ≥ 1，g^tt = -1-F < 0。该轴不参与读速、加速或跨光锥。
+        t = -glm::dvec4(gu[0][3], gu[1][3], gu[2][3], gu[3][3]) + u.w * u;
+        t /= std::sqrt(u.w * u.w - gu[3][3]);
+    }
     glm::dvec4 right(0.0), up(0.0);
     double largest = -1.0;
     for (int axis = 0; axis < 3; ++axis)
@@ -1901,6 +1924,14 @@ double FGeodesicCamera::BridgeFraction() const
     return z*z*(3.0-2.0*z);
 }
 
+double FGeodesicCamera::FrameTimeSign() const
+{
+    // 后半段镜头已换到目标机身，运动状态在桥接完成时才换基。
+    if (!BridgeActive || BridgeElapsed < 0.5) return GlobalTimeOrientation;
+    const int oldTime = CausalSign == -1 ? 0 : 3;
+    return GlobalTimeOrientation * std::copysign(1.0, BridgeEndBasis[3 - oldTime][oldTime]);
+}
+
 int FGeodesicCamera::CurrentCausalSign() const
 {
     if (!BridgeActive) return CausalSign;
@@ -1927,7 +1958,12 @@ double FGeodesicCamera::OpticalScale() const
 
 glm::dmat4 FGeodesicCamera::OpticalFrame() const
 {
-    glm::dmat4 c(1.0), b=CameraBaseFrame();
+    return OpticalFrame(CameraBaseFrame());
+}
+
+glm::dmat4 FGeodesicCamera::OpticalFrame(const glm::dmat4& Body) const
+{
+    glm::dmat4 c(1.0);
     glm::dvec4 n=CameraBoostAxis();
     if (BridgeActive)
     {
@@ -1938,12 +1974,30 @@ glm::dmat4 FGeodesicCamera::OpticalFrame() const
             c[j]=scale*c[j]+glm::dot(sig*c[j],n)/(-s)*(beta*u+(1.0-scale)*n);
         c[0]=u+beta*n;
     }
-    return b*c;
+    return Body * c;
 }
 
 glm::dmat4 FGeodesicCamera::CameraBaseFrame() const
 {
     return BridgeActive && BridgeElapsed>=0.5 ? Basis(State)*BridgeEndBasis : Basis(State);
+}
+
+glm::dmat4 FGeodesicCamera::KerrCameraBaseFrame(double A, double Q2) const
+{
+    // 积分保留原始四动量以维持 E、L。发射光线时，U 必须与另三根单位轴同尺度。
+    // 在桥接混合之前只归一化标架副本，不改轨道和输运状态。
+    glm::dmat4 Body = Basis(State);
+    const auto& U = Body[0];
+    FKerrMetric Metric(State, A, Q2, 1.0, UniverseSign, IsOutgoing);
+    double Norm = glm::dot(U, Metric.Lower(U));
+
+    // 极大 boost 下，度规缩并的舍入误差本身就可能超过范数偏差。
+    double Scale = glm::dot(U, U) * (1.0 + 2.0 * std::abs(Metric.F));
+    double Roundoff = 16.0 * std::numeric_limits<double>::epsilon() * Scale;
+    if (CausalSign * Norm > 0.0 && std::abs(Norm - CausalSign) > Roundoff)
+        Body[0] /= std::sqrt(std::abs(Norm));
+
+    return BridgeActive && BridgeElapsed >= 0.5 ? Body * BridgeEndBasis : Body;
 }
 
 bool BuildKerrRayFrame(const glm::dvec3& Position, double A, double Q2, double Sheet, bool Outgoing,
@@ -1980,13 +2034,14 @@ bool BuildKerrRayFrame(const glm::dvec3& Position, double A, double Q2, double S
 bool FGeodesicCamera::CameraRayData(double a, double Q, glm::mat4& AngularEnergy, glm::vec4& Radial)
 {
     return BuildKerrRayFrame({State[0], State[1], State[2]}, a, ChargeSquared(Q), UniverseSign, IsOutgoing,
-                             CameraBaseFrame(), AngularEnergy, Radial);
+                             KerrCameraBaseFrame(a, ChargeSquared(Q)), AngularEnergy, Radial);
 }
 
 glm::dvec4 FGeodesicCamera::CameraBoostAxis() const
 {
     if(!BridgeActive) return glm::dvec4(0.0);
-    return BridgeElapsed<0.5 ? BridgeEndBasis[0] : glm::inverse(BridgeEndBasis)*glm::dvec4(1,0,0,0);
+    // 后半段的纵轴就是旧四速所在的 ±E₃。
+    return BridgeElapsed<0.5 ? BridgeEndBasis[0] : glm::dvec4(0,0,0,BridgeEndBasis[3].x);
 }
 
 void FGeodesicCamera::ResetSpacelikeView(int chart)
@@ -2002,27 +2057,33 @@ glm::dmat4 FGeodesicCamera::CameraView(const glm::quat& orientation) const
     glm::dmat4 view(0.0);
     if(!UsesSpacelikeView())
     {
-        view[0].x=TimeOrientation;
+        // 镜头时间轴指向全局未来，U 和机身推力仍按固有时定向。
+        view[0].x=FrameTimeSign();
         auto h=ViewAxes(orientation);
         for(int j=0;j<3;++j) view[j+1]=glm::dvec4(0,h[j]);
         return view;
     }
+    double future=FrameTimeSign();
     if(SpacelikeMode==1)
     {
         double inverseGamma=1.0/LorentzView[2].z;
         view[0].x=-SpacelikeChart*inverseGamma;
-        for(int j=0;j<3;++j) view[j+1]=glm::dvec4(0,inverseGamma*LorentzView[j]);
+        for(int j=0;j<3;++j)
+        {
+            view[j+1]=glm::dvec4(0,inverseGamma*LorentzView[j]);
+            view[j+1].w*=future;
+        }
         return view;
     }
     glm::dvec3 d=CompactView[2];
     double c=std::abs(d.z)<=2e-14?0.0:d.z, sigma=c==0.0?SpacelikeChart:std::copysign(1.0,c);
     view[0].x=-c;
-    view[3]=glm::dvec4(0,-d.x,-d.y,1);
+    view[3]=glm::dvec4(0,-d.x,-d.y,future);
     for(int j=0;j<2;++j)
     {
         auto e=CompactView[j];
         view[j+1]=glm::dvec4(0,std::abs(c)*e.x-sigma*e.z*d.x,
-                             std::abs(c)*e.y-sigma*e.z*d.y,sigma*e.z);
+                             std::abs(c)*e.y-sigma*e.z*d.y,future*sigma*e.z);
     }
     return view;
 }
@@ -2030,7 +2091,7 @@ glm::dmat4 FGeodesicCamera::CameraView(const glm::quat& orientation) const
 glm::dvec4 FGeodesicCamera::CameraProjection() const
 {
     bool space=UsesSpacelikeView();
-    double c=space?-CameraView(ViewOrientation)[0].x:TimeOrientation;
+    double c=space?-CameraView(ViewOrientation)[0].x:FrameTimeSign();
     return glm::dvec4(space?1.0:0.0,c,OpticalScale(),space?1.0:-1.0);
 }
 
@@ -2044,7 +2105,8 @@ bool FGeodesicCamera::SetSpacelikeMode(int mode)
         if(std::abs(c)<1.0/128.0) { ViewLimit=true; return false; }
         auto frame=CameraView(ViewOrientation);
         glm::dmat3 j;
-        for(int k=0;k<3;++k) j[k]=glm::dvec3(frame[k+1].y,frame[k+1].z,frame[k+1].w)/std::abs(c);
+        for(int k=0;k<3;++k)
+            j[k]=glm::dvec3(frame[k+1].y,frame[k+1].z,frame[k+1].w*FrameTimeSign())/std::abs(c);
         if(!CleanLorentz(j)) { ViewLimit=true; return false; }
         LorentzView=j; SpacelikeChart=c<0?-1:1;
     }
@@ -2112,7 +2174,7 @@ glm::dvec4 FGeodesicCamera::LookRay(const glm::quat& orientation) const
     if(BridgeActive && OpticalScale()==0.0)
     {
         auto axis=CameraBoostAxis();
-        double future=UsesSpacelikeView()?std::copysign(1.0,axis.w):TimeOrientation;
+        double future=UsesSpacelikeView()?view[3].w*std::copysign(1.0,axis.w):view[0].x;
         return -future*CameraBaseFrame()*(glm::dvec4(1,0,0,0)+axis);
     }
     auto p=UsesSpacelikeView()?view[0]+view[3]:view[0]-view[3];
@@ -2140,10 +2202,11 @@ glm::dvec3 FGeodesicCamera::ThrustCoefficients(const glm::vec3& input, const glm
     return ViewAxes(orientation) * glm::dvec3(input.x,input.y,-input.z);
 }
 
-double FGeodesicCamera::LocalSpeed(double a, double Q)
+double FGeodesicCamera::LocalSpeed(double a, double Q, bool* HasStaticObserver)
 {
     double gd[4][4], gu[4][4], radius;
     ComputeMetric(State, a, Q, 1.0, UniverseSign, IsOutgoing, gd, gu, radius);
+    if (HasStaticObserver) *HasStaticObserver = gd[3][3] < 0.0;
     glm::dvec4 u = Tangent();
     double norm = double(CausalSign);
     if (BridgeActive)
@@ -2152,61 +2215,82 @@ double FGeodesicCamera::LocalSpeed(double a, double Q)
         u=Basis(State)*((1.0-f)*glm::dvec4(1,0,0,0)+f*BridgeEndBasis[0]);
         norm=CausalSign*(1.0-2.0*f);
     }
-    double omega = -glm::dot(u,Metric(gd)*ReferenceDirection(gd, gu));
-    double spatial2 = omega*omega + norm;
-    return std::sqrt(std::max(0.0,spatial2))/std::abs(omega);
+    return StaticMotion(Metric(gd), u, norm).Speed();
+}
+
+bool FGeodesicCamera::InBridgeBand(double Speed) const
+{
+    // 保留类时侧原有的容差。v 和 1/v 必须能双向跨越。
+    double lower = 1.0 - BridgeBand;
+    return Speed >= lower && Speed <= 1.0 / lower;
 }
 
 bool FGeodesicCamera::StartCausalBridge(double a, double Q)
 {
-    if (BridgeActive || std::abs(LocalSpeed(a,Q)-1.0) > BridgeBand) return false;
-    if(CausalSign==1 && std::abs(CameraView(ViewOrientation)[0].x)<1e-4)
-    { ViewLimit=true; return false; }
+    if (BridgeActive) return false;
     double gd[4][4], gu[4][4], radius;
     ComputeMetric(State, a, Q, 1.0, UniverseSign, IsOutgoing, gd, gu, radius);
     glm::dmat4 g = Metric(gd), b = Basis(State);
-    glm::dvec4 lab = ReferenceDirection(gd, gu), sig(CausalSign,1,1,-CausalSign);
-    double omega = -glm::dot(b[0],g*lab), k = std::sqrt(omega*omega+CausalSign);
-    if (!(k > 0.0) || !std::isfinite(k) || std::abs(omega) < 1e-8) return false;
-    TimeOrientation = omega < 0.0 ? -1.0 : 1.0;
-    glm::dvec4 u1 = (std::abs(omega)*b[0]+TimeOrientation*double(CausalSign)*lab)/k;
-    auto components = [&](glm::dvec4 v)
-    {
-        glm::dvec4 out(0.0);
-        for (int j=0;j<4;++j) out[j]=glm::dot(b[j],g*v)/sig[j];
-        return out;
-    };
-    BridgeEndBasis[0] = components(u1);
+    auto motion = StaticMotion(g, b[0], CausalSign);
+    if (!InBridgeBand(motion.Speed())) return false;
+
+    // 在已输运机身中求镜像。沿 U 的分量解析为零，不做大四速之间的相减。
+    double sign = motion.Energy < 0.0 ? -1.0 : 1.0;
+    glm::dvec3 axis(glm::dot(g[3], b[1]), glm::dot(g[3], b[2]), glm::dot(g[3], b[3]));
+    glm::dmat4 end(0.0);
     if (CausalSign == 1)
     {
-        BridgeEndBasis[0]=glm::dvec4(0,0,0,TimeOrientation);
-        BridgeEndBasis[1]=glm::dvec4(0,1,0,0);
-        BridgeEndBasis[2]=glm::dvec4(0,0,1,0);
-        BridgeEndBasis[3]=glm::dvec4(-1,0,0,0);
+        // 类空机身内为 (++−)。将原 H 纯 boost 到镜像类时轴所在的直线，
+        // 两根横轴随同一变换进入跨越平面的正交补，保留原来的横滚。
+        glm::dvec2 p = (sign / std::sqrt(motion.D)) * glm::dvec2(axis);
+        double gamma = std::hypot(1.0, p.x, p.y);
+        double orientation = std::copysign(1.0, -sign * axis.z);
+        end[0] = glm::dvec4(0.0, p.x, p.y, orientation * gamma);
+        for (int j = 0; j < 2; ++j)
+        {
+            auto row = p * (p[j] / (1.0 + gamma));
+            row[j] += 1.0;
+            end[j + 1] = glm::dvec4(0.0, row.x, row.y, orientation * p[j]);
+        }
+        end[3] = glm::dvec4(-1, 0, 0, 0);
     }
     else
     {
-        BridgeEndBasis[0].x=0.0;
-        BridgeEndBasis[0]/=glm::length(glm::dvec3(BridgeEndBasis[0].y,BridgeEndBasis[0].z,BridgeEndBasis[0].w));
-        BridgeEndBasis[3]=glm::dvec4(TimeOrientation,0,0,0);
-        glm::dvec3 f=glm::normalize(glm::dvec3(BridgeEndBasis[0].y,BridgeEndBasis[0].z,BridgeEndBasis[0].w));
-        glm::dvec3 r(1,0,0); r-=glm::dot(r,f)*f;
-        if (glm::length(r)<1e-6) { r=glm::dvec3(0,1,0); r-=glm::dot(r,f)*f; }
-        r=glm::normalize(r);
-        glm::dvec3 v=glm::cross(f,r);
-        BridgeEndBasis[1]=glm::dvec4(0,r.x,r.y,r.z);
-        BridgeEndBasis[2]=glm::dvec4(0,v.x,v.y,v.z);
+        glm::dvec3 f = -sign * glm::normalize(axis);
+        glm::dvec3 r(1, 0, 0);
+        r -= f.x * f;
+        if (glm::length(r) < 1e-6)
+        {
+            r = glm::dvec3(0, 1, 0) - f.y * f;
+        }
+        r = glm::normalize(r);
+        end[0] = glm::dvec4(0.0, f);
+        end[1] = glm::dvec4(0.0, r);
+        end[2] = glm::dvec4(0.0, glm::cross(f, r));
+        end[3] = glm::dvec4(GlobalTimeOrientation, 0, 0, 0);
     }
-    // 在目标机身中保存同一中心光线和横滚；桥接只 boost 机身，不重建镜头。
-    auto view=CameraView(ViewOrientation), inverse=glm::inverse(BridgeEndBasis);
+    // 两侧的镜头都用全局未来，在目标机身中保留同一条有向中心光线和横滚。
+    auto view = CameraView(ViewOrientation);
+    // 正交标架的逆为 η目标 endᵀ η源，避免大 boost 下求行列式。
+    glm::dmat4 inverse = glm::transpose(end);
+    int oldTime = CausalSign == 1 ? 3 : 0, timeIndex = 3 - oldTime;
+    inverse[oldTime] = -inverse[oldTime];
+    for (int j = 0; j < 4; ++j) inverse[j][timeIndex] *= -1.0;
     auto p=inverse*(CausalSign==1?view[0]+view[3]:view[0]-view[3]);
     glm::dmat3 target(1.0);
-    int timeIndex=CausalSign==1?0:3;
     if(std::abs(p[timeIndex])<1e-12) return false;
     for(int j=0;j<2;++j)
     {
-        auto e=inverse*view[j+1];
-        e-=e[timeIndex]/p[timeIndex]*p;
+        auto screen = view[j+1];
+        if (CausalSign == 1 && SpacelikeMode == 0)
+        {
+            // 紧致投影的屏幕轴减去沿中心光线的项后，恰为 |c| (z,x,y,0)。
+            // 直接取其方向，c = 0 的接缝上也能保持横滚。
+            auto axis = CompactView[j];
+            screen = glm::dvec4(axis.z, axis.x, axis.y, 0.0);
+        }
+        auto e = inverse * screen;
+        e -= e[timeIndex] / p[timeIndex] * p;
         target[j]=glm::normalize(CausalSign==1?glm::dvec3(e.y,e.z,e.w):glm::dvec3(e.y,e.z,e.x));
     }
     target[2]=-(CausalSign==1?glm::dvec3(p.y,p.z,p.w):glm::dvec3(p.y,p.z,p.x))/std::abs(p[timeIndex]);
@@ -2214,7 +2298,8 @@ bool FGeodesicCamera::StartCausalBridge(double a, double Q)
     if(CausalSign==-1)
     {
         auto candidate=*this;
-        candidate.CausalSign=1; candidate.SpacelikeMode=0; candidate.CompactView=target;
+        candidate.CausalSign=1; candidate.GlobalTimeOrientation=1.0;
+        candidate.SpacelikeMode=0; candidate.CompactView=target;
         candidate.SpacelikeChart=target[2].z<0?-1:1;
         if(SpacelikeMode==1 && !candidate.SetSpacelikeMode(1)) { ViewLimit=true; return false; }
         CompactView=target; LorentzView=candidate.LorentzView; SpacelikeChart=candidate.SpacelikeChart;
@@ -2224,6 +2309,7 @@ bool FGeodesicCamera::StartCausalBridge(double a, double Q)
         glm::dmat3 h(glm::mat3_cast(glm::conjugate(ViewOrientation))); h[2]=-h[2];
         ViewCorrection=target*glm::transpose(h);
     }
+    BridgeEndBasis = end;
     BridgeElapsed=0.0;
     BridgeActive=true;
     IntegrationFailed=false;
@@ -2252,9 +2338,8 @@ void FGeodesicCamera::AdvanceBridge(double RealSeconds)
 
 void FGeodesicCamera::FinishCausalBridge()
 {
-    // 换用新的类时轴，保留同一个全局未来锥；KS 局部参考轴可能朝向全局过去。
-    const int oldTimeAxis=CausalSign==-1?0:3, newTimeAxis=CausalSign==-1?3:0;
-    GlobalTimeOrientation*=std::copysign(1.0,BridgeEndBasis[newTimeAxis][oldTimeAxis]);
+    // 换用新的类时轴，保留同一个全局未来锥。
+    GlobalTimeOrientation=FrameTimeSign();
     glm::dmat4 end=Basis(State)*BridgeEndBasis;
     for(int j=0;j<4;++j)
         for(int i=0;i<4;++i) State[4+4*j+i]=end[j][i];

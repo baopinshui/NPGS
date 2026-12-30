@@ -142,29 +142,6 @@ glm::dvec3 GeneratedAxis(const glm::vec2& Angles)
     return {std::sin(Phi) * std::cos(Theta), std::sin(Phi) * std::sin(Theta), std::cos(Phi)};
 }
 
-glm::vec3 GeneratePlanetSpinAxis(const FKeplerOrbit& Orbit, std::uint32_t Id,
-                               Astro::APlanet::EPlanetType Type, bool Synchronous)
-{
-    glm::dvec3 Normal = glm::normalize(Orbit.Normal);
-    // 两体潮汐对齐终态或气体盘吸积对齐初态；尚未模拟 Cassini 态和卫星迁移激发。
-    if (Synchronous || Type == Astro::APlanet::EPlanetType::kGasGiant
-        || Type == Astro::APlanet::EPlanetType::kHotGasGiant)
-        return glm::vec3(Normal);
-
-    // 独立种子不改变既有质量、轨道及卫星生成序列；仅在创建目录对象时采样。
-    std::seed_seq Seed{20261022u, Id, 0x6f626c71u};
-    std::mt19937 Random(Seed);
-    auto Uniform = [&] { return (double(Random()) + 0.5) / 4294967296.0; };
-    // 巨碰撞模型的各向同性自旋先验；冰质对象缺乏形成史时也使用此无优选方向先验。
-    // p(epsilon)=sin(epsilon)/2，不将大倾角或逆行人为压成少数。
-    double OneMinusCosine = 2.0 * Uniform(), Azimuth = OrbitTau * Uniform();
-    double Sine = std::sqrt(OneMinusCosine * (2.0 - OneMinusCosine));
-    glm::dvec3 Reference = std::abs(Normal.x) < 0.9 ? glm::dvec3(1, 0, 0) : glm::dvec3(0, 0, 1);
-    glm::dvec3 Right = glm::normalize(glm::cross(Reference, Normal));
-    glm::dvec3 Tangent = std::cos(Azimuth) * Right + std::sin(Azimuth) * glm::cross(Normal, Right);
-    return glm::vec3((1.0 - OneMinusCosine) * Normal + Sine * Tangent);
-}
-
 FCatalogStar MakeCatalogStar(const Astro::AStar& Generated, std::uint32_t Id, const FPosition& Center)
 {
     using Phase = Astro::AStar::EEvolutionPhase;
@@ -781,6 +758,30 @@ bool FStellarCatalog::SetPlanetPhysical(std::uint32_t Id, const FPlanetPhysical&
     auto Source = std::uint32_t(Star - _Stars.data());
     RefitSources(std::span(&Source, 1));
     return true;
+}
+
+glm::vec3 FStellarCatalog::GeneratePlanetSpinAxis(const FCatalogStar& Planet, const FKeplerOrbit& Orbit,
+    bool Synchronous)
+{
+    auto Type = static_cast<Astro::APlanet::EPlanetType>(Planet.EvolutionPhase);
+    glm::dvec3 Normal = glm::normalize(Orbit.Normal);
+    // 两体潮汐对齐终态或气体盘吸积对齐初态；尚未模拟 Cassini 态和卫星迁移激发。
+    if (Synchronous || Type == Astro::APlanet::EPlanetType::kGasGiant
+        || Type == Astro::APlanet::EPlanetType::kHotGasGiant)
+        return glm::vec3(Normal);
+
+    // 独立种子不改变既有质量、轨道及卫星生成序列；仅在创建目录对象时采样。
+    std::seed_seq Seed{20261022u, Planet.Id, 0x6f626c71u};
+    std::mt19937 Random(Seed);
+    auto Uniform = [&] { return (double(Random()) + 0.5) / 4294967296.0; };
+    // 巨碰撞模型的各向同性自旋先验；冰质对象缺乏形成史时也使用此无优选方向先验。
+    // p(epsilon)=sin(epsilon)/2，不将大倾角或逆行人为压成少数。
+    double OneMinusCosine = 2.0 * Uniform(), Azimuth = OrbitTau * Uniform();
+    double Sine = std::sqrt(OneMinusCosine * (2.0 - OneMinusCosine));
+    glm::dvec3 Reference = std::abs(Normal.x) < 0.9 ? glm::dvec3(1, 0, 0) : glm::dvec3(0, 0, 1);
+    glm::dvec3 Right = glm::normalize(glm::cross(Reference, Normal));
+    glm::dvec3 Tangent = std::cos(Azimuth) * Right + std::sin(Azimuth) * glm::cross(Normal, Right);
+    return glm::vec3((1.0 - OneMinusCosine) * Normal + Sine * Tangent);
 }
 
 double FStellarCatalog::PlanetRotation(const FCatalogStar& Star, FInstant SurfaceTime) const

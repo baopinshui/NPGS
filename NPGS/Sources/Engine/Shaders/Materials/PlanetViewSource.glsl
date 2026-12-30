@@ -52,6 +52,106 @@ PlanetLocalRay PlanetViewSourceRay(uint index, vec3 direction, out float distanc
 }
 
 #ifdef NPGS_PLANET_SKY_WRITE
+#include "PlanetCloudProjection.glsl"
+
+// Positive half-space quadrature for the unresolved angular field. An
+// external source seen below the local tangent also crosses the overlying
+// column on its way out. Fold the two signs of mu before the expansion.
+vec3 PlanetResidualVisibility(uint index,vec3 radial,float altitude,PlanetIncidentMoments m)
+{
+    vec3 total=m.XX+m.YY+m.ZZ;
+    if(!any(greaterThan(total,vec3(0.0)))) return vec3(1.0);
+    PlanetData planet=Planets[index].Surface;
+    vec3 normal=PlanetSurfaceNormal(planet,radial);
+    vec3 axial=m.XX*normal.x*normal.x+m.YY*normal.y*normal.y+m.ZZ*normal.z*normal.z
+        +2.0*(m.XY*normal.x*normal.y+m.XZ*normal.x*normal.z+m.YZ*normal.y*normal.z);
+    vec3 q=vec3(0.0);
+    for(int k=0;k<3;++k)
+        if(total[k]>0.0) q[k]=axial[k]/total[k];
+
+    // Integrate the shared mean profiles, not a new realization of the droplets.
+    vec3 depth=vec3(0.0);
+    const vec2 cosine=vec2(0.2113248654,0.7886751346);
+    for(uint slot=0u;slot<4u;++slot)
+    {
+        PlanetCloudLayer layer=PlanetClouds[4u*index+slot];
+        float start=max(altitude,layer.Shape.x);
+        if(!(layer.Shape.z>0.0 && start<layer.Shape.y)) continue;
+        float density=0.0;
+        for(int j=0;j<2;++j)
+        {
+            float h=mix(start,layer.Shape.y,cosine[j]);
+            density+=PlanetCloudDensities(index,radial,h,0.0,1u<<slot,false,true)[slot];
+        }
+        depth+=0.5*(layer.Shape.y-start)*density*PlanetLocalCloudOptics(index,slot,radial).Extinction.rgb;
+    }
+    depth*=length(PlanetPhysicalPosition(planet,radial));
+    // Seven-point Gauss quadrature after mu=t^2 resolves the narrow
+    // attenuation near grazing incidence. Constants and mu^2 integrate exactly.
+    const float mu[7]=float[7](0.00064750115,0.016701532,0.088254996,0.25,
+        0.49410015,0.75823272,0.94975541);
+    const float weight[7]=float[7](0.0032948801,0.036147560,0.11343309,0.20897959,
+        0.26839696,0.24355783,0.12619009);
+    vec3 visibility=vec3(0.0);
+    for(int i=0;i<7;++i)
+    {
+        vec3 kernel=(3.0-q)+(3.0*q-1.0)*(mu[i]*mu[i]);
+        visibility+=0.375*weight[i]*kernel*exp(-depth/mu[i]);
+    }
+    return visibility;
+}
+
+vec3 PlanetShadowedViewSource(uint index,vec3 radial,float altitude,vec3 view,
+    float footprint,float top,uint families)
+{
+    PlanetData planet=Planets[index].Surface;
+    PlanetIncidentMoments residual;
+    vec3 irradiance;
+    PlanetIncidentFieldInternal(index,radial,altitude,false,residual,irradiance);
+    vec3 scattered=PlanetRayleighIncident(residual,view,planet.Chemistry.y);
+    if(altitude<top) scattered*=PlanetResidualVisibility(index,radial,altitude,residual);
+
+    vec3 point=planet.Shape.x*PlanetPhysicalPosition(planet,radial*(1.0+altitude/planet.Shape.x));
+    uint base=PlanetAnalyticBase(index);
+    uint count=floatBitsToUint(PlanetLightValues[base].x);
+    for(uint source=0u;source<count;++source)
+    {
+        uint at=base+1u+4u*source;
+        PlanetLight light=PlanetLight(PlanetLightValues[at],PlanetLightValues[at+1u],PlanetLightValues[at+2u]);
+        vec3 incoming;
+        vec3 energy=PlanetDirectEnergy(planet,light,radial,altitude,incoming);
+        if(!any(greaterThan(energy,vec3(0.0)))) continue;
+        if(altitude<top)
+        {
+            energy*=PlanetBeamTransmission(index,source,families,radial,altitude,point,
+                incoming,footprint,light.PositionRadius);
+        }
+        else
+        {
+            // A grazing stellar ray can enter the shell below a high receiver.
+            // Query the first intersection, never the radial point underneath.
+            vec3 direction=PlanetDensityPosition(planet,incoming);
+            float metric=length(direction);
+            direction/=metric;
+            float mu=dot(radial,direction);
+            if(mu<0.0)
+            {
+                float toDisk=planet.Shape.x*max(0.0,WorldLength(light.PositionRadius.xyz
+                    -point/planet.Shape.x)-light.PositionRadius.w);
+                vec4 cut=PlanetClipSegment(planet.Shape.x,top,altitude,mu,metric*toDisk,false);
+                if(cut.w!=0.0)
+                {
+                    vec3 entry=normalize(radial+direction*(cut.x/(planet.Shape.x+altitude)));
+                    energy*=PlanetCloudCachedTransmission(index,source,entry,top,
+                        point+incoming*(cut.x/metric),incoming,footprint);
+                }
+            }
+        }
+        scattered+=energy*PlanetRayleighDisk(incoming,light.Direction.w,view,planet.Chemistry.y);
+    }
+    return scattered;
+}
+
 void PlanetBuildViewSource(uint index, uvec2 pixel)
 {
     if (pixel.x >= PlanetViewSourceWidth || pixel.y >= PlanetViewSourceHeight) return;
@@ -105,6 +205,17 @@ void PlanetBuildViewSource(uint index, uvec2 pixel)
             PlanetSkyValues[base + node] = vec4(0.0, 0.0, 0.0, -1.0);
         return;
     }
+    float cloudTop=0.0;
+    uint families=0u;
+    if(planet.Shape.w>0.0 && planet.State.w>0u && Scene.PlanetVolumetricClouds!=0)
+    {
+        for(uint slot=0u;slot<4u;++slot)
+        {
+            vec3 shape=PlanetClouds[4u*index+slot].Shape.xyz;
+            if(shape.z>0.0) cloudTop=max(cloudTop,shape.y);
+        }
+        if(PlanetWeatherQuadrants(index)) families=PlanetCloudFamilies(index,15u);
+    }
     for (uint cell = 0u; cell < PlanetViewSourceCells; ++cell)
     {
         float target=0.5*(PlanetViewColumnFraction(cell,depth)+PlanetViewColumnFraction(cell+1u,depth))*total;
@@ -115,8 +226,17 @@ void PlanetBuildViewSource(uint index, uvec2 pixel)
         float end = outward ? distance : closest;
         vec2 point=PlanetOpacityPoint(planet,outward,begin,end,altitude,tangentMu,column,fraction);
         vec3 radial = normalize(ray.Radial + point.x / (planet.Shape.x + ray.Altitude) * ray.Direction);
-        vec3 incident = distance > 0.0 ? PlanetScatteredField(index, radial, point.y, -direction)
-            + PlanetDiffuseGasIncident(index, radial, point.y) : vec3(0.0);
+        vec3 incident=vec3(0.0);
+        if(distance>0.0)
+        {
+            // The table covers a full revolution, independent of display FOV.
+            float width=(6.28318530718/float(PlanetViewSourceWidth))
+                *(planet.Shape.x+point.y)*length(cross(camera.Radial,radial));
+            incident=cloudTop>0.0
+                ? PlanetShadowedViewSource(index,radial,point.y,-direction,width,cloudTop,families)
+                : PlanetScatteredField(index,radial,point.y,-direction);
+            incident+=PlanetDiffuseGasIncident(index,radial,point.y);
+        }
         PlanetSkyValues[base + cell] = vec4(incident, 0.0);
     }
 }
@@ -172,6 +292,9 @@ bool PlanetPrepareViewGasRay(uint index, PlanetLocalRay local, vec3 direction, o
     uvec2 cell = uvec2(floor(coordinate));
     cell.y = min(cell.y, PlanetViewSourceHeight / 2u - 2u);
     vec2 weight = coordinate - vec2(cell);
+    // A tiny negative azimuth can round to a full turn. Retain the
+    // fraction before wrapping the left column back to zero.
+    cell.x %= PlanetViewSourceWidth;
     if (!ground) cell.y += PlanetViewSourceHeight / 2u;
     uint base = PlanetViewSourceBase(index);
     uint right = (cell.x + 1u) % PlanetViewSourceWidth;

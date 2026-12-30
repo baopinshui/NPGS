@@ -41,7 +41,7 @@ void FApplication::UploadDemoFrame(const FSingleCameraFrame& Single, const World
     {
         // 测地线以输运的机身轴为基，镜头和桥接 boost 在 shader 内合成。
         // 自由相机的标架已包含镜头旋转，按屏幕方向直接组合四列即可。
-        Body = Geodesic ? _Geodesic.CameraBaseFrame() : World::ToLocalObserver(Single.Chart, Observer).Frame;
+        Body = Geodesic ? _Geodesic.KerrCameraBaseFrame(Single.A, Single.Q2) : World::ToLocalObserver(Single.Chart, Observer).Frame;
         if (!Geodesic && Observer.CausalSign > 0)
             Body[0] *= -double(_World.Gpu.CameraTopology.w);
         UseRayFrame = BuildKerrRayFrame(SinglePosition, Single.A, Single.Q2, _Geodesic.UniverseSign,

@@ -13,6 +13,9 @@ layout(location = 0) flat in uint CatalogIndex;
 #include "WorldScene_catalog.glsl"
 #include "WorldScene_volume.glsl"
 #include "WorldScene_proxy.glsl"
+#ifndef NPGS_STAR_MESH
+#include "Common/WorldOrbitDepth.glsl"
+#endif
 #define NPGS_REFLECTION_SKY
 #include "WorldSky_unresolved.glsl"
 #ifdef NPGS_PLANET_FULL_SEGMENTS
@@ -285,6 +288,7 @@ void main()
 #endif
     float planetNearWeight = resolved ? smoothstep(2.0, 6.0, size) : 0.0;
 #ifndef NPGS_STAR_MESH
+    float groundDepth = -1.0;
     if (Layer.LayerSphere.w > 0.0 && !resolved)
     {
         float first;
@@ -348,9 +352,16 @@ void main()
 #ifdef NPGS_PLANET_MEDIUM_RECONSTRUCT
         if(!reconstructed) discard;
 #else
+        float groundMeters;
         material=PlanetEvaluateMaterial(planetIndex,local,localDirection,
             WorldProxyDistance(NPGS_MATERIAL_COORD.xy)*unit*localEnergy,
-            CatalogPartialAtmosphere,pixelAngle/localEnergy,first);
+            CatalogPartialAtmosphere,pixelAngle/localEnergy,first,groundMeters);
+#ifndef NPGS_STAR_MESH
+        if (WorldNeedsOrbitDepth() && planet.Shape.w == 0.0 && all(equal(material.Transmission, vec3(0.0))))
+            groundMeters = PlanetGasReferenceDistance(planetIndex, local, localDirection,
+                WorldProxyDistance(gl_FragCoord.xy) * unit * localEnergy);
+        if (groundMeters >= 0.0) groundDepth = groundMeters / (unit * localEnergy);
+#endif
 #endif
         if (first < 0.0 && planetNearWeight >= 1.0) discard;
         emission = material.Radiance;
@@ -417,6 +428,19 @@ void main()
 #endif
     FragColor.rgb *= representationWeight;
     FragTransmission.rgb = mix(vec3(1.0), FragTransmission.rgb, representationWeight);
+#ifndef NPGS_STAR_MESH
+    if (resolved && WorldNeedsOrbitDepth() && all(equal(FragTransmission.rgb, vec3(0.0))))
+    {
+        if (kind == 1 && impactRadius <= radius)
+        {
+            float reference = along - sqrt((radius - impactRadius) * (radius + impactRadius));
+            if (reference >= 0.0 && reference <= WorldProxyDistance(gl_FragCoord.xy))
+                WorldStoreOrbitDepth(WorldDepthEncode(reference));
+        }
+        else if (groundDepth >= 0.0)
+            WorldStoreOrbitDepth(WorldDepthEncode(groundDepth));
+    }
+#endif
     // 对数距离避免 1e7 Rs 后常规 z/(1+z) 深度全部舍入成 1。
 #ifndef NPGS_STAR_MESH
     gl_FragDepth = WorldDepthEncode(hit);

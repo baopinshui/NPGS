@@ -113,14 +113,14 @@ BlackHoleBoundary DomainBoundary(vec4 event, Kinematics motion)
     if (WorldReadDomain(TransportDomain).Motion == WorldBinaryMotion)
     {
         // 一个双洞对象始终以质心大球判定；内部淡出由两项各自评价。
-        float first = length(motion.X1_up) + (2.0 * WorldFadeRadiusRs()) * motion.M1 * (1.0 + motion.alpha);
-        float second = length(motion.X2_up) + (2.0 * WorldFadeRadiusRs()) * motion.M2 * (1.0 + motion.alpha);
+        float first = length(motion.X1_up) + (2.0 * WorldFadeRadiusRs()) * motion.InteractionMass.x;
+        float second = length(motion.X2_up) + (2.0 * WorldFadeRadiusRs()) * motion.InteractionMass.y;
         return BlackHoleBoundary(event.xyz, 1.5 * max(first, second));
     }
     bool first = motion.M1 > 0.0;
     vec3 center = first ? motion.X1_up : motion.X2_up;
     vec3 velocity = first ? motion.V1_up : motion.V2_up;
-    float mass = (first ? motion.M1 : motion.M2) * (1.0 + motion.alpha);
+    float mass = first ? motion.InteractionMass.x : motion.InteractionMass.y;
     // 单洞判定与共动笛卡尔淡出球一致，世界等 t 面为 Lorentz 收缩椭球。
     vec3 local = WorldBoost(vec4(event.xyz - center, 0.0), velocity).xyz;
     return BlackHoleBoundary(local, WorldSingleBoundary(mass, first ? motion.a1_up : motion.a2_up, TransportDomain));
@@ -141,7 +141,7 @@ BlackHoleBoundary WorldQueryBoundary(vec4 event, vec4 eventLow, Kinematics motio
     vec3 center = first ? motion.X1_up : motion.X2_up;
     vec3 relative = WorldDifference(event, eventLow, vec4(center, event.w), vec4(centerLow, eventLow.w)).xyz;
     vec3 velocity = first ? motion.V1_up : motion.V2_up;
-    float mass = (first ? motion.M1 : motion.M2) * (1.0 + motion.alpha);
+    float mass = first ? motion.InteractionMass.x : motion.InteractionMass.y;
     return BlackHoleBoundary(WorldBoost(vec4(relative, 0.0), velocity).xyz,
         WorldSingleBoundary(mass, first ? motion.a1_up : motion.a2_up, TransportDomain));
 }

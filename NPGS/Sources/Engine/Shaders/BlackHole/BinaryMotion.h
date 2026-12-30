@@ -46,7 +46,12 @@ struct Kinematics
     vec3 a2_up;
     float Q2;
     float M2;
-    float alpha;
+    bool IsRemnant;
+#ifdef __cplusplus
+    glm::dvec2 InteractionMass;
+#else
+    vec2 InteractionMass;
+#endif
     float EarliestSourceTime;
     float LatestSourceTime;
 #ifdef NPGS_WORLD_MOTION
@@ -139,16 +144,6 @@ Kinematics PostMergerKinematics(float time)
     return ConicKinematics(time);
 }
 
-float RetardedPlungePhase(float time, float distance)
-{
-#ifdef __cplusplus
-    float u = clamp((time / SYS.m - ConicTrajectory->MergerStart) / 16.0, 0.0, 1.0);
-    return u * u * u * (10.0 + u * (-15.0 + 6.0 * u));
-#else
-    return ConicMeanPhase(time, 0.0);
-#endif
-}
-
 float ConicSourceRate = 0.0;
 #ifndef __cplusplus
 float ConicPointBoundaryRadius;
@@ -190,7 +185,7 @@ Kinematics ConicRetardedKinematics(vec4 event, int member)
     float centerTime = ConicCenterTime(event);
     float centerDistance = length(vec3(event));
     float firstTime = centerTime, secondTime = centerTime;
-    float firstPhase = 0.0, secondPhase = 0.0;
+    bool firstMerged = false, secondMerged = false;
     Kinematics result;
     // One polynomial call site keeps trajectory lookup out of three duplicated live instruction trees.
 #ifndef __cplusplus
@@ -201,9 +196,8 @@ Kinematics ConicRetardedKinematics(vec4 event, int member)
         float time = stage == 0 ? centerTime : (stage == 1 ? firstTime : secondTime);
         if ((stage == 1 && member == 2) || (stage == 2 && member == 1))
         {
-            float phase = RetardedPlungePhase(time, 0.0);
-            if (stage == 1) firstPhase = phase;
-            else secondPhase = phase;
+            if (stage == 1) firstMerged = time >= SYS.tc;
+            else secondMerged = time >= SYS.tc;
             continue;
         }
         Kinematics value = ConicKinematics(time);
@@ -229,7 +223,9 @@ Kinematics ConicRetardedKinematics(vec4 event, int member)
             result.V1_up = value.V1_up;
             result.a1_up = value.a1_up;
             result.Q1 = value.Q1;
-            firstPhase = value.alpha;
+            result.M1 = value.M1;
+            result.InteractionMass.x = value.InteractionMass.x;
+            firstMerged = value.IsRemnant;
         }
         else
         {
@@ -237,10 +233,12 @@ Kinematics ConicRetardedKinematics(vec4 event, int member)
             result.V2_up = value.V2_up;
             result.a2_up = value.a2_up;
             result.Q2 = value.Q2;
-            secondPhase = value.alpha;
+            result.M2 = value.M2;
+            result.InteractionMass.y = value.InteractionMass.y;
+            secondMerged = value.IsRemnant;
         }
     }
-    if (firstPhase == 1.0 && secondPhase == 1.0) result = PostMergerKinematics(ConicObservationTime(event));
+    if (firstMerged && secondMerged) result = PostMergerKinematics(ConicObservationTime(event));
     result.EarliestSourceTime = min(centerTime, min(firstTime, secondTime));
     result.LatestSourceTime = max(centerTime, max(firstTime, secondTime));
     return result;
@@ -261,7 +259,9 @@ Kinematics ComputeRetardedKinematics(vec4 X_obs, int member)
         single.a2_up = SYS.bh2.a_star_up * single.M2;
         single.Q1 = SYS.bh1.Q_star * single.M1;
         single.Q2 = SYS.bh2.Q_star * single.M2;
-        single.alpha = 0.0;
+        single.IsRemnant = false;
+        single.InteractionMass.x = single.M1;
+        single.InteractionMass.y = single.M2;
         single.EarliestSourceTime = X_obs.w;
         single.LatestSourceTime = X_obs.w;
         return single;
@@ -300,8 +300,9 @@ Kinematics ComputeRetardedKinematics(vec4 X_obs, int member)
 float PhotonNearFieldWeight(vec4 event, Kinematics motion)
 {
     // 使用未过滤中心及共动距离；重合后每项的有效质量恢复为遗迹总质量。
-    float firstMass = (1.0 + motion.alpha) * motion.M1;
-    float secondMass = (1.0 + motion.alpha) * motion.M2;
+    float firstMass = motion.InteractionMass.x;
+    float secondMass = motion.InteractionMass.y;
+
     vec3 firstOffset = vec3(event) - motion.X1_up;
     vec3 secondOffset = vec3(event) - motion.X2_up;
     float firstSpeed2 = dot(motion.V1_up, motion.V1_up);
@@ -354,9 +355,9 @@ Kinematics GetRetardedKinematics(vec4 event, int member)
     Kinematics motion = ComputeRetardedKinematics(event, member);
 #ifndef __cplusplus
     // Proxy geometry always encloses the unfiltered physical sources.
-    float fade = 2.0 * WorldFadeRadiusRs() * (1.0 + motion.alpha);
-    ConicPointBoundaryRadius = 1.5 * max(length(motion.X1_up) + fade * motion.M1,
-        length(motion.X2_up) + fade * motion.M2);
+    float fade = 2.0 * WorldFadeRadiusRs();
+    ConicPointBoundaryRadius = 1.5 * max(length(motion.X1_up) + fade * motion.InteractionMass.x,
+        length(motion.X2_up) + fade * motion.InteractionMass.y);
     if (ConicLocalAmplitude && BinaryClock.OrbitFilter != 0.0)
         return FilterNumericalMotion(event, motion,
             ConicSourceCenter, ConicSourceVelocity);

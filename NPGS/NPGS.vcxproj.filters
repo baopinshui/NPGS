@@ -373,10 +373,22 @@
     <ClInclude Include="Sources\Program\WorldScene.h">
       <Filter>头文件</Filter>
     </ClInclude>
+    <ClInclude Include="Sources\Program\BinaryMotion.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\AlignedRemnant.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\TiltedRemnant.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
     <ClInclude Include="Sources\Program\ConicOrbit.h">
       <Filter>头文件</Filter>
     </ClInclude>
     <ClInclude Include="Sources\Program\ConicWorldline.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Sources\Program\RingParameters.inl">
       <Filter>头文件</Filter>
     </ClInclude>
     <ClInclude Include="Sources\Program\ConicSettings.h">
@@ -621,6 +633,7 @@
     <None Include="Sources\Engine\Shaders\BlackHoleSingleCamera.glsl" />
     <None Include="Sources\Engine\Shaders\BlackHoleSingleParameters.glsl" />
     <None Include="Sources\Engine\Shaders\BlackHole\Binary.glsl" />
+    <None Include="Sources\Program\SciPy-NOTICE.txt" />
     <None Include="Sources\Engine\Shaders\BlackHole\BinaryMotion.h" />
     <None Include="Sources\Engine\Shaders\BlackHole\Boundary.glsl" />
     <None Include="Sources\Engine\Shaders\BlackHole\Geometry.glsl" />
@@ -629,6 +642,7 @@
     <None Include="Sources\Engine\Shaders\BlackHole\MaterialConfig.h" />
     <None Include="Sources\Engine\Shaders\BlackHole\Ray.glsl" />
     <None Include="Sources\Engine\Shaders\BlackHole\SingleDisplayResult.glsl" />
+    <None Include="Sources\Engine\Shaders\BlackHole\SingleChart.h" />
     <None Include="Sources\Engine\Shaders\BlackHole\SingleHamilton.glsl" />
     <None Include="Sources\Engine\Shaders\BlackHole\SingleMaterials.glsl" />
     <None Include="Sources\Engine\Shaders\BlackHole\SingleRadialFade.h" />
@@ -674,6 +688,10 @@
     <None Include="Sources\Engine\Shaders\Materials\StarSurface.glsl" />
     <None Include="Sources\Engine\Shaders\Materials\StarSurfaceData.glsl" />
     <None Include="Sources\Engine\Shaders\WorldStar.vert.glsl" />
+    <None Include="Sources\Engine\Shaders\Common\WorldOrbitDepth.glsl" />
+    <None Include="Sources\Engine\Shaders\Materials\PlanetCloudProjection.glsl" />
+    <None Include="Sources\Engine\Shaders\Materials\PlanetDeepShadow.glsl" />
+    <None Include="Sources\Engine\Shaders\Materials\PlanetGasDiffuse.glsl" />
     <None Include="Sources\Engine\Shaders\WorldGuides.vert.glsl" />
     <None Include="Sources\Engine\Shaders\WorldGuides.frag.glsl" />
     <None Include="Sources\Engine\Shaders\WorldStarDepth.frag.glsl" />

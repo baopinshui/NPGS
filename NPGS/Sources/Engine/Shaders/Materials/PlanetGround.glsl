@@ -12,6 +12,7 @@ struct PlanetGroundSample
     float Height;
     float Temperature;
     float Sediment; // 河口、近岸沉积的相对浓度先验。
+    bool DetailNormal;
 };
 
 // 只有实际交点需要表皮。窄频带以局部光束在球面的角宽过滤，不进入求交循环。
@@ -117,8 +118,7 @@ float PlanetIceFault(vec3 body, vec4 fault, uint seed, float footprint, inout ve
 }
 
 // 冰壳只用自身的应力、裂缝和碎块场。深海不需要构造被覆盖的岩面。
-void PlanetIceCrust(vec3 body, uint seed, vec4 evolution, float fraction, float footprint,
-    inout vec3 albedo, inout vec3 slope)
+vec3 PlanetIceCrust(vec3 body, uint seed, vec4 evolution, float footprint, out vec3 slope)
 {
     vec4 plate = PlanetSurfaceGrain(body, seed ^ 0x918cf721u, 4.2, footprint);
     vec4 shear = PlanetWarpedGrain(body, seed ^ 0xf53427c5u, 13.8, footprint,
@@ -148,12 +148,12 @@ void PlanetIceCrust(vec3 body, uint seed, vec4 evolution, float fraction, float 
     vec3 tint = mix(vec3(0.96, 0.968, 0.98), vec3(0.66, 0.80, 0.91), younger);
     tint *= (1.0 + 0.15 * shear.w + 0.18 * splinter.w + 0.14 * shard.w)
         * max(0.11, 1.0 + 0.72 * strength * groove + 0.42 * scars);
-    albedo *= mix(vec3(1.0), tint, fraction);
-    slope += fraction * (strength * fractured + 0.00076 * splinter.xyz + 0.00013 * shard.xyz);
+    slope = strength * fractured + 0.00076 * splinter.xyz + 0.00013 * shard.xyz;
+    return tint;
 }
 
 void PlanetRockCover(uint index, vec3 body, PlanetTerrainSample terrain, float footprint,
-    float altitude, float wet, out float sediment, out float vegetation, inout vec3 albedo, inout vec3 slope)
+    float altitude, out float sediment, out float vegetation, inout vec3 albedo, inout vec3 slope)
 {
     PlanetData planet = Planets[index].Surface;
     vec4 detail = PlanetWarpedGrain(body, planet.State.z ^ 0xa5f0768du, 54.0, footprint,
@@ -176,13 +176,13 @@ void PlanetRockCover(uint index, vec3 body, PlanetTerrainSample terrain, float f
         + 0.18 * detail.w + 0.092 * grain.w + 0.064 * gravel.w) * (1.0 - 0.76 * planet.Evolution.z);
     float wetSoil = drainage.x + 0.85 * drainage.y;
     vegetation = planet.Evolution.w * smoothstep(0.07, 0.63, wetSoil)
-        * (1.0 - 0.77 * rugged) * (1.0 - wet) * (1.0 - flow);
+        * (1.0 - 0.77 * rugged) * (1.0 - flow);
     vec3 mineral = mix(vec3(0.80, 0.85, 0.93), vec3(1.23, 1.08, 0.90),
         smoothstep(-0.74, 0.66, terrain.Fold.w + 0.19 * detail.w));
     mineral = mix(mineral, vec3(0.41, 0.46, 0.55), 0.26 * fresh + 0.74 * flow);
     slope += 0.048 * terrain.ImpactSlope;
     float impact = terrain.Impact + PlanetCraterDetail(body, planet.State.z, footprint,
-        terrain.Exposure * (1.0 - wet), slope);
+        terrain.Exposure, slope);
     float tone = 1.0 + 0.18 * detail.w + 0.19 * grain.w + 0.16 * gravel.w
         + 0.24 * scarp.w + 0.17 * rugged;
     float patina = max(0.19, 1.0 + 0.63 * impact + 2.53 * max(impact, 0.0));
@@ -192,7 +192,21 @@ void PlanetRockCover(uint index, vec3 body, PlanetTerrainSample terrain, float f
     slope += incision * (0.00078 * scarp.xyz + 0.00029 * grain.xyz + 0.000083 * gravel.xyz);
 }
 
-PlanetGroundSample PlanetReadGround(uint index, vec3 radial, float footprint)
+vec3 PlanetLandAlbedo(uint index, PlanetGroundClimate climate, vec3 bed, float vegetation)
+{
+    vec3 albedo = bed;
+    if (vegetation > 0.0)
+    {
+        float growth = vegetation * smoothstep(260.0, 283.0, climate.Temperature)
+            * (1.0 - smoothstep(312.0, 339.0, climate.Temperature));
+        albedo *= mix(vec3(1.0), vec3(0.22, 0.63, 0.31), growth);
+    }
+    if (climate.Snow > 0.0)
+        albedo = mix(albedo, PlanetSnowAlbedo(index, bed), climate.Snow);
+    return albedo;
+}
+
+PlanetGroundSample PlanetReadGround(uint index, vec3 radial, float geometryFootprint, float footprint)
 {
     PlanetData planet = Planets[index].Surface;
     PlanetFrame frame = PlanetFrames[index];
@@ -202,72 +216,128 @@ PlanetGroundSample PlanetReadGround(uint index, vec3 radial, float footprint)
     PlanetWorldWaveVector(planet, inverseFrame, radial, bodyRadial, bodyLow);
     bodyRadial += bodyLow;
     PlanetGroundSample result;
-    result.Albedo = planet.Ground.rgb;
-    result.Normal = PlanetSurfaceNormal(planet, radial);
     result.Height = 0.0;
     result.Sediment = 0.0;
-    float wet = planet.Terrain.w;
-    vec3 bodySlope = vec3(0.0);
-    float vegetation = 0.0;
+    bool hasTerrain = planet.Terrain.x > 0.0;
+    bool hasOcean = planet.Ocean.x > 0.0;
+    float wet = hasOcean ? planet.Terrain.w : 0.0;
+    float waterDepth = planet.Ocean.x;
     float edgeWidth = 0.0;
-    if (planet.Terrain.x > 0.0)
+    float heightWidth = 0.0;
+    float thermalWidth;
+    PlanetGroundClimate climate = PlanetSeaLevelClimate(index, bodyRadial, footprint, thermalWidth);
+    PlanetTerrainSample terrain;
+#ifdef NPGS_PLANET_SURFACE_PREPARE
+    bool plate = hasTerrain && planet.Geology.x > 0.0;
+    vec4 broad = plate ? PlanetContinentField(bodyRadial, planet.State.z) : vec4(0.0);
+    float band = exp(-0.5 * (1.3 * geometryFootprint) * (1.3 * geometryFootprint));
+    bool deep = false;
+    if (plate && hasOcean && climate.Condensed == 1.0)
     {
-        PlanetTerrainSample terrain = PlanetTerrainSurface(bodyRadial, planet.State.z, footprint,
-            planet.Geology, planet.Evolution);
+        // 首交和投影保持原精度。岸线足迹半宽不超过地形梯度上界乘角宽。
+        float upper = PlanetTerrainBroadUpper(broad.w, planet.Geology, band);
+        float depth = planet.Terrain.z - (planet.Terrain.x * upper - planet.Terrain.y);
+        float slope = planet.Terrain.x * PlanetTerrainDerivativeBounds(planet.Geology, planet.Evolution).x;
+        float width = max(0.25, slope * footprint);
+        // 只省去没有裸底、且整段已进入深水光学常量分支的海床求值。
+        float margin = 0.00004 * (abs(planet.Terrain.z) + abs(planet.Terrain.y)
+            + abs(planet.Terrain.x * upper) + width);
+        deep = planet.TerrainBounds.z * (depth - width - margin) > 1400.0;
+    }
+    if (deep)
+    {
+        // 直接表面层只对海面着色，首交深度取自独立的 PlanetTraceTerrain。
+        result.Height = planet.Terrain.z;
+        waterDepth = 1400.0;
+        wet = 1.0;
+    }
+    else
+#endif
+    if (hasTerrain)
+    {
+        // 高度和首交使用同一频带。斜视时只扩大覆盖和材质滤波的足迹。
+#ifdef NPGS_PLANET_SURFACE_PREPARE
+        terrain = PlanetTerrainEnvelope(bodyRadial, planet.State.z, geometryFootprint,
+            planet.Geology, planet.Evolution, broad, band);
+        terrain = PlanetResolveShelf(terrain, bodyRadial, planet.State.z);
+#else
+        terrain = PlanetTerrainSurface(bodyRadial, planet.State.z, geometryFootprint, planet.Geology, planet.Evolution);
+#endif
         result.Height = planet.Terrain.x * terrain.Height - planet.Terrain.y;
-        float loadScale = result.Height < planet.Terrain.z ? planet.TerrainBounds.z : 1.0;
-        result.Height = planet.Terrain.z + loadScale * (result.Height - planet.Terrain.z);
-        bodySlope = (loadScale * planet.Terrain.x / planet.Shape.x) * terrain.Gradient;
-        // 像素覆盖按海岸处的高度梯度过滤；不随观察距离改变海平面。
-        float edge = max(0.25, loadScale * length(terrain.Gradient) * planet.Terrain.x * footprint);
-        edgeWidth = 0.5 * edge;
-        wet = smoothstep(-edge, edge, planet.Terrain.z - result.Height);
-        wet = planet.Ocean.x > 0.0 ? wet : 0.0;
-        if (wet < 1.0 || result.Height > planet.Terrain.z - 1400.0)
-            PlanetRockCover(index, bodyRadial, terrain, footprint, result.Height - planet.Terrain.z,
-                wet, result.Sediment, vegetation, result.Albedo, bodySlope);
-        result.Albedo = clamp(result.Albedo, vec3(0.0), vec3(1.0));
+        heightWidth = max(0.25, length(terrain.Gradient) * planet.Terrain.x * footprint);
+        if (hasOcean)
+        {
+            // 岸线和水柱取同一段足迹。水负载只作用于湿区，干侧中心延长至水侧再截取。
+            float depth = planet.Terrain.z - result.Height;
+            wet = smoothstep(-heightWidth, heightWidth, depth);
+            waterDepth = planet.TerrainBounds.z * depth;
+            edgeWidth = planet.TerrainBounds.z * heightWidth;
+            if (depth > 0.0) result.Height = planet.Terrain.z - waterDepth;
+        }
     }
-    wet = planet.Ocean.x > 0.0 ? wet : 0.0;
-    bodySlope *= 1.0 - wet;
-    float surfaceHeight = planet.Ocean.x > 0.0 ? max(result.Height,planet.Terrain.z) : result.Height;
-    vec4 climate = PlanetSurfaceClimate(index, bodyRadial, surfaceHeight, footprint,
-        2.0 * edgeWidth, result.Albedo, wet);
-    if (vegetation > 0.0)
+
+    float surfaceHeight = hasOcean ? max(result.Height, planet.Terrain.z) : result.Height;
+    climate = PlanetSurfaceClimate(index, climate, thermalWidth, surfaceHeight, heightWidth, wet);
+    result.Temperature = climate.Temperature;
+    // 互斥面积依次为露陆、海冰、液体、余下的裸底。各自的光学计算不再乘面积。
+    float dry = 1.0 - wet;
+    float frozen = wet * climate.Frozen;
+    result.Water = wet * (climate.Condensed - climate.Frozen);
+    float exposed = wet * (1.0 - climate.Condensed);
+    bool reflect = PlanetHasWaterReflection(planet);
+    bool diffuseWater = result.Water > 0.0 && !reflect;
+    vec3 bed = planet.Ground.rgb;
+    vec3 rockSlope = vec3(0.0);
+    float vegetation = 0.0;
+    if (hasTerrain && (dry > 0.0 || exposed > 0.0 || (diffuseWater && waterDepth - edgeWidth < 1400.0)))
     {
-        float growth = vegetation * smoothstep(260.0, 283.0, climate.x)
-            * (1.0 - smoothstep(312.0, 339.0, climate.x)) * (1.0 - climate.w);
-        result.Albedo *= mix(vec3(1.0), vec3(0.22, 0.63, 0.31), growth);
+        rockSlope = (planet.Terrain.x / planet.Shape.x) * terrain.Gradient;
+        PlanetRockCover(index, bodyRadial, terrain, footprint, result.Height - planet.Terrain.z,
+            result.Sediment, vegetation, bed, rockSlope);
+        bed = clamp(bed, vec3(0.0), vec3(1.0));
     }
+
+    vec3 land = dry > 0.0 ? PlanetLandAlbedo(index, climate, bed, vegetation) : vec3(0.0);
     bool icy = planet.State.x == 2u || planet.State.x == 12u;
-    float crust = icy ? 1.0 - smoothstep(246.0, 275.0, climate.x) : 0.0;
-    float ice = mix(crust, climate.z, wet);
+    float crust = icy ? 1.0 - smoothstep(246.0, 275.0, climate.Temperature) : 0.0;
+    float ice = dry * crust + frozen;
+    vec3 iceAlbedo = vec3(0.0);
+    vec3 iceSlope = vec3(0.0);
     if (ice > 0.0)
     {
-        PlanetIceCrust(bodyRadial, planet.State.z, planet.Evolution, ice, footprint, result.Albedo, bodySlope);
-        result.Albedo = clamp(result.Albedo, vec3(0.0), vec3(1.0));
+        vec3 tint = PlanetIceCrust(bodyRadial, planet.State.z, planet.Evolution, footprint, iceSlope);
+        iceAlbedo = clamp(Planets[index].Climate.IceOptics.rgb * tint, vec3(0.0), vec3(1.0));
+        land = mix(land, clamp(land * tint, vec3(0.0), vec3(1.0)), crust);
     }
-    if (planet.Terrain.x > 0.0 || ice > 0.0)
+    result.Albedo = dry * land + frozen * iceAlbedo + exposed * bed;
+    vec3 bodySlope = dry * rockSlope + ice * iceSlope;
+    if (diffuseWater)
+    {
+        vec3 liquid = PlanetLiquidAlbedo(uint(planet.Chemistry.w), planet.Ocean.z,
+            waterDepth, edgeWidth, bed, result.Sediment, planet.Evolution.w);
+        result.Albedo += result.Water * liquid;
+    }
+    else if (reflect && result.Water > 0.0 && result.Water < 1.0)
+    {
+        // 镜面路径由光照和云通量消费者在外层乘一次非液体面积。
+        float matte = dry + frozen + exposed;
+        result.Albedo /= matte;
+        bodySlope /= matte;
+    }
+    result.DetailNormal = hasTerrain || ice > 0.0;
+    if (result.DetailNormal)
     {
         vec3 gradient, gradientLow;
         bodySlope -= bodyRadial * dot(bodySlope, bodyRadial);
         PlanetWorldWaveVector(planet, frame, bodySlope, gradient, gradientLow);
         result.Normal = PlanetSurfaceNormal(planet, radial - (gradient + gradientLow));
     }
-    result.Temperature = climate.x;
-    result.Water = climate.y;
-    if (result.Water > 0.0 && !PlanetHasWaterReflection(planet))
-    {
-        float waterDepth = planet.Terrain.x > 0.0 ? planet.Terrain.z - result.Height : planet.Ocean.x;
-        vec3 liquid = PlanetLiquidAlbedo(uint(planet.Chemistry.w), planet.Ocean.z,
-            waterDepth, edgeWidth, result.Albedo, result.Sediment, planet.Evolution.w);
-        result.Albedo = mix(result.Albedo, liquid, result.Water);
-    }
+    else result.Normal = PlanetSurfaceNormal(planet, radial);
     return result;
 }
 
 float PlanetWaterCoverage(uint index, vec3 radial)
 {
-    return PlanetReadGround(index, radial, 0.0).Water;
+    return PlanetReadGround(index, radial, 0.0, 0.0).Water;
 }
 #endif

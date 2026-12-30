@@ -78,7 +78,7 @@ void main()
     vec4 metadata=vec4(span,step,1.0);
     MaterialPixels[address]=floatBitsToUint(metadata);
     PlanetPrepareCloudRay(index,ray,-direction,span);
-    float angular=32.0*tan(0.5*Scene.FovRadians)/Scene.Resolution.y/abs(photon.w);
+    float angular=PlanetCloudLightGridAngularWidth()/abs(photon.w);
     for(uint node=0u;node<CloudLightGridNodes;++node)
     {
         float distance=PlanetCloudLightGridDistance(metadata,float(node)/float(CloudLightGridNodes-1u));

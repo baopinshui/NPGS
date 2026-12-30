@@ -14,9 +14,34 @@ layout(rgba32f,set=0,binding=58) uniform writeonly image3D GasResponseImage;
 shared vec3 FirstOrder[512];
 shared vec3 Loss[512];
 
-vec3 GasEscapeRemoved(vec3 depth)
+#include "Materials/PlanetGasDiffuse.glsl"
+
+// Black-boundary, conservative Rayleigh column. The hemispheric closure
+// has 3/4 exchange per optical depth so J follows the D=1/3 diffusion law.
+// Join the upper and lower slabs analytically before evaluating in FP32.
+// Direct sunlight is excluded. Curvature still matters at grazing angles.
+void GasDiffuseColumn(PlanetData planet,float height,float solar,
+    out vec3 upward,out vec3 downward,out vec3 weight)
 {
-    return mix(1.0-exp(-depth),depth*(1.0-depth*(0.5-depth/6.0)),lessThan(depth,vec3(0.001)));
+    upward=downward=weight=vec3(0.0);
+    if(!(solar>0.0)) return;
+    float scale=planet.Rayleigh.w;
+    vec3 total=planet.Rayleigh.rgb*scale;
+    vec3 above=total*exp(-height/scale);
+    vec3 below=total*GasEscapeRemoved(vec3(height/scale));
+    vec3 beam,down;
+    GasDiffuseUpper(above,solar,beam,down);
+    GasDiffuseJoin(above,below,solar,beam,down,upward,downward);
+    vec3 denominator=1.0+0.75*total;
+    upward*=below/denominator;
+    downward*=above/denominator;
+
+    // Vertical collision probability times the ratio of spherical to flat
+    // path lengths across one scale height. At twilight use the angular field.
+    float h=scale/(planet.Shape.x+height);
+    float ray=sqrt(solar*solar+h*(2.0+h));
+    float planar=solar/(solar+h*(1.0-solar*solar)/(ray+(1.0+h)*solar));
+    weight=planar*GasEscapeRemoved(total);
 }
 
 void main()
@@ -25,7 +50,7 @@ void main()
     PlanetData planet=PlanetTransferModel(Planets[Args.PlanetIndex].Surface);
     planet.Ground.rgb=vec3(0.0);
     float u=float(gl_WorkGroupID.x)/float(32u-1u);
-    float height=PlanetTransferHeight(planet.Shape.z,planet.Rayleigh.w,u);
+    float height=GasDiffuseHeight(GasDiffuseAxis(planet),u);
     float solar=PlanetTransferSun(float(gl_WorkGroupID.y)/float(64u-1u));
     vec3 sun=vec3(sqrt(max(0.0,1.0-solar*solar)),0.0,solar);
     const float Nodes[16]=float[16](-0.989400935,-0.9445750231,-0.8656312024,-0.7554044084,-0.6178762444,-0.4580167777,-0.2816035508,-0.09501250984,0.09501250984,0.2816035508,0.4580167777,0.6178762444,0.7554044084,0.8656312024,0.9445750231,0.989400935);
@@ -131,7 +156,14 @@ void main()
         }
         barrier();
     }
-    vec3 average=FirstOrder[0]/Loss[0];
+    // Keep the first two terms of the local escape series. Close the
+    // scattered tail by column transport. In an optically buried cell
+    // both first order and boundary escape may vanish simultaneously.
+    vec3 diffuseUp,diffuseDown,weight;
+    GasDiffuseColumn(planet,height,solar,diffuseUp,diffuseDown,weight);
+    vec3 diffuse=(diffuseUp+diffuseDown)*0.159154943091895;
+    vec3 scatter=vec3(1.0)-Loss[0];
+    vec3 average=(1.0+scatter)*FirstOrder[0]+scatter*scatter*diffuse;
     barrier();
     // Reconstruct hemisphere irradiance from the same positive escape closure.
     // Directions point from the sample toward incoming radiance: mu<0 is upward flux.
@@ -154,8 +186,8 @@ void main()
         uint columns=uint(imageSize(GasResponseImage).x)/65u;
         ivec3 at=ivec3(65u*(slot%columns)+gl_WorkGroupID.y,
             33u*(slot/columns)+gl_WorkGroupID.x,2u*PlanetCloudFluxNodes);
-        imageStore(GasResponseImage,at,vec4(average,0.0));
-        imageStore(GasResponseImage,at+ivec3(0,0,1),vec4(FirstOrder[0],0.0));
-        imageStore(GasResponseImage,at+ivec3(0,0,2),vec4(Loss[0],0.0));
+        imageStore(GasResponseImage,at,vec4(mix(average,diffuse,weight),0.0));
+        imageStore(GasResponseImage,at+ivec3(0,0,1),vec4(mix(FirstOrder[0],diffuseUp,weight),0.0));
+        imageStore(GasResponseImage,at+ivec3(0,0,2),vec4(mix(Loss[0],diffuseDown,weight),0.0));
     }
 }

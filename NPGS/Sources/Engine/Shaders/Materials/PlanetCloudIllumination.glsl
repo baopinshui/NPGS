@@ -2,7 +2,7 @@
 #define NPGS_PLANET_CLOUD_ILLUMINATION
 #include "PlanetCloudDensity.glsl"
 #include "PlanetCloudFlux.glsl"
-#include "PlanetCloudShadowQuery.glsl"
+#include "PlanetCloudProjection.glsl"
 
 // Per invocation; prepared once for this finite cloud interval. Finite nearby
 // stars retain the original position-dependent angular response.
@@ -25,26 +25,34 @@ void PlanetPrepareCloudRay(uint index,PlanetLocalRay ray,vec3 outgoing,vec2 inte
     float altitude=PlanetAltitude(planet.Shape.x,ray.Altitude,ray.Mu,mapped);
     vec3 position=PlanetPhysicalPosition(planet,middle*(1.0+altitude/planet.Shape.x));
     uint layers=0u;
+    float largestParticle=0.0;
     for(uint layer=0u;layer<4u;++layer)
     {
         PlanetCloudLayer cloud=PlanetClouds[4u*index+layer];
-        if(cloud.Shape.z>0.0 && altitude>cloud.Shape.x && altitude<cloud.Shape.y) layers|=1u<<layer;
+        if(!(cloud.Shape.z>0.0)) continue;
+        largestParticle=max(largestParticle,cloud.Microphysics.x);
+        if(altitude>cloud.Shape.x && altitude<cloud.Shape.y) layers|=1u<<layer;
     }
+    float narrowest=largestParticle>0.0 ? 4e-7/(6.2831853*largestParticle) : 1.0;
     CloudRayLayer=bitCount(layers)==1 ? uint(findLSB(layers)) : 4u;
     CloudRayPhaseMask=0u;
     vec4 brightest=vec4(0.0);
     CloudRayDetailThreshold=0.0;
-    for(uint source=0u;source<count;++source)
+    // The fifth energy order statistic is zero for up to four sources.
+    if(count>4u)
     {
-        vec3 energy=PlanetLightValues[base+2u+4u*source].rgb;
-        float score=max(energy.x,max(energy.y,energy.z));
-        for(uint rank=0u;rank<4u;++rank)
+        for(uint source=0u;source<count;++source)
         {
-            float previous=brightest[rank];
-            brightest[rank]=max(previous,score);
-            score=min(previous,score);
+            vec3 energy=PlanetLightValues[base+2u+4u*source].rgb;
+            float score=max(energy.x,max(energy.y,energy.z));
+            for(uint rank=0u;rank<4u;++rank)
+            {
+                float previous=brightest[rank];
+                brightest[rank]=max(previous,score);
+                score=min(previous,score);
+            }
+            CloudRayDetailThreshold=max(CloudRayDetailThreshold,score);
         }
-        CloudRayDetailThreshold=max(CloudRayDetailThreshold,score);
     }
     for(uint source=0u;source<min(count,CloudRayCachedSources);++source)
     {
@@ -54,7 +62,7 @@ void PlanetPrepareCloudRay(uint index,PlanetLocalRay ray,vec3 outgoing,vec2 inte
         float distance=length(delta),radius=asin(min(1.0,light.w/distance));
         float angularVariation=span/(planet.Shape.x*distance);
         vec3 incoming=delta/distance;
-        if(planet.Shape.w>0.0)
+        if(!PlanetIndependentGiant && planet.Shape.w>0.0)
         {
             // A partially occulted stellar disk uses the visible disk's
             // centroid in PlanetAnalyticEnergy. Cache only when the whole
@@ -71,10 +79,9 @@ void PlanetPrepareCloudRay(uint index,PlanetLocalRay ray,vec3 outgoing,vec2 inte
             float margin=width+2.0*sin(0.5*radialCone)+condition*angularVariation;
             if(dot(middle,densityIncoming/metric)<=margin) continue;
         }
-        float smallest=1.0;
-        for(uint layer=0u;layer<4u;++layer)
-            if(PlanetClouds[4u*index+layer].Shape.z>0.0)
-                smallest=min(smallest,max(radius,4e-7/(6.2831853*PlanetClouds[4u*index+layer].Microphysics.x)));
+        // min_i(max(r,w_i)) = max(r,min_i(w_i)). All layers, including
+        // the linked ice, participate in the original resolution test.
+        float smallest=min(1.0,max(radius,narrowest));
         if(angularVariation>0.005*smallest) continue;
         CloudRayPhaseMask|=1u<<source;
         float theta=atan(length(cross(incoming,outgoing)),-dot(incoming,outgoing));
@@ -270,23 +277,17 @@ vec3 PlanetCloudEmission(uint index,vec3 radial,float altitude,vec3 outgoing,
         ambient,(upward+downward)*0.159154943091895,vec3(0.0),mat4x2(0.0),0.0,0.0);
 }
 
-vec3 PlanetCloudGroundLight(uint index, vec3 radial, float altitude, vec3 normal)
+vec3 PlanetCloudGroundLight(uint index, vec3 radial, float altitude, vec3 normal, float footprint)
 {
     PlanetData planet = Planets[index].Surface;
     vec3 point = planet.Shape.x * PlanetPhysicalPosition(planet, radial * (1.0 + altitude / planet.Shape.x));
     PlanetIncidentMoments residual;
-    vec3 irradiance;
-    PlanetIncidentFieldInternal(index, radial, altitude, false, residual, irradiance);
-    vec3 vertical = PlanetCloudTransmission(index, point, normal, 0.0);
-    // The unresolved hemispheric background uses a locally plane cloud
-    // column. Integrate its isotropic irradiance analytically in optical
-    // depth with four positive angular samples; resolved beams stay below.
-    const vec4 cosine=vec4(0.069431844203,0.330009478208,0.669990521792,0.930568155797);
-    const vec4 weight=2.0*cosine*vec4(0.173927422569,0.326072577431,0.326072577431,0.173927422569);
-    vec3 averageTransmission=vec3(0.0);
-    for (int sampleIndex=0;sampleIndex<4;++sampleIndex)
-        averageTransmission+=weight[sampleIndex]*pow(vertical,vec3(1.0/cosine[sampleIndex]));
-    irradiance *= averageTransmission;
+    PlanetFirstMoment first;
+    vec3 background;
+    PlanetReadIncidentFieldMoments(index,radial,altitude,false,false,true,residual,background,first);
+    vec3 irradiance=PlanetCloudFluxSample(index,radial,0u,false);
+    uint families=Scene.PlanetVolumetricClouds!=0 && PlanetWeatherQuadrants(index)
+        ? PlanetCloudFamilies(index,15u) : 0u;
     uint base = PlanetAnalyticBase(index);
     uint count = floatBitsToUint(PlanetLightValues[base].x);
     for (uint source = 0u; source < count; ++source)
@@ -297,8 +298,24 @@ vec3 PlanetCloudGroundLight(uint index, vec3 radial, float altitude, vec3 normal
         vec3 energy = PlanetAnalyticEnergy(planet, light, at, radial, altitude, incoming);
         float cosine = max(0.0, dot(normal, incoming));
         if (cosine > 0.0 && any(greaterThan(energy, vec3(0.0))))
-            irradiance += energy * cosine * PlanetCloudCachedTransmission(index,source,radial,altitude,point,incoming,0.0);
+        {
+            vec3 shadow=PlanetBeamTransmission(index,source,families,radial,altitude,
+                point,incoming,footprint,light.PositionRadius);
+            irradiance+=energy*cosine*shadow;
+        }
     }
-    return irradiance+PlanetCloudFluxSample(index,radial,0u,false);
+    // Cloud visibility is bounded by one, so the unoccluded background
+    // bounds every possible correction. Do not trace an extra vertical
+    // column for light below the rounding scale of this irradiance.
+    if(any(greaterThan(background,irradiance*5.96046448e-8)))
+    {
+        vec3 vertical=PlanetCloudTransmission(index,point,normal,0.0);
+        const vec4 cosine=vec4(0.069431844203,0.330009478208,0.669990521792,0.930568155797);
+        const vec4 weight=2.0*cosine*vec4(0.173927422569,0.326072577431,0.326072577431,0.173927422569);
+        vec3 averageTransmission=vec3(0.0);
+        for(int j=0;j<4;++j) averageTransmission+=weight[j]*pow(vertical,vec3(1.0/cosine[j]));
+        irradiance+=background*averageTransmission;
+    }
+    return irradiance;
 }
 #endif

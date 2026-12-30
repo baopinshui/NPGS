@@ -73,6 +73,25 @@ vec4 ShapeSample(vec3 uv)
     return vec4(0.7*broad+0.3*medium,0.7*medium+0.3*fine,fine,clamp(0.5+1.5*field,0.0,1.0));
 }
 
+// Smooth union of overlapping condensation cells. A signed offset in
+// the spare octave channel is enough for fine orbital relief.
+float ShapeCrown(vec3 p)
+{
+    ivec3 base=ivec3(floor(p));
+    vec3 f=fract(p);
+    float surface=-4.0;
+    for(int k=0;k<27;++k)
+    {
+        ivec3 neighbor=ivec3(k%3,(k/3)%3,k/9)-1;
+        vec4 random=PlanetWeatherRandom((base+neighbor)&7);
+        vec3 delta=f-vec3(neighbor)-0.12-0.76*random.xyz;
+        float height=0.33+0.32*random.w-length(delta);
+        float w=clamp(0.5+4.4*(height-surface),0.0,1.0);
+        surface=mix(surface,height,w)+0.114*w*(1.0-w);
+    }
+    return clamp(1.33*surface-0.085,-0.5,0.5);
+}
+
 void main()
 {
     ivec3 id=ivec3(gl_GlobalInvocationID);
@@ -121,7 +140,8 @@ void main()
             values[octave]=textureLod(CloudShapeTexture,q,0.0).a-0.498255047;
             q=fract(2.0*q.yzx+2.0*shift);
         }
-        imageStore(CloudOctaveImage,id,vec4(values,0.0));
+        vec3 p=8.0*(vec3(id)+0.5)/vec3(imageSize(CloudOctaveImage));
+        imageStore(CloudOctaveImage,id,vec4(values,ShapeCrown(p)));
         return;
     }
     vec3 uv=(vec3(id)+0.5)/vec3(imageSize(CloudShapeImage));

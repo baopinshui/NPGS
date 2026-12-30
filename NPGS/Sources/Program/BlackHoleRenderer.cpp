@@ -151,7 +151,6 @@ FBlackHoleRenderer::FBlackHoleRenderer(FContext* Context, vk::Extent2D& Size, FU
 FBlackHoleRenderer::~FBlackHoleRenderer()
 {
     _VulkanContext->WaitIdle();
-    Grt::FPipelineManager::GetInstance()->SaveCache();
     SingleFineBuffer.reset();
     SingleCoarseBuffer.reset();
     if (_WorldTimingPool)
@@ -1032,6 +1031,7 @@ void FBlackHoleRenderer::RecordScene(vk::CommandBuffer CommandBuffer)
             WorldTimingPasses[CurrentFrame].push_back(Pass);
         }
     };
+    // 同时发布世界片元写入的实体深度。演示和游戏在该屏障后才调用 RecordGuides。
     vk::MemoryBarrier2 MotionReady(vk::PipelineStageFlagBits2::eAllCommands,
         vk::AccessFlagBits2::eShaderWrite, vk::PipelineStageFlagBits2::eAllCommands,
         vk::AccessFlagBits2::eShaderRead);
@@ -2786,20 +2786,44 @@ void FBlackHoleRenderer::UploadWorldScene(const World::FWorldSceneGpu& Scene, co
     }
     auto AfterMotions = Now();
     WorldSurfaceBuffers[CurrentFrame]->CopyData(0, 0, sizeof(Surfaces), &Surfaces);
-    auto MaskBytes = Coverage.size() * sizeof(std::uint32_t);
-    auto Bytes = MaskBytes + std::size_t(Scene.Resolution.x) * std::size_t(Scene.Resolution.y) * sizeof(float);
-    if (WorldCoverageBytes[CurrentFrame] != Bytes)
+    // 光路只看覆盖位图和代理截断。轨道线在同一缓冲的独立范围内读出实体深度。
+    const bool OrbitDepth = std::any_of(_GuideSegments.begin(), _GuideSegments.end(), [](const auto& Segment) {
+        return Segment.Category == World::EGuideCategory::Orbit && !Segment.Through;
+    });
+    const auto MaskBytes = Coverage.size() * sizeof(std::uint32_t);
+    const auto PlaneBytes = std::size_t(Scene.Resolution.x) * std::size_t(Scene.Resolution.y) * sizeof(float);
+    const auto ProxyBytes = _WorldTransportRegions.empty() ? 0 : PlaneBytes;
+    const auto OrbitBytes = OrbitDepth ? std::max(PlaneBytes, 2 * sizeof(float)) : 0;
+    const auto& Limits = _VulkanContext->GetPhysicalDeviceProperties().limits;
+    const auto Alignment = std::size_t(Limits.minStorageBufferOffsetAlignment);
+    const auto ProxyRange = MaskBytes + ProxyBytes;
+    const auto OrbitOffset = (ProxyRange + Alignment - 1) & ~(Alignment - 1);
+    const auto OrbitRange = OrbitBytes ? OrbitBytes : sizeof(std::uint32_t);
+    if (ProxyRange > Limits.maxStorageBufferRange || OrbitRange > Limits.maxStorageBufferRange)
+        throw std::runtime_error("World coverage depth exceeds device storage range");
+    auto& Layout = WorldCoverageLayouts[CurrentFrame];
+    if (Layout.MaskBytes != MaskBytes || Layout.ProxyBytes != ProxyBytes || Layout.OrbitBytes != OrbitBytes)
     {
-        auto Buffer = std::make_unique<Grt::FDeviceLocalBuffer>(Bytes,
-            vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferDst);
-        Buffer->EnablePersistentMapping();
-        std::vector<vk::DescriptorBufferInfo> Infos{vk::DescriptorBufferInfo(*Buffer->GetBuffer(), 0, Bytes)};
+        auto& Buffer = WorldCoverageBuffers[CurrentFrame];
+        const auto Bytes = OrbitOffset + OrbitRange;
+        if (Layout.Capacity < Bytes)
+        {
+            Buffer = std::make_unique<Grt::FDeviceLocalBuffer>(Bytes,
+                vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferDst);
+            Buffer->EnablePersistentMapping();
+            Layout.Capacity = Bytes;
+        }
+        std::vector<vk::DescriptorBufferInfo> Infos{{*Buffer->GetBuffer(), 0, ProxyRange}};
         for (auto* Shader : {WorldTransportShaders[InitPass], WorldTransportShaders[GatePass], WorldTransportShaders[GateRestorePass], WorldSurfaceShader, CatalogRasterShader, StarRasterShader})
             if (Shader->HasDescriptorBinding(1, 16))
                 Shader->WriteDynamicDescriptors(1, 16, CurrentFrame, vk::DescriptorType::eStorageBuffer, Infos);
-        WorldCoverageBuffers[CurrentFrame] = std::move(Buffer);
-        WorldCoverageBytes[CurrentFrame] = Bytes;
-        WorldProxyDepthIsFar[CurrentFrame] = false;
+        std::vector<vk::DescriptorBufferInfo> Depth{{*Buffer->GetBuffer(), OrbitOffset, OrbitRange}};
+        for (auto* Shader : {WorldTransportShaders[FinishPass], WorldTransportShaders[FinishNonplanetPass],
+                WorldSurfaceShader, CatalogRasterShader, StarDepthShader})
+            if (Shader->HasDescriptorBinding(1, 17))
+                Shader->WriteDynamicDescriptors(1, 17, CurrentFrame, vk::DescriptorType::eStorageBuffer, Depth);
+        GuideShader->WriteDynamicDescriptors(0, 1, CurrentFrame, vk::DescriptorType::eStorageBuffer, Depth);
+        Layout = {Layout.Capacity, MaskBytes, ProxyBytes, OrbitOffset, OrbitBytes};
     }
     WorldCoverageBuffers[CurrentFrame]->CopyData(0, 0, MaskBytes, Coverage.data());
     static const World::FCatalogWorldlineBlocks EmptyWorldlines;
@@ -3172,6 +3196,92 @@ void FBlackHoleRenderer::RecordPlanetCaches(vk::CommandBuffer CommandBuffer)
             _WorldTimingPool, WorldTimingStride * CurrentFrame + Stamp + 1);
         WorldTimingPasses[CurrentFrame].push_back(46);
     }
+}
+
+// 仅用于从同一个相机事件发出的直线。r' 随程单调增加，方向变化率为 sqrt(1-r'²)/r。
+// 若初始方向已让 r' 超过全局最大升坡速度，且相机在实体外，之后不会碰地。
+static glm::vec3 PlanetTerrainSkyCone(const World::FPlanetGpu& Planet, const World::FPlanetFrameGpu& Frame,
+    glm::dvec3 DensityOrigin)
+{
+    constexpr glm::vec3 Disabled(1.0f, 0.0f, 0.0f);
+    if (!(Planet.Terrain.x > 0.0f)) return Disabled;
+
+    double Radius = double(Planet.Shape.x) + Planet.Geometry.x;
+    double Distance = glm::length(DensityOrigin);
+    double Altitude = Distance - Radius;
+    // 只在相机靠近海面、穿过大气前不会重新锚定入射点的范围内做整层证明。
+    bool Above = Altitude > Planet.TerrainBounds.y + 9.53674316e-7 * Radius;
+    bool Sea = Planet.Ocean.x > 0.0f && Planet.Geology.x > 0.0f && Distance < 1.5 * Radius;
+    if (Above && !Sea) return glm::vec3(1.90734863e-6f, 1.0f, 0.0f);
+
+    double Slope = double(Planet.Terrain.x)
+        * PlanetTerrainRay::PlanetTerrainDerivativeBounds(Planet.Geology, Planet.Evolution).x;
+    // 局部射线旋转和归一化的单精度误差，同时计入高度和切向位置。
+    constexpr double AngularError = 1.90734863e-6;
+    double Margin = AngularError * (Distance + Slope) + 0.002;
+    if (!(Distance > Margin) || (Planet.Ocean.x > 0.0f && Altitude <= Planet.Terrain.z + Margin))
+        return Disabled;
+
+    glm::dvec3 Axis = glm::normalize(glm::dvec3(Planet.SpinAxis));
+    glm::dvec3 Radial = DensityOrigin / Distance;
+    glm::dvec3 Parallel = Axis * glm::dot(Axis, Radial);
+    const auto& Spin = Frame.SurfaceRotation;
+    glm::dvec3 Body = Parallel + (double(Spin.x) + Spin.z) * (Radial - Parallel)
+        - (double(Spin.y) + Spin.w) * glm::cross(Axis, Radial);
+    double WaterRange = 0.0;
+    if (Sea)
+    {
+        // 取过渡带中一个固定台地高度。两端均在海下则任意足迹的带限上界也在海下。
+        const auto& Geo = Planet.Geology;
+        float Field = Geo.y - 0.16f * Geo.z;
+        float Cap = std::max(PlanetTerrain::PlanetTerrainBroadUpper(Field, Geo, 0.0f),
+                             PlanetTerrain::PlanetTerrainBroadUpper(Field, Geo, 1.0f));
+        const auto& T = Planet.Terrain;
+        double Level = Radius + T.z;
+        double HeightError = 0.00004 * (std::abs(T.z) + std::abs(T.y) + std::abs(T.x * Cap));
+        if (double(T.x) * Cap - T.y + HeightError < T.z && Level > Margin)
+        {
+            // |â-b̂| ≤ |a-b|/min(|a|,|b|)。与首交相同的大陆场梯度界 4.875。
+            double Start = PlanetTerrain::PlanetContinentField(glm::vec3(Body), Planet.State.z).w;
+            double Sweep = (Field - Start) / 4.875 - 0.00004;
+            WaterRange = std::max(0.0, (Level - Margin) * Sweep);
+        }
+    }
+    if (Above) return glm::vec3(1.90734863e-6f, 1.0f, WaterRange);
+
+    auto Local = PlanetTerrain::PlanetTerrainSurface(glm::vec3(Body), Planet.State.z, 0.0f,
+        Planet.Geology, Planet.Evolution);
+    double Clearance = Altitude - (double(Planet.Terrain.x) * Local.Height - Planet.Terrain.y) - Margin;
+    if (Planet.Ocean.x > 0.0f) Clearance = std::min(Clearance, Altitude - Planet.Terrain.z - Margin);
+    if (!(Clearance > 0.0)) return Disabled;
+
+    // 1-exp(-a f²) <= a f²。残余振幅和小于 2，大陆台地和陆架分别不超过 1 和陆架振幅的 1/4。
+    // 连同射线的 .02 R f 容差求正根。更宽的像素仍完整求交。
+    const double ShelfFrequency = PlanetTerrain::PlanetShelfFrequency;
+    double Amplitude = 2.0 + (1.0 + 0.25 * PlanetTerrain::PlanetShelfStrength) * Planet.Geology.x;
+    double Quadratic = PlanetTerrain::PlanetShelfFilter * ShelfFrequency * ShelfFrequency
+        * Planet.Terrain.x * Amplitude;
+    double Linear = 0.02 * Radius;
+    double Footprint = 2.0 * Clearance / (Linear + std::sqrt(Linear * Linear + 4.0 * Clearance * Quadratic));
+    double MinMu = Slope / std::hypot(Distance - Margin, Slope) + AngularError;
+    // 如果所有可能掠过海面的地形弦都在海域内，以海面而非全局岩面坡度限定天区。
+    if (WaterRange > 0.0)
+    {
+        double Level = Radius + Planet.Terrain.z;
+        double Outer = Radius + std::max(Planet.Terrain.z, Planet.TerrainBounds.y) + Margin;
+        double Span = std::sqrt((Distance - Level) * (Distance + Level))
+            + std::sqrt((Outer - Level) * (Outer + Level));
+        double Guard = Level + Margin + Linear * Footprint;
+        if (Span < WaterRange && Guard < Distance)
+            MinMu = -std::sqrt((Distance - Guard) * (Distance + Guard)) / Distance + AngularError;
+    }
+    return glm::vec3(MinMu, Footprint, WaterRange);
+}
+
+static bool PlanetHasIncidentVolume(const World::FPlanetGpu& Planet)
+{
+    return Planet.State.w > 0u || glm::any(glm::greaterThan(glm::vec3(Planet.Rayleigh)
+        + glm::vec3(Planet.MieExtinction) + glm::vec3(Planet.Absorption), glm::vec3(0.0f)));
 }
 
 static bool PlanetHasDiffuseField(const World::FPlanetGpu& Planet)
@@ -3748,9 +3858,7 @@ void FBlackHoleRenderer::RecordPlanetLighting(vk::CommandBuffer CommandBuffer)
             CatalogComputeShaders[IncidentPass]->GetDescriptorSets(CurrentFrame),{});
         CommandBuffer.pushConstants(IncidentLayout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(Args), &Args);
         const auto& Planet=_CatalogFrame.Planets->Entries[Index];
-        bool Volume=Planet.State.w>0u || glm::any(glm::greaterThan(glm::vec3(Planet.Rayleigh)
-            +glm::vec3(Planet.MieExtinction)+glm::vec3(Planet.Absorption),glm::vec3(0.0f)));
-        auto Cells=Volume
+        auto Cells=PlanetHasIncidentVolume(Planet)
             ? PlanetLightCells
             : std::size_t(World::PlanetLightLongitude*World::PlanetLightLatitude);
         CommandBuffer.dispatch(std::uint32_t(Cells), 1, 1);
@@ -3951,7 +4059,9 @@ void FBlackHoleRenderer::RecordPlanetSkyViews(vk::CommandBuffer CommandBuffer)
     auto& Stamp = _PlanetSkyStamps[CurrentFrame];
     auto& Frames = _PlanetSkyFrames[CurrentFrame];
     const auto& LightStamp = _PlanetLightingStamps[CurrentFrame];
-    bool FluxChanged=_PlanetSkyFluxSerial[CurrentFrame]!=_PlanetCloudFluxSerial[CurrentFrame];
+    const bool Volumetric=_FrameWorldScene.PlanetVolumetricClouds!=0;
+    bool FluxChanged=_PlanetSkyFluxSerial[CurrentFrame]!=_PlanetCloudFluxSerial[CurrentFrame]
+        || _PlanetSkyVolumeClouds[CurrentFrame]!=Volumetric;
     bool LightChanged = Stamp.Revision != LightStamp.Revision || Stamp.Time != LightStamp.Time
         || Stamp.Candidates != LightStamp.Candidates || Stamp.Versions != LightStamp.Versions;
     if (Frames.size() < _CatalogFrame.PlanetFrames.size()) Frames.resize(_CatalogFrame.PlanetFrames.size());
@@ -4093,6 +4203,7 @@ void FBlackHoleRenderer::RecordPlanetSkyViews(vk::CommandBuffer CommandBuffer)
     CommandBuffer.pipelineBarrier2(vk::DependencyInfo().setMemoryBarriers(Ready));
     Stamp = LightStamp;
     _PlanetSkyFluxSerial[CurrentFrame]=_PlanetCloudFluxSerial[CurrentFrame];
+    _PlanetSkyVolumeClouds[CurrentFrame]=Volumetric;
     if (Timed && !Wrote) WorldTimingPasses[CurrentFrame].pop_back();
     if (Timed && Wrote)
     {
@@ -4217,23 +4328,25 @@ void FBlackHoleRenderer::RecordWorldScene(vk::CommandBuffer CommandBuffer)
     else if (_CatalogFrame.Sky) RecordWorldSkyCache(CommandBuffer);
     RecordWorldFarCache(CommandBuffer);
     const bool hasTransport = !_WorldTransportRegions.empty();
-    if (!WorldProxyDepthIsFar[CurrentFrame])
+    const auto& CoverageLayout = WorldCoverageLayouts[CurrentFrame];
+    if (CoverageLayout.ProxyBytes || CoverageLayout.OrbitBytes)
     {
-        auto ProxyBytes = std::size_t(_WindowSize.width) * _WindowSize.height * sizeof(float);
+        const auto DepthBytes = CoverageLayout.OrbitBytes
+            ? CoverageLayout.OrbitOffset + CoverageLayout.OrbitBytes - CoverageLayout.MaskBytes
+            : CoverageLayout.ProxyBytes;
         vk::BufferMemoryBarrier2 ProxyReset(vk::PipelineStageFlagBits2::eFragmentShader,
             vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
             vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
             vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *WorldCoverageBuffers[CurrentFrame]->GetBuffer(),
-            WorldCoverageBytes[CurrentFrame] - ProxyBytes, ProxyBytes);
+            CoverageLayout.MaskBytes, DepthBytes);
         CommandBuffer.pipelineBarrier2(vk::DependencyInfo().setBufferMemoryBarriers(ProxyReset));
         CommandBuffer.fillBuffer(*WorldCoverageBuffers[CurrentFrame]->GetBuffer(),
-            WorldCoverageBytes[CurrentFrame] - ProxyBytes, ProxyBytes, 0x3f800000u);
+            CoverageLayout.MaskBytes, DepthBytes, 0x3f800000u);
         vk::MemoryBarrier2 ProxyReady(vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
             vk::PipelineStageFlagBits2::eFragmentShader,
             vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
         CommandBuffer.pipelineBarrier2(vk::DependencyInfo().setMemoryBarriers(ProxyReady));
     }
-    WorldProxyDepthIsFar[CurrentFrame] = !hasTransport;
     vk::ImageMemoryBarrier2 Barrier(vk::PipelineStageFlagBits2::eTopOfPipe, vk::AccessFlagBits2::eNone,
         vk::PipelineStageFlagBits2::eColorAttachmentOutput, vk::AccessFlagBits2::eColorAttachmentWrite,
         vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal,
@@ -5061,7 +5174,31 @@ void FBlackHoleRenderer::RecordWorldScene(vk::CommandBuffer CommandBuffer)
             CommandBuffer.pushConstants(StarRasterLayout, vk::ShaderStageFlagBits::eVertex, 0, sizeof(StarTile), StarTile.data());
             CommandBuffer.drawIndirect(*CatalogWorkBuffers[CurrentFrame]->GetBuffer(), 32, 1, 16);
         }
-        struct FLayer { glm::vec4 Sphere; glm::vec4 Bounds; std::uint32_t Index; bool Catalog; bool Reflect = false; bool Planet = false; bool Matte = false; bool ViewSource = false; bool Reconstruct = false; bool Column = false; bool CachedGas = false; bool SharedLighting = false; bool Emission = true; float CloudTop = 0.0f; bool LiquidPlume = false; bool WaterCloudPair = false; };
+        // 光照网格复用后四个暂存平面。双线性邻域在条带两侧各多读一行。
+        constexpr auto LightStep = World::CloudLightGridStep;
+        const auto LightWidth = (_WindowSize.width + LightStep - 1u) / LightStep;
+        const auto LightHeight = (_WindowSize.height + LightStep - 1u) / LightStep;
+        const auto PixelRows = WorldRayCapacity / _WindowSize.width;
+        const auto StripLightRows = (std::uint64_t(PixelRows) * LightHeight + _WindowSize.height - 1u)
+            / _WindowSize.height + 2u;
+        const auto LightRows = std::min<std::uint64_t>(LightHeight, StripLightRows);
+        const bool LightGridFits = PixelRows >= 64u
+            && LightRows * LightWidth * World::CloudLightGridStride <= 4ull * WorldRayCapacity;
+
+        struct FLayer
+        {
+            glm::vec4 Sphere;
+            glm::vec4 Bounds;
+            std::uint32_t Index;
+            bool Catalog;
+            bool Reflect = false, Planet = false, Matte = false;
+            bool ViewSource = false, Reconstruct = false, Column = false;
+            bool CachedGas = false, SharedLighting = false, Emission = true;
+            float CloudTop = 0.0f;
+            bool LiquidPlume = false, WaterCloudPair = false, BareTerrain = false;
+            glm::vec3 GroundCone{1.0f, 0.0f, 0.0f};
+            bool IndependentGiant = false, OrbitalWater = false, AboveWaterClouds = false;
+        };
         std::vector<FLayer> Layers;
         for (const auto& Source : _CatalogFrame.Transparent)
         {
@@ -5072,7 +5209,9 @@ void FBlackHoleRenderer::RecordWorldScene(vk::CommandBuffer CommandBuffer)
             bool Reflect = false, PlanetLayer = false, MatteLayer = false, ViewSource = false, Reconstruct = false, Column = false, CachedGas = false, SharedLighting = false;
             bool Emission=true;
             double CloudTop=0.0;
-            bool LiquidPlume=false, WaterCloudPair=false;
+            bool LiquidPlume=false, WaterCloudPair=false, BareTerrain=false;
+            bool IndependentGiant=false, OrbitalWater=false, AboveWaterClouds=false;
+            glm::vec3 GroundCone(1.0f, 0.0f, 0.0f);
             auto Offset = Source.ResidentIndex % World::FCatalogResidency::SlotsPerPage;
             if (Page < _CatalogPayloads.size() && Offset < _CatalogPayloads[Page].size() && _CatalogFrame.Planets)
             {
@@ -5098,6 +5237,9 @@ void FBlackHoleRenderer::RecordWorldScene(vk::CommandBuffer CommandBuffer)
                         ) || (Planet.Shape.w==0.0f && Planet.State.w>0u))
                         && std::find(_CatalogFrame.PlanetCandidates.begin(),_CatalogFrame.PlanetCandidates.end(),PlanetIndex)
                             !=_CatalogFrame.PlanetCandidates.end();
+                    if (ViewSource && Planet.Shape.w > 0.0f)
+                        GroundCone = PlanetTerrainSkyCone(Planet, PlanetFrame, DensityOrigin);
+
                     // Orbital smooth media can share subpixel source evaluation;
                     // inside views and resolved rings retain the existing full path.
                     Reconstruct=ViewSource && Planet.RingShape.w==0.0f
@@ -5107,29 +5249,63 @@ void FBlackHoleRenderer::RecordWorldScene(vk::CommandBuffer CommandBuffer)
                     Emission=_CatalogFrame.PlanetFrames[PlanetIndex].Aurora.x>0.0f;
                     for(const auto& Line : _CatalogFrame.Planets->Emission[PlanetIndex].Airglow)
                         Emission=Emission || (Line.Profile.y>0.0f && glm::any(glm::notEqual(glm::vec3(Line.Spectrum),glm::vec3(0.0f))));
+                    // 地形包围壳也有正高度。消光、发光、环和相机天空均缺席时才省去介质。
+                    BareTerrain = Planet.Shape.w > 0.0f && Planet.Terrain.x > 0.0f && MatteLayer
+                        && !PlanetHasIncidentVolume(Planet) && !Emission && Planet.RingShape.w == 0.0f;
                     const auto& Clouds=_CatalogFrame.Planets->Clouds[PlanetIndex];
-                    unsigned ActiveClouds=0;
+                    unsigned ActiveClouds=0, LiquidRoots=0;
+                    double LiquidThickness=0.0;
                     WaterCloudPair=true;
+                    bool IndependentClouds=true;
                     for(const auto& Cloud : Clouds)
                     {
                         if(!(Cloud.Shape.z>0.0f)) continue;
+                        IndependentClouds=IndependentClouds
+                            && (Cloud.State.w==0u || Cloud.State.w==1u || Cloud.State.w==3u);
                         CloudTop=std::max(CloudTop,double(Cloud.Shape.y));
-                        LiquidPlume=LiquidPlume || Cloud.State.w==0u;
+                        if(Cloud.State.w==0u)
+                        {
+                            ++LiquidRoots;
+                            LiquidThickness=double(Cloud.Shape.y)-Cloud.Shape.x;
+                        }
                         ++ActiveClouds;
                         bool LinkedIce=Cloud.State.w==2u && Cloud.State.y<Clouds.size()
                             && Clouds[Cloud.State.y].State.w==0u && Clouds[Cloud.State.y].Shape.z>0.0f;
                         WaterCloudPair=WaterCloudPair && (Cloud.State.w==0u || LinkedIce);
                     }
-                    WaterCloudPair=WaterCloudPair && ActiveClouds>0u && ActiveClouds<=2u;
+                    LiquidPlume=LiquidRoots>0u;
+                    WaterCloudPair=WaterCloudPair && LiquidRoots==1u && ActiveClouds<=2u && Planet.Shape.w>0.0f;
                     if(std::getenv("NPGS_PLANET_SEGMENT_TRACE") && _WorldTimingFrames[CurrentFrame]==1)
                         NpgsCoreInfo("PLANET_SCALES radius={} polar={} atmosphere={} cloud_top={} scale_height={} camera_distance={} rayleigh={},{},{}",
                             Planet.Shape.x,Planet.Shape.y,Planet.Shape.z,CloudTop,Planet.Rayleigh.w,glm::length(DensityOrigin),
                             Planet.Rayleigh.x,Planet.Rayleigh.y,Planet.Rayleigh.z);
+                    // A liquid column reuses the light at occupied locations along one ray.
+                    // It does not need the angular grid or its separate raster pass.
+                    double AboveClouds=glm::length(DensityOrigin)-double(Planet.Shape.x)-CloudTop;
+                    AboveWaterClouds=WaterCloudPair && AboveClouds>0.0;
+                    double CloudPixel=2.0*std::tan(0.5*double(_FrameWorldScene.FovRadians))
+                        *AboveClouds/_WindowSize.height;
                     SharedLighting=Reconstruct && CloudTop>0.0
-                        && glm::length(DensityOrigin)<double(Planet.Shape.x)+CloudTop
-                        && WorldRayCapacity/_WindowSize.width>=64u
+                        && (WaterCloudPair ? CloudPixel<LiquidThickness/24.0 : (AboveClouds<0.0 && LightGridFits))
                         && _FrameWorldScene.PlanetVolumetricClouds!=0
                         && !std::getenv("NPGS_PLANET_DISABLE_SHARED_LIGHT_GRID");
+                    // 只有独立的液云柱（允许联动冰相）支持原生像素透射率拟合。
+                    // 近轨道上，像素已覆盖细小云头，但仍能分辨随风伸长的云丝。
+                    if(Reconstruct && MatteLayer && LiquidRoots==1u && WaterCloudPair
+                        && !SharedLighting && Planet.Shape.w>0.0f && _FrameWorldScene.PlanetVolumetricClouds!=0)
+                    {
+                        double PixelAngle=2.0*std::tan(0.5*double(_FrameWorldScene.FovRadians))/_WindowSize.height;
+                        double Footprint=PixelAngle*(glm::length(DensityOrigin)-Planet.Shape.x-CloudTop);
+                        // 与 PlanetWaterGuide 和 PlanetCloudBanks 的完整细节区间一致。
+                        // 云内和远轨道仍用原来的采样格，球边不会因步距过大而大量回退。
+                        OrbitalWater=Footprint>=0.17*LiquidThickness
+                            && Footprint<=0.00057*double(Planet.Shape.x);
+                    }
+                    // Keep liquid, aerosol and independent crystal layers. A linked
+                    // ice child or an unknown material requires the general variant.
+                    IndependentGiant=Reconstruct && Planet.Shape.w==0.0f && MatteLayer
+                        && !SharedLighting && !Emission && _FrameWorldScene.PlanetVolumetricClouds!=0
+                        && IndependentClouds && ActiveClouds>0u;
                     if(Reconstruct && Planet.Shape.w==0.0f)
                     {
                         double PixelAngle=2.0*std::tan(0.5*double(_FrameWorldScene.FovRadians))/_WindowSize.height;
@@ -5143,7 +5319,9 @@ void FBlackHoleRenderer::RecordWorldScene(vk::CommandBuffer CommandBuffer)
                     Reflect = Planet.Shape.w > 0.0f && Planet.Ocean.y > 0.0f && Planet.Ocean.w == 0.0f;
                 }
             }
-            Layers.push_back({Source.Sphere, NoLayer, Index, true, Reflect, PlanetLayer, MatteLayer, ViewSource, Reconstruct, Column, CachedGas, SharedLighting, Emission,float(CloudTop), LiquidPlume, WaterCloudPair});
+            Layers.push_back({Source.Sphere, NoLayer, Index, true, Reflect, PlanetLayer, MatteLayer,
+                ViewSource, Reconstruct, Column, CachedGas, SharedLighting, Emission, float(CloudTop),
+                LiquidPlume, WaterCloudPair, BareTerrain, GroundCone, IndependentGiant, OrbitalWater, AboveWaterClouds});
         }
         for (int I = 0; I < _FrameWorldSurfaces.Count; ++I)
         {
@@ -5180,7 +5358,9 @@ void FBlackHoleRenderer::RecordWorldScene(vk::CommandBuffer CommandBuffer)
             {
                 unsigned SurfaceStamp = BeginDirectTiming(55);
                 auto MaterialPipeline=DirectSurfacePipeline;
-                if (SpecializedMaterials && Layer.Planet)
+                if (SpecializedMaterials && Layer.BareTerrain)
+                    MaterialPipeline=PipelineManager->GetPipeline("WorldPlanetLayerPipelineBareTerrain");
+                else if (SpecializedMaterials && Layer.Planet)
                     MaterialPipeline=FullPlanetSegments && Layer.ViewSource && Layer.Reconstruct
                         ? PlanetPipeline(Layer.Matte
                             ? "WorldPlanetMatteReconstructedLayerPipeline" : "WorldPlanetReconstructedLayerPipeline")
@@ -5201,6 +5381,7 @@ void FBlackHoleRenderer::RecordWorldScene(vk::CommandBuffer CommandBuffer)
                         ? "WorldPlanetMatteGroundPreparePipeline" : "WorldPlanetGroundPreparePipeline");
                     std::uint32_t Rows=WorldRayCapacity/_WindowSize.width;
                     unsigned Spacing=2u;
+                    float ViewCellBudget=128.0f;
                     bool Diamond=false;
                     if((Layer.SharedLighting || (Layer.Column && !Layer.Emission)) && _FrameWorldScene.PlanetVolumetricClouds!=0)
                     {
@@ -5210,16 +5391,62 @@ void FBlackHoleRenderer::RecordWorldScene(vk::CommandBuffer CommandBuffer)
                         // Retain the interleaved grid for extended non-droplet clouds around the observer.
                         Diamond=!Value && Layer.SharedLighting && !Layer.LiquidPlume
                             && Rows>=24u && _WindowSize.width>=8u && _WindowSize.height>=8u;
+                        const bool WaterGrid=Layer.SharedLighting && Layer.WaterCloudPair && !Diamond;
+                        if(!Value && WaterGrid)
+                        {
+                            // 近景以画幅为准选步距，避免视线移过云底时整屏换格。
+                            constexpr std::uint64_t RayBudget=144u*1024u;
+                            const std::uint64_t Pixels=std::uint64_t(_WindowSize.width)*_WindowSize.height;
+                            Requested=Pixels>25u*RayBudget ? 6u
+                                : Pixels>16u*RayBudget ? 5u
+                                : Pixels>9u*RayBudget ? 4u : 3u;
+                        }
                         if(Diamond) Requested=8u;
-                        if((Requested==4u || Requested==8u) && Rows>=3u*Requested)
+                        const bool WaterSpacing=WaterGrid && (Requested==3u || Requested==5u || Requested==6u);
+                        if((Requested==4u || Requested==8u || WaterSpacing) && Rows>=3u*Requested)
                             Spacing=Requested;
+                        // 在每个保留的方向上增加沿程采样，抑制稀疏网格放大的云中亮斑。
+                        if(WaterSpacing && Spacing>4u) ViewCellBudget=32.0f*float(Spacing);
                     }
-                    // 轨道巨行星在最近格点两侧各读一格，条带末端可能跨入下一个格点。
-                    unsigned BottomHalo=Layer.Column && !Layer.Emission && Spacing>2u && Rows>=4u*Spacing
-                        ? 2u*Spacing : Spacing;
+                    // 3×3 重建在最近格点两侧各读一格，条带末端可能跨入下一个格点。
+                    if(Layer.OrbitalWater && Rows>=16u)
+                    {
+                        const char* Value=std::getenv("NPGS_PLANET_GRID_SPACING");
+                        if(!Value || std::atoi(Value)==4) Spacing=4u;
+                    }
+                    const bool FilteredGrid=Layer.OrbitalWater || (Layer.Column && !Layer.Emission) || (Layer.SharedLighting && !Diamond);
+                    unsigned TopHalo=Spacing;
+                    unsigned BottomHalo=Spacing;
+                    unsigned StripLead=0u;
                     if(Layer.Reconstruct)
                     {
-                        Rows=Rows>=_WindowSize.height ? _WindowSize.height : ((Rows-Spacing-BottomHalo)/Spacing)*Spacing;
+                        // 沿等深线查找时，上下条带要能读到相同的格点。首行与格点对齐，
+                        // 末行在下一条带前一行，最后可达的格点比上侧少一个步距。
+                        const bool ThinLimb=Spacing==2u && !Layer.SharedLighting;
+                        if(!Diamond && (ThinLimb || Layer.AboveWaterClouds) && Layer.CloudTop>0.0f
+                            && _FrameWorldScene.PlanetVolumetricClouds!=0)
+                        {
+                            const unsigned Radius=Spacing==2u ? 8u : 2u*Spacing;
+                            if(Spacing==2u) BottomHalo=2u*Spacing;
+                            if(Rows>=2u*Radius+Spacing)
+                            {
+                                TopHalo=Radius;
+                                BottomHalo=Radius-Spacing+1u;
+                            }
+                        }
+                        if(Rows>=_WindowSize.height) Rows=_WindowSize.height;
+                        else
+                        {
+                            // 二次核的中心为 round(y/Spacing)。把条带切在最近格点分界上，
+                            // 从中心前一格读至末中心后一格，半开区间的末格只占一行。
+                            // 菱形网格和沿等深线重建的条带保持格点对齐。
+                            if(FilteredGrid && !Diamond && TopHalo==Spacing)
+                            {
+                                StripLead=Spacing/2u;
+                                BottomHalo=1u;
+                            }
+                            Rows=((Rows-TopHalo-BottomHalo)/Spacing)*Spacing;
+                        }
                     }
                     for (std::uint32_t Row=0;Row<_WindowSize.height;Row+=Rows)
                     {
@@ -5231,12 +5458,17 @@ void FBlackHoleRenderer::RecordWorldScene(vk::CommandBuffer CommandBuffer)
                             vk::AccessFlagBits2::eShaderWrite
                                 |vk::AccessFlagBits2::eDepthStencilAttachmentRead|vk::AccessFlagBits2::eDepthStencilAttachmentWrite);
                         CommandBuffer.pipelineBarrier2(vk::DependencyInfo().setMemoryBarriers(Reuse));
-                        vk::Rect2D Strip({0,int(Row)},{_WindowSize.width,std::min(Rows,_WindowSize.height-Row)});
-                        std::uint32_t HaloFirst=Layer.Reconstruct && Row>=Spacing ? Row-Spacing : Row;
+                        std::uint32_t FirstRow=Row-std::min(Row,StripLead);
+                        std::uint32_t LastRow=Row+Rows>=_WindowSize.height ? _WindowSize.height : Row+Rows-StripLead;
+                        vk::Rect2D Strip({0,int(FirstRow)},{_WindowSize.width,LastRow-FirstRow});
+                        std::uint32_t HaloFirst=Layer.Reconstruct ? Row-std::min(Row,TopHalo) : Row;
                         std::uint32_t HaloLast=std::min(_WindowSize.height,Row+Rows+(Layer.Reconstruct ? BottomHalo : 0u));
                         vk::Rect2D Halo({0,int(HaloFirst)},{_WindowSize.width,HaloLast-HaloFirst});
                         CommandBuffer.setScissor(0,1,&Halo);
                         CommandBuffer.beginRendering(RenderingInfo);
+                        FLayerPush GroundArgs{glm::vec4(Layer.GroundCone, 0.0f), NoLayer, Layer.Index};
+                        CommandBuffer.pushConstants(CatalogRasterLayout,
+                            vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, 36, &GroundArgs);
                         unsigned GroundStamp=BeginDirectTiming(62);
                         DrawMaterial(PreparePipeline);
                         EndDirectTiming(GroundStamp);
@@ -5251,10 +5483,8 @@ void FBlackHoleRenderer::RecordWorldScene(vk::CommandBuffer CommandBuffer)
                         CommandBuffer.pipelineBarrier2(vk::DependencyInfo().setMemoryBarriers(Ready));
                         if(Layer.Reconstruct)
                         {
-                            if(Layer.SharedLighting)
+                            if(Layer.SharedLighting && !Layer.WaterCloudPair)
                             {
-                                std::uint32_t LightWidth=(_WindowSize.width+15u)/16u;
-                                std::uint32_t LightHeight=(_WindowSize.height+15u)/16u;
                                 std::uint32_t First=std::uint32_t(std::max(0.0,
                                     std::floor(double(HaloFirst)*LightHeight/_WindowSize.height-0.5)));
                                 std::uint32_t Last=std::min(LightHeight,std::uint32_t(std::ceil(
@@ -5271,11 +5501,13 @@ void FBlackHoleRenderer::RecordWorldScene(vk::CommandBuffer CommandBuffer)
                                 CommandBuffer.endRendering();
                                 CommandBuffer.pipelineBarrier2(vk::DependencyInfo().setMemoryBarriers(Ready));
                             }
-                            auto MediumPipeline=PlanetPipeline(Layer.CachedGas
-                                ? "WorldPlanetCachedGasMediumPreparePipeline" : "WorldPlanetMediumPreparePipeline",
-                                Layer.SharedLighting,Layer.Emission,Layer.WaterCloudPair);
+                            auto MediumPipeline=Layer.IndependentGiant
+                                ? PipelineManager->GetPipeline("WorldPlanetMediumPreparePipelineGiantNoEmission")
+                                : PlanetPipeline(Layer.CachedGas
+                                    ? "WorldPlanetCachedGasMediumPreparePipeline" : "WorldPlanetMediumPreparePipeline",
+                                    Layer.SharedLighting,Layer.Emission,Layer.WaterCloudPair);
                             const char* CellBudget=std::getenv("NPGS_CLOUD_VIEW_CELLS");
-                            float Capacity=CellBudget ? float(std::clamp(std::atoi(CellBudget),2,256)) : 128.0f;
+                            float Capacity=CellBudget ? float(std::clamp(std::atoi(CellBudget),2,256)) : ViewCellBudget;
                             FLayerPush Grid{glm::vec4(Capacity,float(HaloFirst),float(HaloLast),0),glm::vec4(float(Spacing),Layer.CloudTop,
                                 Layer.Column && !Layer.Emission && Spacing>2u ? 1.0f : 0.0f,Diamond ? 1.0f : 0.0f),Layer.Index};
                             const float Shift=0.5f-0.5f/float(Spacing);
@@ -5304,7 +5536,8 @@ void FBlackHoleRenderer::RecordWorldScene(vk::CommandBuffer CommandBuffer)
                             {
                                 CommandBuffer.beginRendering(RenderingInfo);
                                 unsigned ColumnStamp=BeginDirectTiming(65);
-                                DrawGrid(PipelineManager->GetPipeline("WorldPlanetColumnPreparePipeline"));
+                                DrawGrid(PipelineManager->GetPipeline(Layer.IndependentGiant
+                                    ? "WorldPlanetColumnPreparePipelineGiantNoEmission" : "WorldPlanetColumnPreparePipeline"));
                                 EndDirectTiming(ColumnStamp);
                                 CommandBuffer.endRendering();
                                 CommandBuffer.pipelineBarrier2(vk::DependencyInfo().setMemoryBarriers(Ready));
@@ -5326,9 +5559,12 @@ void FBlackHoleRenderer::RecordWorldScene(vk::CommandBuffer CommandBuffer)
                         if(Layer.Reconstruct)
                         {
                             unsigned FallbackStamp = BeginDirectTiming(PlanetFallbackTiming);
-                            DrawMaterial(PlanetPipeline(Layer.CachedGas
-                                ? (Layer.Matte ? "WorldPlanetMatteCachedGasMediumFallbackPipeline" : "WorldPlanetCachedGasMediumFallbackPipeline")
-                                : (Layer.Matte ? "WorldPlanetMatteMediumFallbackPipeline" : "WorldPlanetMediumFallbackPipeline"),false,Layer.Emission));
+                            if(Layer.IndependentGiant)
+                                DrawMaterial(PipelineManager->GetPipeline("WorldPlanetMatteMediumFallbackPipelineGiantNoEmission"));
+                            else
+                                DrawMaterial(PlanetPipeline(Layer.CachedGas
+                                    ? (Layer.Matte ? "WorldPlanetMatteCachedGasMediumFallbackPipeline" : "WorldPlanetCachedGasMediumFallbackPipeline")
+                                    : (Layer.Matte ? "WorldPlanetMatteMediumFallbackPipeline" : "WorldPlanetMediumFallbackPipeline"),false,Layer.Emission));
                             EndDirectTiming(FallbackStamp);
                         }
                         EndDirectTiming(MediumStamp);
@@ -5899,7 +6135,7 @@ void FBlackHoleRenderer::LoadAssets()
     AssetManager->AddAsset<Art::FShader>("WorldStarFull",
         std::vector<std::string>{"WorldStar.vert.spv", "WorldStarFull.frag.spv"}, StarResourceInfo);
     AssetManager->AddAsset<Art::FShader>("Blend", BlendShaderFiles, BlendResourceInfo);
-    Art::FShader::FResourceInfo GuideResourceInfo{{}, {}, {{0, 0, false}}};
+    Art::FShader::FResourceInfo GuideResourceInfo{{}, {}, {{0, 0, false}, {0, 1, false}}};
     GuideResourceInfo.PushConstantInfos = {{vk::ShaderStageFlagBits::eVertex, {"InverseFrame", "View"}}};
     AssetManager->AddAsset<Art::FShader>("WorldGuides",
         std::vector<std::string>{"WorldGuides.vert.spv", "WorldGuides.frag.spv"}, GuideResourceInfo);
@@ -6319,10 +6555,15 @@ void FBlackHoleRenderer::CreatePipelines()
         vk::PipelineLayoutCreateInfo Layout;
         Layout.setSetLayouts(Sets).setPushConstantRanges(Push);
         Info.ShaderStages=AssetManager->GetAsset<Art::FShader>(Variant)->CreateShaderStageCreateInfo();
-        std::array<std::uint32_t,5> Values{CachedGas ? 1u : 0u,1u,0u,1u,4u};
-        const std::array<vk::SpecializationMapEntry,5> Entries{{{2u,0u,4u},{3u,4u,4u},{4u,8u,4u},{5u,12u,4u},{6u,16u,4u}}};
+        std::array<std::uint32_t,6> Values{CachedGas ? 1u : 0u,1u,0u,1u,4u,0u};
+        const std::array<vk::SpecializationMapEntry,6> Entries{{
+            {2u,0u,4u},{3u,4u,4u},{4u,8u,4u},{5u,12u,4u},{6u,16u,4u},{7u,20u,4u}}};
+        const bool GiantVariant=!CachedGas && (VariantView=="WorldPlanetMediumPrepare"
+            || VariantView=="WorldPlanetColumnPrepare" || VariantView=="WorldPlanetMatteMediumFallback");
+        const unsigned Count=VariantView=="WorldPlanetLayer" || GiantVariant ? 6u : 5u;
         vk::SpecializationInfo Specialization;
-        Specialization.setMapEntries(Entries).setDataSize(sizeof(Values)).setPData(Values.data());
+        Specialization.setMapEntryCount(Count).setPMapEntries(Entries.data())
+            .setDataSize(Count*sizeof(Values[0])).setPData(Values.data());
         for(auto& Stage : Info.ShaderStages)
             if(Stage.stage==vk::ShaderStageFlagBits::eFragment) Stage.setPSpecializationInfo(&Specialization);
         bool HasMedium=VariantView=="WorldPlanetLayer" || VariantView=="WorldPlanetFullLayer"
@@ -6330,18 +6571,28 @@ void FBlackHoleRenderer::CreatePipelines()
             || VariantView=="WorldPlanetMediumFallback" || VariantView=="WorldPlanetMatteMediumFallback";
         // The manager owns each layout and copies the specialization payload.
         // Only the physically applicable variant is compiled on first use.
-        auto RegisterVariant=[&](const std::string& PipelineName) {
-            Values[3]=1u;
+        auto RegisterMaterial=[&](const std::string& PipelineName, bool Emission) {
+            Values[3]=Emission ? 1u : 0u;
             Info.GraphicsPipelineCreateInfo.setLayout(_VulkanContext->GetDevice().createPipelineLayout(Layout));
             PipelineManager->CreateGraphicsPipeline(PipelineName,"",Info,false,true);
-            if(HasMedium)
-            {
-                Values[3]=0u;
-                Info.GraphicsPipelineCreateInfo.setLayout(_VulkanContext->GetDevice().createPipelineLayout(Layout));
-                PipelineManager->CreateGraphicsPipeline(PipelineName+"NoEmission","",Info,false,true);
-            }
+        };
+        auto RegisterVariant=[&](const std::string& PipelineName) {
+            RegisterMaterial(PipelineName,true);
+            if(HasMedium) RegisterMaterial(PipelineName+"NoEmission",false);
         };
         RegisterVariant(Name);
+        if(GiantVariant)
+        {
+            Values[5]=1u;
+            RegisterMaterial(std::string(Name)+"GiantNoEmission",false);
+            Values[5]=0u;
+        }
+        if(VariantView=="WorldPlanetLayer")
+        {
+            Values[5]=1u;
+            RegisterMaterial(std::string(Name)+"BareTerrain",false);
+            Values[5]=0u;
+        }
         if(VariantView.starts_with("WorldPlanet"))
         {
             Values[1]=0u;

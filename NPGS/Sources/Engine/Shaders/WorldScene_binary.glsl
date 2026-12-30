@@ -163,7 +163,10 @@ void TraceWorldBinaryBlackHole(inout WorldRay ray)
     ray.Event = localRay.Event;
     ray.Momentum = localRay.Momentum;
     ray.Status = localRay.End;
-    if (localRay.End == BH_CAPTURED) ray.Transmittance = vec3(0.0);
+    if (localRay.End == BH_CAPTURED || localRay.End == BH_TIME_REVERSED)
+    {
+        ray.Transmittance = vec3(0.0);
+    }
     ray.FlatLine.Origin = localRay.FlatOrigin;
     ray.FlatLine.Momentum = localRay.FlatMomentum;
     ray.FlatLine.Valid = localRay.FlatValid;

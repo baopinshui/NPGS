@@ -385,9 +385,12 @@ void IntegrateIncident()
     vec3 normal = PlanetSurfaceNormal(planet, radial);
     vec3 values[10], errors[10];
     for (uint k = 0u; k < PlanetIncidentFields; ++k) { values[k] = vec3(0.0); errors[k] = vec3(0.0); }
+    // The horizon of a projected angular cone is not the sum of the
+    // horizons of its individual photons. A sparse +/- photon update
+    // is valid only if the resident field was projected per photon.
+    bool delta=!CanUseCoarseResidual() && (Lighting.Incremental&4u)!=0u
+        && PlanetReserved1==0u && PlanetResidualChanged<Lighting.SourceCount/8u;
     {
-        bool delta=(Lighting.Incremental&4u)!=0u && PlanetReserved1==0u
-            && PlanetResidualChanged<Lighting.SourceCount/8u;
         uint count=delta ? PlanetResidualChanged : Lighting.SourceCount;
         uint slot=fieldBase/(PlanetLightCellStride * PlanetLightCells);
         if(!delta && CanUseCoarseResidual())
@@ -408,8 +411,6 @@ void IntegrateIncident()
         }
     }
     uint base = PlanetFrames[Lighting.PlanetIndex].State.w + PlanetLightCellStride * cell;
-    bool delta=(Lighting.Incremental&4u)!=0u && PlanetReserved1==0u
-            && PlanetResidualChanged<Lighting.SourceCount/8u;
     // Error accounting uses flux: every directional second moment is bounded by it.
     // A cancellation that would expose lost low-order energy rebuilds this cell.
     for(uint pass=0u;pass<2u;++pass)
@@ -776,6 +777,14 @@ void SumAngularPower()
             vec3 selected=AngularSelected[rank];
             float weight=selected.z>AngularSelected[PlanetAnalyticCapacity].z ? 1.0
                 : PlanetAnalyticWeight(selected.x,threshold);
+            // Keep dim angular bins in the existing residual field. Over the
+            // transition each bin contributes w to its analytic disc and 1-w
+            // to the directional moments used on both sides of the terminator.
+            if(selected.z==0.0 && AngularBrightest>0.0)
+            {
+                float share=selected.x/AngularBrightest;
+                weight*=smoothstep(1.0/262144.0,1.0/65536.0,share);
+            }
             if(!(selected.x>0.0 && weight>0.0)) continue;
             uint place=count;
             while(place>0u && floatBitsToUint(AngularOrder[place-1u].y)>floatBitsToUint(selected.y))

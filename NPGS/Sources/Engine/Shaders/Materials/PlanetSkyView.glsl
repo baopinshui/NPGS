@@ -307,6 +307,7 @@ void PlanetReadSkyView(uint index, PlanetLocalRay ray, out vec3 light, out vec3 
     uvec2 first = uvec2(floor(vec2(longitude,latitude)));
     first.y = min(first.y,gas ? 126u : PlanetSkyHeight/2u-2u);
     vec2 weight = vec2(longitude,latitude)-vec2(first);
+    first.x %= width; // A rounded full turn belongs to column zero.
     if (!gas && !ground) first.y += PlanetSkyHeight/2u;
     uint slot = PlanetFrames[index].State.w / (PlanetLightCellStride * PlanetLightCells);
     uint base = slot * PlanetSkyPixels * 3u;

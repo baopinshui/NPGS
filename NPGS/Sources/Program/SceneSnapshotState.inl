@@ -618,7 +618,6 @@ struct FSceneSnapshotAccess
         Field(J, "BridgeActive", V.BridgeActive, Read);
         Field(J, "BridgeElapsed", V.BridgeElapsed, Read);
         Field(J, "BridgeBand", V.BridgeBand, Read);
-        Field(J, "TimeOrientation", V.TimeOrientation, Read);
         Field(J, "GlobalTimeOrientation", V.GlobalTimeOrientation, Read);
         Field(J, "BridgeEndBasis", V.BridgeEndBasis, Read);
     }
@@ -1034,6 +1033,83 @@ struct FSceneSnapshotAccess
         Repair(Dump.at("FBlackHoleArgs"));
     }
 
+    // 旧格式的 Edited 只描述整颗天体，改温度、质量或发光也会置位。
+    // 在恢复任何轨道前与生成值核对，避免同一母轨道被别的卫星先写回。
+    struct FRestoredStar
+    {
+        World::FCatalogStar Star;
+        bool LegacyPlanet = false;
+        bool RestoreThermal = false;
+        bool Synchronous = false;
+    };
+
+    static bool LegacyGeneratedSpin(const World::FCatalogStar& Saved, const World::FCatalogStar& Generated,
+        const World::FPlanetPhysical& Physical, const World::FKeplerOrbit& Orbit, const World::FStoredStar* Host)
+    {
+        if (!std::isfinite(Saved.Spin)) return true; // 旧远轨道的 float a³ 曾上溢。
+        bool Locked = Saved.Oblateness == 0.0f && Saved.Spin > 0.0f;
+        if (Saved.SpinAxis != World::FStellarCatalog::GeneratePlanetSpinAxis(Saved, Orbit, Locked))
+            return false;
+        if (Saved.Spin <= 0.0f)
+            return !Host && Saved.AgeYears == 0.0 && Saved.Spin == -1.0f && Saved.Oblateness == 0.0f;
+        if (Saved.EvolutionPhase != Generated.EvolutionPhase) return false;
+
+        constexpr double FourPiSquared = 4.0 * Math::kPi * Math::kPi;
+        if (Locked)
+        {
+            // 旧绕星周期仅计母星质量，半长轴和引力参数在生成器内为单精度。
+            if (!Host) return false;
+            double Axis = float(glm::length(Orbit.SemiMajorAxis));
+            double Mu = kGravityConstant * float(Host->Extended.Mass);
+            return Saved.Spin == float(std::sqrt(FourPiSquared * Axis * Axis * Axis / Mu));
+        }
+
+        // 旧版先算扁率，之后才添加次生大气和类地海洋。只接受同一组物理量的舍入差。
+        double Mass = Generated.MassKg;
+        if (World::PlanetHasHardSurface(Generated.EvolutionPhase))
+        {
+            Mass = Physical.CoreMass[0] + Physical.CoreMass[1] + Physical.CoreMass[2];
+            using Type = Astro::APlanet::EPlanetType;
+            auto Kind = static_cast<Type>(Generated.EvolutionPhase);
+            if (Kind == Type::kIcePlanet || Kind == Type::kOceanic) Mass += Physical.OceanMassKg();
+        }
+        // 早期冰卫星仍使用岩质半径。保存下来的扁率对应当时的半径。
+        double Radius = Saved.RadiusMeters;
+        double Expected = FourPiSquared * Radius * Radius * Radius
+            / (double(Saved.Spin) * Saved.Spin * kGravityConstant * Mass);
+        return std::abs(Saved.Oblateness - Expected) <= 4.0 * std::numeric_limits<float>::epsilon() * Expected;
+    }
+
+    static void MigrateGeneratedPlanet(FRestoredStar& Entry, const World::FStellarCatalog& Catalog,
+        const World::FCatalogStar& Generated, bool Edited)
+    {
+        const auto& Orbit = Catalog._Orbits.at(Catalog._Motions.at(Generated.Motion - 1).Orbit);
+        const auto* Physical = Catalog.PlanetPhysical(Generated.Id);
+        if (!Physical || Orbit.Kind != World::ECatalogOrbitKind::Kepler) return;
+
+        auto& Star = Entry.Star;
+        const auto& System = Catalog._Systems.at(Generated.System - 1);
+        const World::FStoredStar* Host = nullptr;
+        for (std::size_t I = 0; I < System.Members.size(); ++I)
+            if (System.Members[I] == Generated.ParentId) Host = &System.Stars[I];
+
+        Entry.LegacyPlanet = true;
+        Entry.RestoreThermal = !Edited || !std::isfinite(Star.Temperature);
+        if (Entry.RestoreThermal) Star.Temperature = Generated.Temperature;
+        if (!Edited || LegacyGeneratedSpin(Star, Generated, *Physical, Orbit.Elements, Host))
+        {
+            Star.Spin = Generated.Spin;
+            Star.SpinAxis = Generated.SpinAxis;
+            Star.Oblateness = Generated.Oblateness;
+            Entry.Synchronous = Generated.Spin == float(Orbit.Elements.PeriodSeconds);
+        }
+        // 原生卫星未填年龄，普通行星曾写入单精度原行星盘寿命。
+        double LegacyAge = Host
+            ? double(float(Host->Age - std::min(0.0, Host->Extended.Lifetime) - Generated.AgeYears)) : 0.0;
+        if (!Edited || Star.AgeYears == LegacyAge || !std::isfinite(Star.AgeYears))
+            Star.AgeYears = Generated.AgeYears;
+    }
+
     static std::unique_ptr<World::FStellarCatalog> RestoreCatalog(Json& J,
         const World::FDenseSurfaceRadiometry& DenseSettings)
     {
@@ -1066,9 +1142,13 @@ struct FSceneSnapshotAccess
             }
         // 追加对象与生成目录共用登记；先成批恢复，再应用表面、材质和时钟。
         std::vector<World::FCatalogStar> Added;
+        std::vector<FRestoredStar> Objects;
+        Objects.reserve(J.at("Objects").size());
         for (const auto& Item : J.at("Objects"))
         {
-            auto Star = Decode<World::FCatalogStar>(Item.at("Star"));
+            auto& Entry = Objects.emplace_back();
+            auto& Star = Entry.Star;
+            Star = Decode<World::FCatalogStar>(Item.at("Star"));
             bool LegacyAdded = !Item.contains("Added") && !C->Find(Star.Id)
                 && Star.System == 0 && Star.ParentId == 0 && Star.Motion == 0;
             if (Item.value("Added", false) || LegacyAdded)
@@ -1083,6 +1163,17 @@ struct FSceneSnapshotAccess
                 Star.System = 0; // Slot indices are rebuilt from stable system/member IDs below.
                 Added.push_back(Star);
             }
+            else if (LegacyPlanet && Star.Appearance == World::EStellarAppearance::Planet
+                && Item.contains("PlanetPhysical") && Item.at("PlanetPhysical").value("Provenance", 0) == 1)
+            {
+                const auto* Original = C->Find(Star.Id);
+                if (Original && Original->System && Original->Motion && Original->Appearance == Star.Appearance)
+                {
+                    if (!Item.at("Star").contains("Oblateness"))
+                        Star.Oblateness = Item.at("PlanetPhysical").at("Oblateness").get<float>();
+                    MigrateGeneratedPlanet(Entry, *C, *Original, Item.at("Edited").get<bool>());
+                }
+            }
         }
         if (!Added.empty()) C->AddStars(Added);
         if (J.contains("ExplicitSystems")) RestoreExplicitSystems(*C, J.at("ExplicitSystems"));
@@ -1094,36 +1185,49 @@ struct FSceneSnapshotAccess
         }
         C->SetDefaultMaterial(Decode<World::TWorldSingleMaterial<float>>(J.at("DefaultMaterial")),
             J.at("BlackbodyExponent").get<float>(), DenseSettings);
-        for (const auto& Item : J.at("Objects"))
+        for (std::size_t I = 0; I < Objects.size(); ++I)
         {
-            auto Star = Decode<World::FCatalogStar>(Item.at("Star"));
+            const auto& Item = J.at("Objects").at(I);
+            auto& Entry = Objects[I];
+            auto& Star = Entry.Star;
             auto* Existing = C->Find(Star.Id);
             if (!Existing || Existing->Position != Star.Position || Existing->Appearance != Star.Appearance)
                 throw std::runtime_error("Snapshot object differs from catalog: " + std::to_string(Star.Id));
-            if (!Item.at("Star").contains("Oblateness")) Star.Oblateness = Existing->Oblateness;
+            if (!Entry.LegacyPlanet && !Item.at("Star").contains("Oblateness")) Star.Oblateness = Existing->Oblateness;
             Star.Motion = Existing->Motion; // Lazy generation can change slot order.
             Star.System = Existing->System; // Stable IDs, not saved vector slots, define ownership.
-            // 旧版已生成对象只替换改变了定义的派生量。显式编辑的自转（含逆行）原样保留。
-            bool MigratePlanet = LegacyPlanet && Star.Appearance == World::EStellarAppearance::Planet
-                && Star.Motion && !Item.value("Added", false) && Item.contains("PlanetPhysical")
-                && Item.at("PlanetPhysical").value("Provenance", 0) == 1;
-            bool Regenerated = MigratePlanet && !Item.at("Edited").get<bool>();
-            if (Regenerated)
+            auto Motion = Star.Motion;
+            for (const auto& Link : Item.at("OrbitChain"))
             {
-                Star.AgeYears = Existing->AgeYears;
-                Star.Spin = Existing->Spin;
-                Star.SpinAxis = Existing->SpinAxis;
-                Star.Oblateness = Existing->Oblateness;
-                Star.Temperature = Existing->Temperature;
+                if (!Motion) throw std::runtime_error("Snapshot orbit hierarchy mismatch");
+                auto& M = C->_Motions.at(Motion - 1);
+                auto Saved = Decode<World::FCatalogMotion>(Link.at("Motion"));
+                auto SavedOrbit = Decode<World::FCatalogOrbit>(Link.at("Orbit"));
+                auto& Orbit = C->_Orbits.at(M.Orbit);
+                if (SavedOrbit.Kind != Orbit.Kind) throw std::runtime_error("Snapshot orbit model mismatch");
+                if (Orbit.Kind == World::ECatalogOrbitKind::Kepler)
+                {
+                    M.Scale = Saved.Scale;
+                    M.Bound = Saved.Bound;
+                    Orbit = SavedOrbit;
+                    if (Entry.Synchronous && Motion == Star.Motion)
+                    {
+                        const auto& Elements = Orbit.Elements;
+                        if (Star.Spin != float(Elements.PeriodSeconds)
+                            || Star.RadiusMeters != Existing->RadiusMeters || Star.MassKg != Existing->MassKg)
+                        {
+                            double Omega = 2.0 * std::numbers::pi / Elements.PeriodSeconds;
+                            double Radius = Star.RadiusMeters;
+                            Star.Oblateness = float(Omega * Omega * Radius * Radius * Radius / (kGravityConstant * Star.MassKg));
+                            Star.Spin = float(Elements.PeriodSeconds);
+                        }
+                        Star.SpinAxis = World::FStellarCatalog::GeneratePlanetSpinAxis(Star, Elements, true);
+                    }
+                }
+                // Joint 的成员权重、包围与中心来自已恢复的系统物理组件，不反写派生缓存。
+                Motion = M.Parent;
             }
-            else if (MigratePlanet && Star.AgeYears == 0.0 && Star.Spin == -1.0f)
-            {
-                // 部分旧卫星因修改了无关属性而被标记为 Edited，仍保留两项生成占位值。
-                Star.AgeYears = Existing->AgeYears;
-                Star.Spin = Existing->Spin;
-                Star.SpinAxis = Existing->SpinAxis;
-                Star.Oblateness = Existing->Oblateness;
-            }
+            if (Motion) throw std::runtime_error("Snapshot orbit hierarchy mismatch");
             if (Item.at("Edited").get<bool>()) C->_SnapshotOriginalStars.try_emplace(Star.Id, *Existing);
             C->UpdateStar(Star);
             World::FStellarCatalog::FRadianceUpdate Emission{Star.Id, Star.Radiance};
@@ -1143,36 +1247,17 @@ struct FSceneSnapshotAccess
                 auto Policy = Decode<glm::ivec2>(Item.at("CompactPolicy"));
                 C->SetCompactPolicy(Star.Id, Policy.x, Policy.y);
             }
-            auto Motion = Star.Motion;
-            for (const auto& Link : Item.at("OrbitChain"))
-            {
-                if (!Motion) throw std::runtime_error("Snapshot orbit hierarchy mismatch");
-                auto& M = C->_Motions.at(Motion - 1);
-                auto Saved = Decode<World::FCatalogMotion>(Link.at("Motion"));
-                auto SavedOrbit = Decode<World::FCatalogOrbit>(Link.at("Orbit"));
-                auto& Orbit = C->_Orbits.at(M.Orbit);
-                if (SavedOrbit.Kind != Orbit.Kind) throw std::runtime_error("Snapshot orbit model mismatch");
-                if (Orbit.Kind == World::ECatalogOrbitKind::Kepler)
-                {
-                    M.Scale = Saved.Scale;
-                    M.Bound = Saved.Bound;
-                    Orbit = SavedOrbit;
-                }
-                // Joint 的成员权重、包围与中心来自已恢复的系统物理组件，不反写派生缓存。
-                Motion = M.Parent;
-            }
-            if (Motion) throw std::runtime_error("Snapshot orbit hierarchy mismatch");
             // 同步气候依赖已恢复的平均轨道方向，在轨道链就绪之后再派生材质。
             if (Item.contains("PlanetPhysical"))
             {
                 auto Physical = Decode<World::FPlanetPhysical>(Item.at("PlanetPhysical"));
-                if (MigratePlanet)
+                if (Entry.LegacyPlanet)
                 {
                     const auto* Original = C->PlanetPhysical(Star.Id);
                     if (Original && !Item.at("PlanetPhysical").contains("OrganismBiomassKg"))
                         Physical.OrganismBiomassKg = Original->OrganismBiomassKg;
                     Physical.Oblateness = Star.Oblateness;
-                    if (Original && Regenerated)
+                    if (Original && Entry.RestoreThermal)
                     {
                         Physical.ReferenceIrradiance = Original->ReferenceIrradiance;
                         Physical.BondAlbedo = Original->BondAlbedo;

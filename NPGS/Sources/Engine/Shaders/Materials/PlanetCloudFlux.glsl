@@ -4,6 +4,8 @@
 const uint PlanetCloudFluxLongitude = 64u;
 const uint PlanetCloudFluxLatitude = 33u;
 #include "PlanetCloudDensity.glsl"
+#include "PlanetTransferModel.glsl"
+#include "PlanetGasDiffuse.glsl"
 layout(set=0,binding=57) uniform sampler3D PlanetCloudFluxTexture;
 #ifdef NPGS_PLANET_CLOUD_FLUX_WRITE
 layout(rgba32f,set=0,binding=58) uniform writeonly image3D PlanetCloudFluxImage;
@@ -57,13 +59,19 @@ vec3 PlanetCloudFluxSample(uint index, vec3 radial, uint node, bool upward)
     return PlanetCloudFluxNode(index,radial,node,upward).rgb;
 }
 
-// Equal increments of radial column, including both endpoints. The final
-// endpoint is explicit: exp(-top/H) may be smaller than float precision.
-float PlanetDiffuseGasHeight(PlanetData planet, uint node)
+// Both grids resolve the same optical layer. The gas table is relative
+// to the opaque sphere, but flux heights are physical elevations.
+float PlanetDiffuseGasHeight(GasDiffuseGrid grid,float bottom,float top,uint node)
 {
-    float bottom=PlanetOpaqueHeight(planet),top=planet.Shape.z;
+    if(node==PlanetGasHeightNodes-1u) return top;
     float fraction=float(node)/float(PlanetGasHeightNodes-1u);
-    return bottom+PlanetExponentialHeight(top-bottom,planet.Rayleigh.w,fraction);
+    return bottom+GasDiffuseHeight(grid,fraction);
+}
+
+float PlanetDiffuseGasHeight(PlanetData planet,uint node)
+{
+    GasDiffuseGrid grid=GasDiffuseAxis(PlanetTransferModel(planet));
+    return PlanetDiffuseGasHeight(grid,PlanetOpaqueHeight(planet),planet.Shape.z,node);
 }
 
 uvec2 PlanetCloudFluxBracket(uint index,float altitude)
@@ -73,14 +81,15 @@ uvec2 PlanetCloudFluxBracket(uint index,float altitude)
     float lowerHeight = -1e30, upperHeight = 1e30;
     if(PlanetHasDiffuseGas(planet))
     {
-        float bottom=PlanetOpaqueHeight(planet),span=planet.Shape.z-bottom;
-        float fraction=PlanetExponentialFraction(span,planet.Rayleigh.w,altitude-bottom);
+        float bottom=PlanetOpaqueHeight(planet);
+        GasDiffuseGrid grid=GasDiffuseAxis(PlanetTransferModel(planet));
+        float fraction=GasDiffuseCoordinate(grid,altitude-bottom);
         uint first=min(uint(clamp(fraction,0.0,1.0)*float(PlanetGasHeightNodes-1u)),
             PlanetGasHeightNodes-2u);
         lower=PlanetCloudHeightNodes+first;
         upper=lower+1u;
-        lowerHeight=PlanetDiffuseGasHeight(planet,first);
-        upperHeight=PlanetDiffuseGasHeight(planet,first+1u);
+        lowerHeight=PlanetDiffuseGasHeight(grid,bottom,planet.Shape.z,first);
+        upperHeight=PlanetDiffuseGasHeight(grid,bottom,planet.Shape.z,first+1u);
     }
     for (uint layer = 0u; layer < 4u; ++layer)
     {

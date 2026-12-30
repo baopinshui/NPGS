@@ -47,11 +47,15 @@ public:
     void Advance(double DeltaProperTime, double a, double Q);
     void AdvanceFrame(double DeltaProperTime, double RealSeconds, double a, double Q);
     void AdvanceBridge(double RealSeconds);
-    double LocalSpeed(double a, double Q);
+    // ∂t 类时时为实测速率，否则只作跨越参数。纯类空平面没有实的纵向速度，返回 NaN。
+    double LocalSpeed(double a, double Q, bool* HasStaticObserver = nullptr);
+    bool InBridgeBand(double Speed) const;
     bool StartCausalBridge(double a, double Q);
     glm::dvec4 Tangent() const;
     glm::dmat4 OpticalFrame() const; // 当前 U、E_x、E_y、E_z；桥接中共同乘 OpticalScale。
+    glm::dmat4 OpticalFrame(const glm::dmat4& Body) const;
     glm::dmat4 CameraBaseFrame() const;
+    glm::dmat4 KerrCameraBaseFrame(double A, double Q2) const;
     bool CameraRayData(double a, double Q, glm::mat4& AngularEnergy, glm::vec4& Radial);
     glm::dvec4 CameraBoostAxis() const;
     glm::dmat4 CameraView(const glm::quat& Orientation) const;
@@ -59,6 +63,7 @@ public:
     glm::dvec4 LookRay(const glm::quat& Orientation) const;
     double OpticalScale() const;
     int CurrentCausalSign() const;
+    bool IsPastDirected() const { return CurrentCausalSign() == -1 && FrameTimeSign() < 0.0; }
     glm::dmat3 ViewAxes(const glm::quat& Orientation) const;
     glm::dvec3 ThrustCoefficients(const glm::vec3& Input, const glm::quat& Orientation) const;
     bool UsesSpacelikeView() const { return (BridgeActive && BridgeElapsed >= 0.5 ? -CausalSign : CausalSign) == 1; }
@@ -102,7 +107,6 @@ public:
     double BridgeElapsed = 0.0;
     static constexpr double BridgeDuration = 1.0; // 现实秒，与固有时和时间倍率无关。
     double BridgeBand = 0.01;
-    double TimeOrientation = 1.0;
     double GlobalTimeOrientation = 1.0; // 全局未来相对类时轴（类时 U／类空 E_z）的符号。
 
     int AdvanceNavigation(const glm::dvec4& Start, const glm::dvec4& End, double A, double Q2, bool Static);
@@ -138,11 +142,11 @@ private:
     } Axial;
     bool IntegrateGauss(double dtau, double a, double Q, bool UseAxial);
     bool StepMidpoint(double dtau, double a, double Q);
-    glm::dvec4 ReferenceDirection(const double Down[4][4], const double Up[4][4]) const;
     std::uint64_t _TraceSerial = 0;
     void NotifyTraceReset(double a, double Q);
     glm::dmat4 BridgeEndBasis{1.0};
     double BridgeFraction() const;
+    double FrameTimeSign() const;
     void BuildSpacelikeFrame(double a, double Q);
     void FinishCausalBridge();
 };

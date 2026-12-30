@@ -204,9 +204,12 @@ void FApplication::Command(const std::string& command)
         {
             if (_bGeodesicMode)
             {
-                _Geodesic.Teleport(
-                    x, y, z, t, vx, vy, vz, _Settings.BlackHoleArgs.Spin * 0.5,
-                    std::sqrt(std::pow(_Settings.ElectricCharge, 2.0) + std::pow(_Settings.MagneticCharge, 2.0)) * 0.5);
+                // 与测地推进和静态速度读出使用同一局部度规。
+                auto Single = SingleCameraFrame();
+                double A = Single ? Single->A : _Settings.BlackHoleArgs.Spin * 0.5;
+                double Q = Single ? std::sqrt(std::abs(Single->Q2))
+                                  : std::hypot(_Settings.ElectricCharge, _Settings.MagneticCharge) * 0.5;
+                _Geodesic.Teleport(x, y, z, t, vx, vy, vz, A, Q);
             }
         }
     }
@@ -367,6 +370,8 @@ void FApplication::Terminate()
         _UIRenderer.reset();
     }
     Runtime::Asset::FAssetManager::GetInstance()->ClearAssets();
+    // Release scene resources before asking the driver for a full cache copy.
+    Grt::FPipelineManager::GetInstance()->SaveCache();
     _VulkanContext->WaitIdle();
     glfwDestroyWindow(_Window);
     glfwTerminate();

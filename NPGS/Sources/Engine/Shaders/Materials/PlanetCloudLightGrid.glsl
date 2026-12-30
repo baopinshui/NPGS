@@ -1,10 +1,17 @@
 #ifndef NPGS_PLANET_CLOUD_LIGHT_GRID
 #define NPGS_PLANET_CLOUD_LIGHT_GRID
 #include "WorldMaterialScratch.glsl"
+#include "PlanetLightLayout.h"
 
-const uint CloudLightGridNodes=48u;
-const uint CloudLightGridStride=1u+6u*CloudLightGridNodes;
-uvec2 PlanetCloudLightGridSize() { return (uvec2(Scene.Resolution)+15u)/16u; }
+uvec2 PlanetCloudLightGridSize()
+{
+    return (uvec2(Scene.Resolution) + (CloudLightGridStep - 1u)) / CloudLightGridStep;
+}
+
+float PlanetCloudLightGridAngularWidth()
+{
+    return (2.0*float(CloudLightGridStep))*tan(0.5*Scene.FovRadians)/Scene.Resolution.y;
+}
 
 uint PlanetCloudLightGridAddress(uvec2 pixel)
 {
@@ -20,7 +27,7 @@ float PlanetCloudLightGridDistance(vec4 span,float fraction)
 
 bool PlanetCloudGridDirectionResolved(uint index,uint layers,vec3 outgoing)
 {
-    float angularCell=32.0*tan(0.5*Scene.FovRadians)/Scene.Resolution.y;
+    float angularCell=PlanetCloudLightGridAngularWidth();
     uint base=PlanetAnalyticBase(index);
     uint count=floatBitsToUint(PlanetLightValues[base].x);
     for(uint source=0u;source<count;++source)

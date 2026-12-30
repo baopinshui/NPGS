@@ -28,7 +28,7 @@ PlanetCloudLayer PlanetAerosolOptics(PlanetCloudLayer cloud,float temperature,ve
 PlanetCloudLayer PlanetLocalCloudOptics(uint index,uint layer,vec3 radial)
 {
     PlanetCloudLayer cloud=PlanetClouds[4u*index+layer];
-    if(PlanetHasWaterCloudPair || cloud.State.w!=1u) return cloud;
+    if(!PlanetMayHaveGiantClouds || PlanetHasWaterCloudPair || cloud.State.w!=1u) return cloud;
     vec4 weather=PlanetReadWeather(index,layer,PlanetCloudBodyRadial(index,radial));
     return PlanetAerosolOptics(cloud,Planets[index].Surface.Thermal.x,weather);
 }
@@ -41,7 +41,7 @@ vec3 PlanetCloudFirstMoment(PlanetCloudLayer cloud)
 
 vec3 PlanetCloudThermalSource(uint index,PlanetCloudLayer cloud,float altitude)
 {
-    if(PlanetHasWaterCloudPair || cloud.State.w!=1u) return vec3(0.0);
+    if(!PlanetMayHaveGiantClouds || PlanetHasWaterCloudPair || cloud.State.w!=1u) return vec3(0.0);
     PlanetData planet=Planets[index].Surface;
     float temperature=planet.Thermal.x;
     // Temperature is attached to the reference pressure, not the apparent

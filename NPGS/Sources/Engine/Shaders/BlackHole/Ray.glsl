@@ -97,6 +97,7 @@ const int BH_EXHAUSTED = -1;
 const int BH_INVALID_NULL = -2;
 const int BH_FAILED = -4;
 const int BH_UNSUPPORTED = -5;
+const int BH_TIME_REVERSED = -6; // 双洞正常区的时间方向与入口相反。
 
 // 三种传播共用必要出口信息；不包含相机、天空采样或球外搜索缓存。
 struct BlackHoleResult

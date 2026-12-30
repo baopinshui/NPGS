@@ -114,7 +114,7 @@ std::array<FKerrTerm, 2 * MaximumResidentDomains> Motion(const FWorldSceneCpu& P
             Term.Mass = Member == 1 ? State.M1 : State.M2;
             double Charge = Member == 1 ? State.Q1 : State.Q2;
             Term.ChargeSquared = Charge * Charge;
-            Term.FadeScale = 1.0 + State.alpha;
+            Term.FadeScale = State.InteractionMass[Member - 1] / Term.Mass;
             Term.Domain = Index + 1;
             Term.Dynamic = true;
             Term.Ready = Binary.HistoryReady;

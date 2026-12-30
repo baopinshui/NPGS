@@ -3,15 +3,24 @@ int BinaryStepCount; // 仅供独立演示诊断；不进入跨域光线缓存�
 bool BinaryCaptured(BinaryGeometry geometry)
 {
     Kinematics motion = geometry.Motion;
-    float scale = 1.0 + motion.alpha;
-    float firstMass = scale * motion.M1;
-    float secondMass = scale * motion.M2;
+    float firstMass = motion.InteractionMass.x;
+    float secondMass = motion.InteractionMass.y;
     float firstDiscriminant = firstMass * firstMass - geometry.First.a2 - motion.Q1 * motion.Q1;
     float secondDiscriminant = secondMass * secondMass - geometry.Second.a2 - motion.Q2 * motion.Q2;
     float firstRadius = firstMass + sqrt(max(0.0, firstDiscriminant));
     float secondRadius = secondMass + sqrt(max(0.0, secondDiscriminant));
     return (motion.M1 > 0.0 && firstDiscriminant >= 0.0 && geometry.First.r < firstRadius)
         || (motion.M2 > 0.0 && secondDiscriminant >= 0.0 && geometry.Second.r < secondRadius);
+}
+
+// 用 k^t 区分光锥两支要求 D = -det(g^μν) > 0 且 g^tt < 0。带电时 f 可以为负。
+bool BinaryTimeSliceValid(BinaryGeometry geometry)
+{
+    float t1 = geometry.First.NullVector.w;
+    float t2 = geometry.Second.NullVector.w;
+    float inverseTT = -1.0 - geometry.First.f * t1 * t1 - geometry.Second.f * t2 * t2;
+    float determinant = GetBinaryMetricFactors(geometry).Determinant;
+    return inverseTT < 0.0 && determinant > 0.0;
 }
 
 // 同一惯性图内的双洞光线与平直段缓存；协变/逆变分量不混用。
@@ -45,6 +54,8 @@ void TraceBinaryBlackHole(inout BinaryRayState ray, bool covariantInput, int max
     }
     state.P = covariantInput ? ray.Covector : LowerIndexBinary(ray.Momentum, geometry);
     RayState derivative = GetDerivatives(state.P, geometry);
+    // 入口无法定向时，不预设光线属于哪一支。
+    float entrySign = BinaryTimeSliceValid(geometry) ? sign(derivative.X.w) : 0.0;
     float nextStep = InitialStep(derivative, geometry);
     float tolerance = StepTolerance();
     BlackHoleBoundary previousBoundary = BinaryBoundary(state.X, geometry.Motion);
@@ -63,6 +74,14 @@ void TraceBinaryBlackHole(inout BinaryRayState ray, bool covariantInput, int max
             ray.End = BH_CAPTURED;
             break;
         }
+
+        // 允许异常区内折返。仅切向量反向时复核当前号差。
+        if (entrySign * derivative.X.w < 0.0 && BinaryTimeSliceValid(geometry))
+        {
+            ray.End = BH_TIME_REVERSED;
+            break;
+        }
+
         vec4 previousEvent = state.X;
         vec4 previousCovector = state.P;
 #ifdef NPGS_WORLD_RAY
@@ -86,11 +105,17 @@ void TraceBinaryBlackHole(inout BinaryRayState ray, bool covariantInput, int max
         {
             // 平直外壳中按两端已有运动学插值球心/半径，一次解析求出离开根。
             float fraction = BlackHoleBoundaryFraction(previousBoundary, boundary);
+            vec4 exitCovector = mix(previousCovector, state.P, fraction);
+            localMomentum = ray.FlatValid ? ray.FlatMomentum : LocalFlatMomentum(exitCovector, geometry);
+            // 一步跨入平直外壳时，交点动量不会再经过循环入口。
+            if (entrySign * localMomentum.w < 0.0)
+            {
+                ray.End = BH_TIME_REVERSED;
+                break;
+            }
             exitPreviousEvent = previousEvent;
             exitFraction = fraction;
             exitClearance = clearance;
-            state.P = mix(previousCovector, state.P, fraction);
-            localMomentum = ray.FlatValid ? ray.FlatMomentum : LocalFlatMomentum(state.P, geometry);
             state.P = FlatLower(localMomentum);
 #ifdef NPGS_WORLD_RAY
             WorldAccumulateTurn(previousDirection, localMomentum.xyz);

@@ -16,6 +16,65 @@ layout(early_fragment_tests) in;
 #define NPGS_CATALOG_RASTER_BACKGROUND
 #include "WorldScene_background.glsl"
 #include "WorldSky_unresolved.glsl"
+#include "Common/WorldOrbitDepth.glsl"
+
+// Orbit guides use straight screen projection. The single-hole adapters
+// retain the incident ray on capture, not a hit event. Never use that entry
+// point as depth, even when the solver reports a non-escaping trajectory.
+void WorldCompactOrbitDepth(WorldRay ray)
+{
+    if (ray.UniverseOffset != 0 || ray.SpaceSide != 1 || Scene.Debug != 0) return;
+    if (ray.Status != BH_CAPTURED && ray.Status != BH_OPAQUE) return;
+    if (any(notEqual(ray.Transmittance, vec3(0.0)))) return;
+    if (!WorldNeedsOrbitDepth()) return;
+    if (!TransportStationary)
+    {
+        // BinaryCaptured terminates on the actual state written by the integrator.
+        if (ray.Status == BH_CAPTURED)
+            WorldStoreOrbitDepth(WorldDepthEncode(length(WorldCameraRelativeEvent(ray.Event, ray.EventLow).xyz)));
+        return;
+    }
+
+    vec3 centerLow;
+    Kinematics motion = ReadWorldKinematics(ray.Event, ray.EventLow, centerLow);
+    bool first = motion.M1 > 0.0;
+    float mass = first ? motion.M1 : motion.M2;
+    if (!(mass > 0.0)) return;
+    vec3 spin = (first ? motion.a1_up : motion.a2_up) / mass;
+    float a2 = dot(spin, spin);
+    float discriminant = (1.0 - a2) - WorldSingleChargeSquared(motion) / mass / mass;
+    float polar;
+    if (ray.Status == BH_CAPTURED)
+    {
+        if (!(discriminant >= 0.0)) return;
+        polar = 1.0 + sqrt(discriminant);
+    }
+    else
+    {
+        // An opaque disk/debug result alone does not imply a stellar surface.
+        SetWorldMaterial(TransportDomain);
+        polar = 2.0 * CurrentDenseSurface.Radius;
+        if (!(polar > 0.0) || (discriminant >= 0.0 && polar <= 1.0 + sqrt(discriminant))) return;
+    }
+
+    // Constant Kerr r is an oblate spheroid in the comoving chart. Rationalize
+    // its axis scale so that the zero-spin limit needs no axis normalization.
+    float equator = sqrt(polar * polar + a2);
+    vec4 shape = vec4(spin, 1.0 / (polar * (equator + polar)));
+    vec3 center = first ? motion.X1_up : motion.X2_up;
+    vec3 velocity = first ? motion.V1_up : motion.V2_up;
+    vec4 relative = WorldDifference(ray.Event, ray.EventLow,
+        vec4(center, ray.Event.w), vec4(centerLow, ray.EventLow.w));
+    float speed = length(ray.Momentum.xyz);
+    if (!(speed > 0.0)) return;
+    vec4 tangent = -ray.Momentum / speed;
+    vec3 roots = SpheroidInterval(WorldBoost(relative, velocity).xyz,
+        WorldBoost(tangent, velocity).xyz, mass * equator, shape);
+    if (roots.z == 0.0 || !(roots.x >= 0.0)) return;
+    vec4 hit, low;
+    WorldLineEvent(ray.Event, ray.EventLow, tangent, roots.x, hit, low);
+    WorldStoreOrbitDepth(WorldDepthEncode(length(WorldCameraRelativeEvent(hit, low).xyz)));
+}
 #endif
 
 #if NPGS_WORLD_PASS == 0 || NPGS_WORLD_PASS == 5
@@ -745,6 +804,7 @@ void main()
         discard;
     }
     WorldCatalogSurfaceHit surface;
+    if (departed != 0) WorldCompactOrbitDepth(ray);
     bool pointSky = WorldSkyUnresolved(ray, surface);
     float contentLow = 0.0, contentEnd = 0.0;
     if (pointSky && ray.UniverseOffset == 0 && WorldSurfaceCount() > 0)

@@ -24,12 +24,18 @@ PLANET_LIGHT_CONSTANT PlanetWeatherFaceSize = PlanetWeatherSize + 2u;
 // Giant decks share one circulation field. Four existing depth slices store
 // its four spatial quadrants instead of four duplicate material layers.
 PLANET_LIGHT_CONSTANT PlanetGiantWeatherSize = 2u * (PlanetWeatherSize - 1u) + 1u;
+PLANET_LIGHT_CONSTANT PlanetFiberStep = 10u;
+PLANET_LIGHT_CONSTANT PlanetFiberSize = 1u + (PlanetGiantWeatherSize-1u)/PlanetFiberStep;
+PLANET_LIGHT_CONSTANT PlanetWeatherRows = 2u*PlanetWeatherFaceSize + (PlanetFiberSize+7u)/8u;
 // Each update removes at most K old groups and inserts at most K new groups.
 PLANET_LIGHT_CONSTANT PlanetSkyChangeStride = 4u + 32u * PlanetAnalyticCapacity;
 PLANET_LIGHT_CONSTANT PlanetIncidentFields = 10u;
 PLANET_LIGHT_CONSTANT PlanetCloudHeightNodes = 37u;
 PLANET_LIGHT_CONSTANT PlanetGasHeightNodes = 17u;
 PLANET_LIGHT_CONSTANT PlanetCloudFluxNodes = PlanetCloudHeightNodes + PlanetGasHeightNodes;
+PLANET_LIGHT_CONSTANT CloudLightGridStep = 16u;
+PLANET_LIGHT_CONSTANT CloudLightGridNodes = 48u;
+PLANET_LIGHT_CONSTANT CloudLightGridStride = 1u + 6u * CloudLightGridNodes;
 PLANET_LIGHT_CONSTANT PlanetLightLongitude = 16u;
 PLANET_LIGHT_CONSTANT PlanetLightLatitude = 9u;
 PLANET_LIGHT_CONSTANT PlanetLightAltitude = 9u;

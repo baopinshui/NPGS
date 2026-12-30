@@ -241,6 +241,7 @@ vec3 PlanetBlendedIncident(uint slot,vec3 localCoordinate,vec3 globalCoordinate,
 }
 #include "PlanetGasFieldCharts.glsl"
 bool PlanetReadIncidentFieldMoments(uint planetIndex, vec3 radial, float altitude, bool direct, bool readFirst,
+    bool onlyIrradiance,
     out PlanetIncidentMoments moments, out vec3 irradiance, out PlanetFirstMoment firstMoment)
 {
     PlanetData planet = Planets[planetIndex].Surface;
@@ -292,6 +293,13 @@ bool PlanetReadIncidentFieldMoments(uint planetIndex, vec3 radial, float altitud
         float angle=atan(length(cross(region.xyz,radial)),dot(region.xyz,radial));
         float globalWeight=region.w<3.14159265359
             ? smoothstep(0.85*region.w,region.w,angle) : 0.0;
+        // Ground shading needs only the hemispherical irradiance. The
+        // other six fields contract the Rayleigh tensor of a viewing ray.
+        if(onlyIrradiance)
+        {
+            irradiance=PlanetBlendedIncident(slot,coordinate,globalCoordinate,globalWeight,6u);
+            return true;
+        }
         [[dont_unroll]] for (uint field = 0u; field < fields; ++field)
         {
             vec3 value = PlanetBlendedIncident(slot,coordinate,globalCoordinate,globalWeight,field);
@@ -338,6 +346,13 @@ bool PlanetReadIncidentFieldMoments(uint planetIndex, vec3 radial, float altitud
     if (!PlanetHasIncidentVolume(planet)) irradiance = groundEnvelope;
     return true;
 }
+bool PlanetReadIncidentFieldMoments(uint planetIndex, vec3 radial, float altitude, bool direct, bool readFirst,
+    out PlanetIncidentMoments moments, out vec3 irradiance, out PlanetFirstMoment firstMoment)
+{
+    return PlanetReadIncidentFieldMoments(planetIndex,radial,altitude,direct,readFirst,false,
+        moments,irradiance,firstMoment);
+}
+
 void PlanetIncidentFieldMoments(uint planetIndex, vec3 radial, float altitude, bool direct, bool readFirst,
     out PlanetIncidentMoments moments, out vec3 irradiance, out PlanetFirstMoment firstMoment)
 {

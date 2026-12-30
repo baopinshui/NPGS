@@ -96,6 +96,7 @@ private:
     void InitializeBlackHoleParameters(float Rs);
     void CaptureScreenshots();
     void RenderDebugUI();
+    void DrawTimeDirectionHint() const;
     struct FSingleCameraFrame
     {
         World::FInertialTransform Chart;

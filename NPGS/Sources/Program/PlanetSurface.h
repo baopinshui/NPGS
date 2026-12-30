@@ -322,10 +322,10 @@ inline FPlanetGpu MakePlanetSurface(const FPlanetPhysical& Physical, double Mass
 
     auto Melting = PlanetCondensateMelting(Species, Result.Thermal.w);
     double Boiling = PlanetBoilingTemperature(Species, Result.Thermal.w);
-    double Temperate = 0.0;
-    if (Melting.Valid && Species == EPlanetCondensate::Water && WaterDepth > 0.0)
-        for (double T : Profile)
-            if (T > Melting.Temperature && T < Boiling) Temperate += 1.0 / Profile.size();
+    FPlanetSeaFractions Sea;
+    if (WaterDepth > 0.0 && Melting.Valid)
+        Sea = PlanetClimateSeaFractions(Profile, float(Melting.Temperature), float(Boiling));
+    double Temperate = Species == EPlanetCondensate::Water ? Sea.Liquid : 0.0;
 
     // 冷却时间随体积/面积变化。局地地质活动、侵蚀和生物量响应只作形态先验。
     double Age = AgeYears * 1e-9;
@@ -396,16 +396,11 @@ inline FPlanetGpu MakePlanetSurface(const FPlanetPhysical& Physical, double Mass
         : Temperature < Boiling ? 1.0f : 2.0f;
     Result.Chemistry.w = float(Physical.Climate.SurfaceCondensate);
     Result.Climate = MakePlanetSurfaceClimate(Physical.Climate, Physical.Weather, Result, Profile, Substellar);
-    Result.Ocean.y = float(Result.Terrain.w * PlanetClimateLiquidFraction(Result.Climate, Result.Terrain.z,
-        Result.Thermal.w, Result.Rayleigh.w, Species));
+    Result.Ocean.y = float(Result.Terrain.w * Sea.Liquid);
     Result.MeanSurface = glm::vec4(glm::vec3(Result.Ground), 0.0f);
     if (Result.Terrain.w > 0.0f)
     {
-        float Ice = 0.0f;
-        if (Melting.Valid)
-            for (double T : Profile)
-                if (T < Melting.Temperature) Ice += 1.0f / Profile.size();
-        Ice = std::min(Ice * Result.Terrain.w, Result.Terrain.w - Result.Ocean.y);
+        float Ice = float(Result.Terrain.w * Sea.Ice);
         auto Bed = glm::vec3(Result.Ground);
         auto Liquid = PlanetLiquid::PlanetLiquidAlbedo(unsigned(Species), Result.Ocean.z,
             Result.Ocean.x / Result.Terrain.w, 0.0f, Bed, 0.0f, Result.Evolution.w);

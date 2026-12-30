@@ -414,8 +414,12 @@ spirv-cross-cpp.lib
     <ClInclude Include="Sources\Program\BlackbodyRadiance.h" />
     <ClInclude Include="Sources\Program\LensProfiles.h" />
     <ClInclude Include="Sources\Program\WorldScene.h" />
+    <ClInclude Include="Sources\Program\BinaryMotion.h" />
+    <ClInclude Include="Sources\Program\AlignedRemnant.h" />
+    <ClInclude Include="Sources\Program\TiltedRemnant.h" />
     <ClInclude Include="Sources\Program\ConicOrbit.h" />
     <ClInclude Include="Sources\Program\ConicWorldline.h" />
+    <ClInclude Include="Sources\Program\RingParameters.inl" />
     <ClInclude Include="Sources\Program\ConicSettings.h" />
     <ClInclude Include="Sources\Program\ConicExamples.h" />
     <ClInclude Include="Sources\Program\WorldCoordinates.h" />
@@ -509,6 +513,7 @@ spirv-cross-cpp.lib
     <None Include="Sources\Engine\Shaders\BlackHole\MaterialConfig.h" />
     <None Include="Sources\Engine\Shaders\BlackHole\Ray.glsl" />
     <None Include="Sources\Engine\Shaders\BlackHole\SingleDisplayResult.glsl" />
+    <None Include="Sources\Engine\Shaders\BlackHole\SingleChart.h" />
     <None Include="Sources\Engine\Shaders\BlackHole\SingleHamilton.glsl" />
     <None Include="Sources\Engine\Shaders\BlackHole\SingleMaterials.glsl" />
     <None Include="Sources\Engine\Shaders\BlackHole\SingleRadialFade.h" />
@@ -556,6 +561,10 @@ spirv-cross-cpp.lib
     <None Include="Sources\Engine\Shaders\Materials\StarSurface.glsl" />
     <None Include="Sources\Engine\Shaders\Materials\StarSurfaceData.glsl" />
     <None Include="Sources\Engine\Shaders\WorldStar.vert.glsl" />
+    <None Include="Sources\Engine\Shaders\Common\WorldOrbitDepth.glsl" />
+    <None Include="Sources\Engine\Shaders\Materials\PlanetCloudProjection.glsl" />
+    <None Include="Sources\Engine\Shaders\Materials\PlanetDeepShadow.glsl" />
+    <None Include="Sources\Engine\Shaders\Materials\PlanetGasDiffuse.glsl" />
     <None Include="Sources\Engine\Shaders\WorldGuides.vert.glsl" />
     <None Include="Sources\Engine\Shaders\WorldGuides.frag.glsl" />
     <None Include="Sources\Engine\Shaders\WorldStarDepth.frag.glsl" />
@@ -588,10 +597,14 @@ spirv-cross-cpp.lib
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <Import Project="RuntimeDependencies.targets" />
   <ItemGroup>
+    <None Include="Sources\Program\SciPy-NOTICE.txt" />
     <None Include="Sources\Engine\Shaders\WorldScene_separated.frag.glsl" />
     <None Include="Sources\Engine\Shaders\WorldScene_state.glsl" />
   </ItemGroup>
   <ImportGroup Label="ExtensionTargets">
     <Import Project="Tools\ShaderCompiler\ShaderBuild.targets" />
   </ImportGroup>
+  <Target Name="CopyConicIntegratorNotice" AfterTargets="Build">
+    <Copy SourceFiles="$(ProjectDir)Sources\Program\SciPy-NOTICE.txt" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" />
+  </Target>
 </Project>

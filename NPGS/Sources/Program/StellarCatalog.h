@@ -495,6 +495,7 @@ private:
     };
     std::unordered_map<std::uint32_t, FPlanetPhysical> _PlanetPhysical;
     std::unordered_map<std::uint32_t, std::uint32_t> _PlanetIndices;
+    static glm::vec3 GeneratePlanetSpinAxis(const FCatalogStar& Planet, const FKeplerOrbit& Orbit, bool Synchronous);
     void RefreshPlanet(const FCatalogStar& Star);
     static FPreparedPlanet PreparePlanet(const FCatalogStar& Star, const FPlanetPhysical* Physical,
         const FKeplerOrbit* StellarOrbit, bool DirectOrbit, FPlanetDropletTable& Droplets);

@@ -117,28 +117,36 @@ inline FPlanetClimateGpu MakePlanetSurfaceClimate(const FPlanetClimatePhysical& 
     return Result;
 }
 
-// 远景均匀面估计与调度只读同一气候剖面的液相面积；近景仍在真实交点判相。
-inline double PlanetClimateLiquidFraction(const FPlanetClimateGpu& Climate, double SeaLevel,
-    double Pressure, double ScaleHeight, EPlanetCondensate Species)
+// 与 GPU 的 64 个等面积温区一致。两端各有半格常值区，节点间按线性温度积分。
+// 同一段的冰和液体互斥，恰在相界上的整段按各半分配。
+struct FPlanetSeaFractions
 {
-    double P = Pressure > 0 ? Pressure*std::exp(-SeaLevel/ScaleHeight) : 0;
-    auto Melting = PlanetCondensateMelting(Species,P);
-    if (!Melting.Valid) return 0;
-    double Lower = Melting.Temperature, Upper = PlanetBoilingTemperature(Species,P);
-    if (!(Upper > Lower)) return 0;
-    auto Temperature = [&](unsigned I) {
-        double T=Climate.Temperature[I/4][I%4];
-        return T; // The climate profile already refers to the condensed sea surface.
+    double Ice = 0.0;
+    double Liquid = 0.0;
+};
+
+inline FPlanetSeaFractions PlanetClimateSeaFractions(const FPlanetClimateProfile& Profile,
+    float Melting, float Boiling)
+{
+    if (!(Melting > 0.0f)) return {};
+    auto Below = [](double T, double Low, double High) {
+        if (High == Low) return T == Low ? 0.5 : double(T > Low);
+        if (T <= Low) return 0.0;
+        if (T >= High) return 1.0;
+        return (T - Low) / (High - Low);
     };
-    double First=Temperature(0), Last=Temperature(63);
-    double Fraction=.5*double(First>Lower && First<Upper)+.5*double(Last>Lower && Last<Upper);
-    for (unsigned I=0; I<63; ++I)
-    {
-        double A=Temperature(I), B=Temperature(I+1);
-        double L=std::min(A,B), H=std::max(A,B);
-        Fraction += H>L ? std::max(0.0,std::min(H,Upper)-std::max(L,Lower))/(H-L)
-            : double(L>Lower && L<Upper);
-    }
-    return Fraction/64;
+    FPlanetSeaFractions Result;
+    auto Accumulate = [&](double A, double B, double Area) {
+        double Low = std::min(A, B), High = std::max(A, B);
+        double Frozen = Below(Melting, Low, High);
+        Result.Ice += Area * Frozen;
+        if (Boiling > Melting) Result.Liquid += Area * (Below(Boiling, Low, High) - Frozen);
+    };
+    double Area = 1.0 / Profile.size();
+    Accumulate(float(Profile.front()), float(Profile.front()), 0.5 * Area);
+    for (std::size_t I = 1; I < Profile.size(); ++I)
+        Accumulate(float(Profile[I - 1]), float(Profile[I]), Area);
+    Accumulate(float(Profile.back()), float(Profile.back()), 0.5 * Area);
+    return Result;
 }
 }

@@ -4,6 +4,7 @@
 #include "PlanetRingGeometry.h"
 
 #include "PlanetCloudWeather.glsl"
+#include "PlanetCloudNoise.glsl"
 layout(set=0,binding=66) uniform sampler3D PlanetCloudShapeTexture;
 layout(set=0,binding=70) uniform sampler3D PlanetCloudOctaveTexture;
 layout(set=0,binding=72) uniform sampler3D PlanetCloudBillowTexture;
@@ -226,36 +227,95 @@ vec4 PlanetLiquidBillow(vec3 point)
     return textureLod(PlanetCloudBillowTexture,point,0.0);
 }
 
-bool PlanetLiquidDetailSaturated(vec4 partial,vec4 base,float scale,
-    float transition,float footprint,float amplitude,uint remaining)
+// Rotate the cloud shell off the texture axes. Bend the *column* once
+// so its base, cap and rising parcels share the same horizontal motion.
+// The fine erosion frame is independent of the parent lattice.
+const mat3 PlanetPlumeFrame=mat3(
+     0.4773102, 0.8563539,-0.1970608,
+    -0.4183020, 0.4186426, 0.8060781,
+     0.7727861,-0.3023184, 0.5580369);
+const mat3 PlanetErosionFrame=mat3(
+    -0.1726079, 0.7879925, 0.5909944,
+    -0.7879925, 0.2495310,-0.5628518,
+    -0.5909944,-0.5628518, 0.5778612);
+
+// In cell units the varying part of the deformation has norm at most
+// 0.56*0.713 + 0.57*0.295 < 0.57. Thus no folds. Two independent
+// oblique phase gradients keep even long lattice shifts out of phase.
+const mat3 PlanetCloudLargeBend=mat3(
+     0.12898132, 0.44076337, 0.48739181,
+    -0.32872046,-0.27441074, 0.46627049,
+     0.39119775,-0.37590876, 0.23110616);
+const mat3 PlanetCloudSlowBend=mat3(
+     0.10033855,-0.19653945, 0.10606751,
+     0.13031590, 0.14444487, 0.15476612,
+    -0.13534749,-0.00662753, 0.22764475);
+
+vec3 PlanetBendPlume(vec3 p,vec3 shift,out mat2x3 derivative)
 {
-    // ShapeCell is 1-Lipschitz. The 0.7*4 + 0.3*8 base field has
-    // component derivatives <=5.2; 9.1 bounds the stored gradient norm,
-    // including half-float differences and grouped-cache rounding.
-    vec4 field=base+1.25*vec4(partial.x,partial.yzw/scale);
-    float gradient=length(field.yzw)+1.25*2.275*float(remaining)/scale;
-    float tail=2.5*amplitude;
-    return field.x+0.520*tail+gradient*footprint<0.0
-        || field.x-0.481*tail-gradient*(transition+footprint)>0.0;
+    vec3 a=PlanetCloudLargeBend*p+6.2831853*shift;
+    vec3 b=PlanetCloudSlowBend*p+6.2831853*shift.zxy;
+    derivative=mat2x3(0.56*cos(a),0.57*cos(b));
+    return p+0.56*sin(a)+0.57*sin(b);
+}
+
+vec3 PlanetBendGradient(vec3 g,mat2x3 derivative)
+{
+    return transpose(PlanetCloudLargeBend)*(g*derivative[0])
+        +transpose(PlanetCloudSlowBend)*(g*derivative[1]);
+}
+
+// Pull back the variation of the bend, which depends on direction but
+// not height. A radial displacement moves through the same column.
+vec3 PlanetPlumeGradient(vec3 g,mat2x3 derivative,vec3 up,float ratio)
+{
+    vec3 bend=PlanetBendGradient(g,derivative);
+    return transpose(PlanetPlumeFrame)*(g+ratio*(bend-up*dot(up,bend)));
+}
+
+bool PlanetLiquidDetailSaturated(vec4 partial,vec4 base,float scale,
+    float transition,float footprint,float remainder,float remaining)
+{
+    // Each central difference has magnitude <= L = .7*4+.3*8. For a
+    // pair, cross the (+i,-j) and (+j,-i) endpoints (choosing signs):
+    // |di|+|dj| <= sqrt(2)*L. Thus the vector norm is <= sqrt(1.5)*L.
+    // Allow 6.5 including half-float differencing and group rounding.
+    // The current and omitted detail gradients are in texture space.
+    // The bend's operator norm is at most 1.57. Rotations preserve length.
+    float field=base.x+1.25*partial.x;
+    float gradient=length(base.yzw)+1.25*1.57*(length(partial.yzw)+1.625*remaining)/scale;
+    // The finite positive series is twice (current amplitude minus the
+    // amplitude of the first omitted band). The last fade is bounded by one.
+    float tail=2.5*remainder;
+    return field+0.520*tail+gradient*footprint<0.0
+        || field-0.481*tail-gradient*(transition+footprint)>0.0;
 }
 
 vec4 PlanetLiquidBillowFractal(vec3 position,float footprint,vec4 base,
-    float scale,float transition)
+    float scale,float transition,uint octaves,float fade,vec4 first,bool prefetched)
 {
     vec4 result=vec4(0.0);
-    float frequency=0.5,amplitude=0.5;
-    vec3 q=frequency*position;
+    float amplitude=0.5;
+    vec3 q=0.5*position;
     const vec3 shift=vec3(0.173,0.317,0.593);
     uint octave=0u;
+    // Each fade covers exactly one octave. Only the last individual
+    // weight can be fractional. The grouped transition is the same
+    // fade as the individual band immediately following that group.
+    float omitted=uintBitsToFloat((126u-octaves)<<23u)*(1.0+fade);
     // Complete groups are sampled once. The partially resolved terminal
     // bands retain their individual weights; no high frequency is restored.
     for(uint group=0u;group<2u;++group)
     {
-        if(PlanetLiquidDetailSaturated(result,base,scale,transition,
-            footprint*scale,amplitude,8u-octave)) return result;
-        float cachedWeight=1.0-smoothstep(0.125,0.25,32.0*footprint*frequency);
+        uint left=octaves-octave;
+        if(left<4u) break;
+        float cachedWeight=left==4u ? 1.0-fade : 1.0;
         if(cachedWeight==0.0) break;
-        vec4 field=textureLod(PlanetCloudBillowOctaveTexture,q,0.0);
+        // A rejected group enters the individual bands at this same octave.
+        // Test the gradient bound only once, and only for a contributing band.
+        if(PlanetLiquidDetailSaturated(result,base,scale,transition,
+            footprint*scale,amplitude-omitted,float(left)-fade)) return result;
+        vec4 field=group==0u && prefetched ? first : textureLod(PlanetCloudBillowOctaveTexture,q,0.0);
         if(cachedWeight<1.0)
         {
             vec3 coordinate=q;
@@ -277,51 +337,42 @@ vec4 PlanetLiquidBillowFractal(vec3 position,float footprint,vec4 base,
             field=mix(direct,field,cachedWeight);
         }
         result.x+=amplitude*field.x;
-        result.yzw+=amplitude*frequency*field.yzw;
+        result.yzw+=0.25*field.yzw;
         q=fract(8.0*q+8.0*shift.zxy+4.0*shift.yzx+2.0*shift);
-        frequency*=8.0;
         amplitude*=0.125;
         octave+=3u;
     }
-    for(;octave<8u;++octave)
+    // At cache rejection the fourth individual band already has zero
+    // weight. Each cache group has three bands and restores axis order.
+    for(uint band=0u;octave<octaves;++band,++octave)
     {
-        if(PlanetLiquidDetailSaturated(result,base,scale,transition,
-            footprint*scale,amplitude,8u-octave)) return result;
-        float weight=1.0-smoothstep(0.25,0.5,8.0*footprint*frequency);
+        uint left=octaves-octave;
+        float weight=left==1u ? 1.0-fade : 1.0;
         if(weight==0.0) break;
+        if(PlanetLiquidDetailSaturated(result,base,scale,transition,
+            footprint*scale,amplitude-omitted,float(left)-fade)) return result;
         vec4 field=PlanetLiquidBillow(q);
         vec3 gradient=field.yzw;
-        if(octave%3u==1u) gradient=gradient.zxy;
-        if(octave%3u==2u) gradient=gradient.yzx;
+        if(band==1u) gradient=gradient.zxy;
+        if(band==2u) gradient=gradient.yzx;
         result.x+=amplitude*weight*(field.x-0.480369);
-        result.yzw+=amplitude*weight*frequency*gradient;
+        result.yzw+=(0.25*weight)*gradient;
         q=fract(2.0*q.yzx+2.0*shift);
-        frequency*=2.0;
         amplitude*=0.5;
     }
     return result;
 }
 
 vec4 PlanetLiquidModelField(PlanetData planet,PlanetCloudLayer layer,vec3 body,
-    vec4 weather,float height,float footprintMeters,uint seed)
+    vec4 weather,float height,float footprintMeters,uint seed,bool shadeBoundary)
 {
     float thickness=layer.Shape.y-layer.Shape.x;
     float span=(weather.w-weather.z)*thickness;
     float scale=max(0.65*thickness,0.002*layer.Shape.w);
-    vec3 shift=vec3(uvec3(seed,seed>>8u,seed>>16u)&uvec3(255u))/256.0;
-    vec3 projected=body*(planet.Shape.x/scale);
-    float altitude=(weather.z+height*(weather.w-weather.z))*thickness;
-    vec3 position=projected+body*(altitude/scale);
-    vec4 column=PlanetLiquidBillow(0.25*projected+shift);
-    column.yzw=0.25/scale*(column.yzw-body*dot(body,column.yzw));
-    vec4 shape=PlanetLiquidBillow(0.25*position+shift);
-    shape.yzw*=0.25/scale;
+    float convection=weather.y;
     float blend=smoothstep(0.03,0.18,height);
     float blendX=clamp((height-0.03)/0.15,0.0,1.0);
     float blendSlope=6.0*blendX*(1.0-blendX)/(0.15*span);
-    vec4 volume=mix(column,shape,blend);
-    volume.yzw+=(shape.x-column.x)*blendSlope*body;
-    float convection=weather.y;
     float stable=1.0-smoothstep(0.08,0.30,convection);
     float storm=smoothstep(0.68,0.94,convection);
     float threshold=mix(0.70,0.25,weather.x);
@@ -334,32 +385,100 @@ vec4 PlanetLiquidModelField(PlanetData planet,PlanetCloudLayer layer,vec3 body,
     float capSlope=0.24*capHeight/(top*top*denominator*denominator);
     float cap=0.12*capHeight*capHeight/(top*top*denominator)
         +(height-capHeight)*capSlope;
-    capSlope/=span;
-    vec4 core=volume-vec4(threshold+cap,capSlope*body);
-    vec4 sheet=0.20*column+0.10*shape;
-    sheet.x+=0.45*(weather.x-0.45)-0.30*0.48-0.8*max(0.0,height-0.20);
-    if(height>0.20) sheet.yzw-=0.8/span*body;
-    core=mix(core,sheet,stable);
+    // Change of h²/(1-h²) over the inner half of the footprint.
+    // Its tangent at the cap would converge to a false surface outside
+    // the plume. Retain the point value and its existing continuation.
+    float halfSpan=0.5*footprintMeters/span;
+    float inside=clamp(height-halfSpan,0.0,capHeight);
+    capSlope=0.12*(capHeight+inside)/(top*top*denominator*(1.0-inside*inside)*span);
+    float sheetBias=0.45*(weather.x-0.45)-0.30*0.48-0.8*max(0.0,height-0.20);
+    float anvilBias=0.0,domeBias=0.0,domeSlope=0.0;
     if(storm>0.0)
     {
-        vec4 anvil=column;
-        anvil.x+=-threshold+0.05-5.0*abs(height-0.70);
-        anvil.yzw-=5.0*sign(height-0.70)/span*body;
+        anvilBias=-threshold+0.05-5.0*abs(height-0.70);
         float summit=capHeight-0.72;
-        float domeSlope=7.0*(summit*denominator+capHeight*summit*summit)
+        domeSlope=7.0*(summit*denominator+capHeight*summit*summit)
             /(denominator*denominator);
-        vec4 dome=column;
-        dome.x+=-threshold-0.10-3.5*summit*summit/denominator
+        domeBias=-threshold-0.10-3.5*summit*summit/denominator
             -(height-capHeight)*domeSlope;
-        dome.yzw-=domeSlope/span*body;
-        vec4 upper=anvil.x>dome.x ? anvil : dome;
-        upper*=storm;
-        upper.x-=1.0-storm;
-        if(upper.x>core.x) core=upper;
     }
-    vec4 detail=PlanetLiquidBillowFractal(position+shift,footprintMeters/scale,
-        core,scale,layer.Dynamics.y);
-    detail.yzw/=scale;
+    float footprint=footprintMeters/scale;
+    uint octaves=uint(clamp(124-int(floatBitsToUint(footprint)>>23u),0,8));
+    float fade=smoothstep(0.25,0.5,footprint*uintBitsToFloat((128u+octaves)<<23u));
+    // Column and volume are convex interpolations of values in [0,1].
+    // Bound the vertical terms separately, including the anvil switch.
+    // F + footprint*|grad F| < 0 implies zero filtered density.
+    float upper=mix(1.0-(threshold+cap),0.30+sheetBias,stable);
+    float slopeBound=mix(blendSlope+capSlope,0.8/span,stable);
+    if(storm>0.0)
+    {
+        upper=max(upper,(1.0+max(anvilBias,domeBias))*storm-(1.0-storm));
+        slopeBound=max(slopeBound,max(5.0,abs(domeSlope))/span*storm);
+    }
+    float weight=1.0-uintBitsToFloat((127u-octaves)<<23u)*(1.0+fade);
+    float margin=footprintMeters*slopeBound+footprint*(1.57*1.625)
+        *(1.0+1.25*(float(octaves)-fade))+0.0001;
+    bool resolved=PlanetHasWaterCloudPair && planet.Shape.w>0.0 && footprint<=0.0078125;
+    if(resolved && upper+0.651*weight+margin<0.0) return vec4(0.0);
+
+    vec3 shift=vec3(uvec3(seed,seed>>8u,seed>>16u)&uvec3(255u))/256.0;
+    vec3 up=PlanetPlumeFrame*body;
+    mat2x3 derivative;
+    vec3 projected=PlanetBendPlume(up*(planet.Shape.x/scale),shift,derivative);
+    float altitude=(weather.z+height*(weather.w-weather.z))*thickness;
+    float ratio=planet.Shape.x/(planet.Shape.x+altitude);
+    vec3 position=projected+up*(altitude/scale);
+    vec3 erosion=PlanetErosionFrame*position+shift;
+    vec4 first=vec4(0.0);
+    if(resolved)
+    {
+        // The first grouped texture has unit weight throughout this range.
+        first=textureLod(PlanetCloudBillowOctaveTexture,0.5*erosion,0.0);
+        margin+=0.625*first.x+0.651*(weight-0.875);
+        if(upper+margin<0.0) return vec4(0.0);
+    }
+    vec4 column=vec4(0.0);
+    if(height<0.18 || convection<0.30 || convection>0.68)
+        column=PlanetLiquidBillow(0.25*projected+shift);
+    vec4 shape=PlanetLiquidBillow(0.25*position+shift);
+    float volume=mix(column.x,shape.x,blend);
+    float slope=(shape.x-column.x)*blendSlope;
+    float sheet=0.20*column.x+0.10*shape.x;
+    sheet+=sheetBias;
+    float potential=mix(volume-(threshold+cap),sheet,stable);
+    float ramp=halfSpan>0.0 ? clamp((height-0.20)/halfSpan,0.0,1.0) : float(height>0.20);
+    slope=mix(slope-capSlope,-(0.8/span)*ramp,stable);
+    vec2 weights=mix(vec2(1.0-blend,blend),vec2(0.20,0.10),stable);
+    if(storm>0.0)
+    {
+        float anvil=column.x+anvilBias;
+        float dome=column.x+domeBias;
+        float peak=max(anvil,dome)*storm-(1.0-storm);
+        if(peak>potential)
+        {
+            potential=peak;
+            slope=-(anvil>dome ? 5.0*sign(height-0.70) : domeSlope)/span*storm;
+            weights=vec2(storm,0.0);
+        }
+    }
+    if(resolved && potential+margin<0.0) return vec4(0.0);
+    // The bend is a linear map on gradients shared by column and
+    // volume. The direct column contribution also lies in the tangent
+    // plane, whereas the direct volume contribution is three-dimensional.
+    vec3 gc=weights.x*column.yzw;
+    vec3 gv=weights.y*shape.yzw;
+    vec3 bent=gc+PlanetBendGradient(gc+gv,derivative);
+    vec3 gradient=gv+ratio*(bent-up*dot(up,bent));
+    vec4 core=vec4(potential,(0.25/scale)*(transpose(PlanetPlumeFrame)*gradient)+slope*body);
+    // A saturated cell can still contribute a normal to the two-stream
+    // lighting of its boundary. Stop only past that support, or where the
+    // physical base is already the nearest face. Shadow rays need density only.
+    if(footprint>=0.125) return core;
+    float support=layer.Dynamics.y;
+    if(shadeBoundary) support=max(support,min(height*span,0.25*scale)-footprintMeters);
+    vec4 detail=PlanetLiquidBillowFractal(erosion,footprint,core,scale,support,octaves,fade,first,resolved);
+    vec3 high=transpose(PlanetErosionFrame)*detail.yzw;
+    detail.yzw=PlanetPlumeGradient(high,derivative,up,ratio)/scale;
     core+=1.25*detail;
     return core;
 }
@@ -371,16 +490,16 @@ float PlanetCloudNumberFraction(float distance,float transition,float footprint)
 }
 
 float PlanetLiquidCloudDensity(PlanetData planet,PlanetCloudLayer layer,vec3 body,
-    vec4 weather,float height,float footprintMeters,uint seed,out vec2 boundary)
+    vec4 weather,float height,float footprintMeters,uint seed,float columnScale,bool shadeBoundary,out vec2 boundary)
 {
     boundary=vec2(0.0);
     float thickness=layer.Shape.y-layer.Shape.x;
     float span=(weather.w-weather.z)*thickness;
     float scale=max(0.65*thickness,0.002*layer.Shape.w);
     float resolved=1.0-smoothstep(0.15,0.8,footprintMeters/scale);
-    float mean=resolved<1.0 ? PlanetLiquidMeanProfile(weather.x,weather.y,height) : 0.0;
+    float mean=resolved<1.0 ? columnScale*PlanetLiquidMeanProfile(weather.x,weather.y,height) : 0.0;
     if(resolved==0.0) return 2.0*mean/(weather.w-weather.z);
-    vec4 core=PlanetLiquidModelField(planet,layer,body,weather,height,footprintMeters,seed);
+    vec4 core=PlanetLiquidModelField(planet,layer,body,weather,height,footprintMeters,seed,shadeBoundary);
     float gradient=length(core.yzw);
     if(gradient>0.0)
     {
@@ -392,12 +511,21 @@ float PlanetLiquidCloudDensity(PlanetData planet,PlanetCloudLayer layer,vec3 bod
     }
     // Physical transition length and numerical footprint remain independent.
     float edgeMeters=layer.Dynamics.y;
-    float density=gradient>0.0
-        ? PlanetCloudNumberFraction(core.x/gradient,edgeMeters,footprintMeters)
-        : float(core.x>0.0);
-    density*=PlanetCloudNumberFraction(height*span,edgeMeters,footprintMeters);
+    // View footprints are transverse. Project the shorter radial extent
+    // onto the actual lobe normal, including the independently clipped base.
+    float density=float(core.x>0.0);
+    if(gradient>0.0)
+    {
+        float cosine=dot(core.yzw,body)/gradient;
+        float width=footprintMeters*sqrt(1.0-0.75*cosine*cosine);
+        density=PlanetCloudNumberFraction(core.x/gradient,edgeMeters,width);
+    }
+    density*=PlanetCloudNumberFraction(height*span,edgeMeters,0.5*footprintMeters);
     density*=min(1.0,weather.x*10.0);
-    return 2.0*mix(mean,density,resolved)/(weather.w-weather.z);
+    // Interpolate in extinction length. Blending raw extinction lets
+    // even a tiny contribution of a resolved opaque core fill a whole cell.
+    float detail=resolved<1.0 ? (resolved*columnScale)/(1.0-resolved+resolved*columnScale) : 1.0;
+    return 2.0*mix(mean,density,detail)/(weather.w-weather.z);
 }
 
 
@@ -438,6 +566,14 @@ float PlanetCellularIceMean(float height,float width)
     return (15.0/16.0)*(upper-lower)/(2.0*width);
 }
 
+// At the last contributing octave n, r = 2^-n and t = 8*w/r - 1
+// runs from 0 to 1. The omitted geometric tail r*(1+smoothstep(t))
+// is at least 7*w. This also holds below the eight-octave cutoff.
+float PlanetIceDetailWeightBound(float w)
+{
+    return max(0.0,1.0-7.0*w);
+}
+
 float PlanetCellularIceDensity(PlanetData planet, PlanetCloudLayer layer, vec3 body,
     vec4 weather, float height, float footprintMeters, uint seed)
 {
@@ -460,11 +596,13 @@ float PlanetCellularIceDensity(PlanetData planet, PlanetCloudLayer layer, vec3 b
     float z=(height-center)/0.20;
     float threshold=mix(0.68,0.28,max(weather.x,0.1));
     float group=textureLod(PlanetCloudShapeTexture,0.08*p+shift+0.45*warp,0.0).a;
-    // Eight positive octave weights sum to at most 255/256. Even their
-    // maximum possible perturbation cannot reopen either rejected support.
-    if(base+0.9*0.520<=0.40+0.7*z*z || group+0.25*0.521<=threshold-0.06)
+    // Green starts one octave above red. Neither blurred edge can
+    // reopen if the remaining weighted detail cannot reach its threshold.
+    float pitch=footprintMeters/scale;
+    if(base+0.469*PlanetIceDetailWeightBound(pitch)<0.399999+0.7*z*z
+        || group+0.131*PlanetIceDetailWeightBound(2.0*pitch)<=threshold-0.06)
         return filteredMean;
-    vec3 detail=PlanetCloudFractal(local+shift+0.45*warp,footprintMeters/scale);
+    vec3 detail=PlanetCloudFractal(local+shift+0.45*warp,pitch);
     float mask=smoothstep(threshold-0.06,threshold+0.06,group+0.25*detail.g);
     float core=max(0.0,base+0.9*detail.r-0.40-0.7*z*z);
     float envelope=smoothstep(0.22,0.30,height)*(1.0-smoothstep(0.70,0.78,height));
@@ -550,13 +688,11 @@ vec2 PlanetCirrusFilterResponse(float coverage,float footprint)
         vec4(-0.06589073783,0.1799190441,0.06567695042,-0.2469056076),
         vec4(-0.07989630566,0.1788980905,0.07857324559,-0.245178697),
         vec4(-0.07946742428,0.1751059929,0.07875691816,-0.24232015));
-    uint first=0u,last=7u;
-    for(uint step=0u;step<3u;++step)
-    {
-        uint middle=(first+last)/2u;
-        if(footprint<nodes[middle].x) last=middle;
-        else first=middle;
-    }
+    // These six fixed comparisons replace three dependent table loads.
+    uint first=uint(footprint>=nodes[1].x)+uint(footprint>=nodes[2].x)
+        +uint(footprint>=nodes[3].x)+uint(footprint>=nodes[4].x)
+        +uint(footprint>=nodes[5].x)+uint(footprint>=nodes[6].x);
+    uint last=first+1u;
     float weight=clamp((footprint-nodes[first].x)/(nodes[last].x-nodes[first].x),0.0,1.0);
     vec4 a=mix(lower[first],lower[last],weight);
     vec4 b=mix(upper[first],upper[last],weight);
@@ -626,11 +762,6 @@ float PlanetCirrusField(PlanetData planet,PlanetCloudLayer layer,vec3 body,
     float group=textureLod(PlanetCloudShapeTexture,0.10*source+shift+0.4*warp,0.0).a;
     vec2 response=PlanetCirrusFilterResponse(weather.x,footprint);
     float groupThreshold=response.x;
-    vec4 sourceNoise=textureLod(PlanetCloudShapeTexture,0.4*source+shift+0.7*warp,0.0);
-    float threshold=0.52;
-    float transportWidth=footprint*(1.0+2.0*shear*fall*scale/thickness);
-    float filteredWidth=max(transportWidth,0.025*fall);
-    
     // The same advected detail perturbs the group edge, cloudlet height,
     // and internal density. Independent overlaid fibre fields create a weave.
     // Each octave doubles frequency and halves amplitude; unresolved bands fade.
@@ -639,10 +770,22 @@ float PlanetCirrusField(PlanetData planet,PlanetCloudLayer layer,vec3 body,
         +(localAltitude/scale)*body+shift;
     float detailFootprint=footprint*(1.0+2.0*shear*fall*scale/thickness
         *length(0.35*flow+0.65*axis*dot(axis,flow)));
+    // Every octave's stored alpha residual is below .503. Reject
+    // groups before addressing the transported 128^3 detail field.
+    if(group+0.151*PlanetIceDetailWeightBound(detailFootprint)<=groupThreshold-0.06)
+        return 0.022*(1.0-resolved)*mean;
     float fineDetail=PlanetCirrusDetail(detailPosition,detailFootprint);
     group+=0.30*fineDetail;
     float groupMask=smoothstep(groupThreshold-0.06,groupThreshold+0.06,group);
     if(groupMask==0.0) return 0.022*(1.0-resolved)*mean;
+    float threshold=0.52;
+    float transportWidth=footprint*(1.0+2.0*shear*fall*scale/thickness);
+    float filteredWidth=max(transportWidth,0.025*fall);
+    vec4 sourceNoise=textureLod(PlanetCloudShapeTexture,0.4*source+shift+0.7*warp,0.0);
+    // The tail requires threshold-.08, the head requires threshold
+    // plus its nonnegative height penalty. The mean is unaffected.
+    float upper=sourceNoise.a+0.328*PlanetIceDetailWeightBound(filteredWidth)+1.10*fineDetail;
+    if(upper<threshold-0.08001) return 0.022*(1.0-resolved)*mean;
     float turbulentHeight=localHeight-0.035*fineDetail;
     float localTail=PlanetIceTrail((turbulentHeight-0.80+trailDepth)/trailDepth,
         tailWidth/trailDepth)/trailDepth;
@@ -760,31 +903,33 @@ float PlanetSolidCloudDensity(PlanetData planet,PlanetCloudLayer layer,vec3 body
 {
     // Terrestrial deposition ice is fibrous or a thin veil. Convective ice
     // connected to a liquid root keeps the separate shared-plume branch below.
-    if(planet.Shape.w>0.0 && layer.State.x==0u)
+    if(!PlanetIndependentGiant && planet.Shape.w>0.0 && layer.State.x==0u)
         return PlanetIceCloudDensity(planet,layer,body,weather,height,footprintMeters,seed)
             /(0.022*(weather.w-weather.z));
     float scale=max(0.65*(layer.Shape.y-layer.Shape.x),0.002*layer.Shape.w);
     float resolved=1.0-smoothstep(0.15,0.8,footprintMeters/scale);
     float profile=30.0*height*height*(1.0-height)*(1.0-height);
-    float mass=planet.Shape.w==0.0 ? PlanetCrystalColumnFraction(layer,weather.x) : weather.x;
+    float mass=PlanetMayHaveGiantClouds && planet.Shape.w==0.0
+        ? PlanetCrystalColumnFraction(layer,weather.x) : weather.x;
     float mean=mass*profile;
     if(resolved==0.0) return mean/(weather.w-weather.z);
     return mix(mean,PlanetSolidCloudShape(planet,layer,body,weather,height,footprintMeters,seed,scale),
         resolved)/(weather.w-weather.z);
 }
 
-float PlanetIceCloudMean(vec4 weather,float height)
+float PlanetIceCloudMean(vec4 weather,float height,float width)
 {
     float cellular=smoothstep(0.25,0.60,weather.y);
-    return 0.022*weather.x*mix(PlanetCirrusMeanProfile(height,0.0),
-        PlanetCellularIceMean(height,0.0),cellular);
+    return 0.022*weather.x*mix(PlanetCirrusMeanProfile(height,width),
+        PlanetCellularIceMean(height,width),cellular);
 }
 
 float PlanetSolidCloudMean(PlanetData planet,PlanetCloudLayer layer,vec4 weather,float height)
 {
-    if(planet.Shape.w>0.0 && layer.State.x==0u)
-        return PlanetIceCloudMean(weather,height)/(0.022*(weather.w-weather.z));
-    float mass=planet.Shape.w==0.0 ? PlanetCrystalColumnFraction(layer,weather.x) : weather.x;
+    if(!PlanetIndependentGiant && planet.Shape.w>0.0 && layer.State.x==0u)
+        return PlanetIceCloudMean(weather,height,0.0)/(0.022*(weather.w-weather.z));
+    float mass=PlanetMayHaveGiantClouds && planet.Shape.w==0.0
+        ? PlanetCrystalColumnFraction(layer,weather.x) : weather.x;
     return mass*30.0*height*height*(1.0-height)*(1.0-height)/(weather.w-weather.z);
 }
 
@@ -797,23 +942,237 @@ uint PlanetCloudFamilies(uint index,uint activeLayers)
     {
         PlanetCloudLayer cloud=PlanetClouds[4u*index+slot];
         if(!(cloud.Shape.z>0.0)) continue;
-        uint parent=cloud.State.w==2u ? cloud.State.y : slot;
-        if(cloud.State.w==2u)
+        uint parent=!PlanetIndependentGiant && cloud.State.w==2u ? cloud.State.y : slot;
+        if(!PlanetIndependentGiant && cloud.State.w==2u)
             families=bitfieldInsert(families,slot+1u,int(4u+3u*parent),3);
         if((activeLayers&(1u<<slot))!=0u) families|=1u<<parent;
     }
     return families;
 }
 
+// The wind varies on the scale of a front. Neighbours along x are
+// contiguous; adjacent y rows can reside on different atlas slices.
+// Project the interpolated Cartesian velocity onto the local tangent.
+vec3 PlanetCloudDrift(uint slot,ivec3 size,vec3 body)
+{
+    vec3 cube=PlanetCubeCoordinate(body);
+    vec2 p=cube.xy*float(PlanetFiberSize-1u);
+    uvec2 node=min(uvec2(p),uvec2(PlanetFiberSize-2u));
+    vec2 f=p-vec2(node);
+    uint columns=uint(size.x)/(3u*PlanetWeatherFaceSize);
+    ivec3 lower=PlanetFiberAddress(slot,columns,uint(cube.z),node);
+    ivec3 upper=PlanetFiberAddress(slot,columns,uint(cube.z),node+uvec2(0u,1u));
+    vec3 center=vec3(f.x+0.5,0.5,0.5);
+    vec3 a=textureLod(PlanetWeatherTexture,(vec3(lower)+center)/vec3(size),0.0).xyz;
+    vec3 b=textureLod(PlanetWeatherTexture,(vec3(upper)+center)/vec3(size),0.0).xyz;
+    vec3 drift=mix(a,b,f.y);
+    return drift-body*dot(body,drift);
+}
+
+// Localized wave packets on a tetrahedral lattice. Frequency runs
+// across the flow; a small independent tilt limits the strand length.
+// The second harmonic fades out first as its period approaches a pixel.
+float PlanetCloudFibers(vec3 p,vec3 across,float harmonic)
+{
+    vec3 cell=floor(p+dot(p,vec3(1.0/3.0)));
+    vec3 f=p-cell+dot(cell,vec3(1.0/6.0));
+    vec3 rank=step(f.yzx,f);
+    vec3 first=min(rank,1.0-rank.zxy),second=max(rank,1.0-rank.zxy);
+    float packet=0.0;
+    for(int i=0;i<4;++i)
+    {
+        vec3 corner=i==0 ? vec3(0.0) : i==1 ? first : i==2 ? second : vec3(1.0);
+        vec3 offset=f-corner+float(i)*(1.0/6.0);
+        vec4 random=PlanetWeatherRandom(ivec3(cell+corner));
+        float support=max(0.0,0.537-dot(offset,offset));
+        float u=dot(offset,across+0.27*(random.xyz-0.5));
+        float phase=6.2831853*random.x+u*(14.0+19.0*random.w);
+        float wave=sin(phase);
+        if(harmonic>0.0) wave+=0.55*harmonic*sin(2.71*phase+6.0*random.y);
+        packet+=support*support*support*wave;
+    }
+    return 5.95*packet;
+}
+
+// Project the 3-D liquid potential onto the cloud deck. Each lobe
+// contributes to both condensate and its derivative. The stored gradient
+// is d(value)/d(texture coordinate), before projection to the tangent.
+vec4 PlanetBankLobe(vec3 body,vec3 shift,float radius,float depth,float scale,float footprint)
+{
+    float visible=1.0-smoothstep(0.077,0.305,footprint/scale);
+    if(visible<=0.0) return vec4(0.0);
+    vec3 up=PlanetPlumeFrame*body;
+    mat2x3 derivative;
+    vec3 p=PlanetBendPlume(up*(radius/scale),shift,derivative);
+    vec4 shape=PlanetLiquidBillow(0.25*p+shift);
+    vec3 g=transpose(PlanetPlumeFrame)*(shape.yzw+PlanetBendGradient(shape.yzw,derivative));
+    return visible*vec4(shape.x-0.480369,g*(0.25*depth/scale));
+}
+
+vec2 PlanetCloudBanks(uint index,PlanetData planet,vec3 body,uint seed,float footprint,vec2 cover,
+    float convection,float depth,bool liquid,out vec3 bankSlope)
+{
+    bankSlope=vec3(0.0);
+    float pitch=footprint/depth;
+    if(footprint*226.0>=planet.Shape.x || pitch<=0.016 || max(cover.x,cover.y)<=0.0) return cover;
+    cover=clamp(cover,vec2(0.0),vec2(1.0));
+    float radius=planet.Shape.x/footprint;
+    float column=smoothstep(0.016,0.153,pitch);
+    float fine=column*smoothstep(226.0,1130.0,radius);
+    float spread=column*smoothstep(2640.0,11400.0,radius);
+
+    vec3 origin=PlanetWeatherOrigin(seed);
+
+    // Residual humidity is carried by the sheared parcel too. Moving
+    // only the resolved deck leaves circular knots inside every front.
+    vec3 axis=normalize(planet.SpinAxis.xyz);
+    float z=dot(axis,body);
+    bool sharedWind=PlanetWeatherQuadrants(index);
+    uint address=PlanetFrames[index].State.w/(PlanetLightCellStride*PlanetLightCells);
+    ivec3 size=textureSize(PlanetWeatherTexture,0);
+    vec3 air=sharedWind ? PlanetCloudDrift(address,size,body) : vec3(0.0);
+    float speed=planet.Shape.x*planet.SpinAxis.w;
+    float spin=speed/(abs(speed)+max(planet.OceanWaves.y,1.0));
+    float lat=sqrt(z*z+0.006);
+    float motion=PlanetWeatherValue(13.0*body+origin);
+    float delta=0.49*spin*(0.086*sin(7.2*lat)-2.27*lat+0.036*motion);
+    vec3 p=body+(cos(delta)-1.0)*(body-z*axis)+sin(delta)*cross(axis,body);
+    vec3 co=p+0.036*air;
+
+    vec3 lift=vec3(0.0,1.0,1.0);
+    vec3 gust=vec3(1.0,0.0,1.0);
+    vec4 parcel=PlanetWeatherWarp(57.0*body+origin+0.64*lift);
+    vec3 grain=PlanetWeatherWarp(649.1*co+origin+0.77*gust+0.63*parcel.xyz).xyz;
+    vec3 tuft=PlanetWeatherWarp(1024.23*body+origin+1.12*grain+0.72*lift).xyz;
+    vec3 top=PlanetWeatherWarp(188.54*co+origin+0.28*grain+0.42*gust).xyz;
+    float puffs=PlanetWeatherFbm(396.73*co+origin+0.65*tuft+0.53*gust);
+    float lifted=textureLod(PlanetCloudNoiseTexture,PlanetWeatherUV(
+        197.3*co+origin+0.38*top+0.17*tuft+0.45*parcel.xyz)+PlanetWeatherOffset,0.0).y-0.5;
+
+    // Transverse shear displaces condensate within the footprint of a
+    // filtered bank. Preserve the empty support used by chord clipping.
+    if(radius>650.0 && sharedWind)
+    {
+        vec3 deviation=top+0.24*tuft+0.29*grain;
+        vec3 samplePoint=body+0.0054*deviation;
+        vec2 parcelCover=PlanetQuadrantWeather(address,size,samplePoint).xw;
+        vec2 filled=smoothstep(vec2(0.0),vec2(0.11),cover);
+        float gain=0.78*column*smoothstep(650.0,2020.0,radius);
+        cover=mix(cover,parcelCover,gain*filled*(1.0-smoothstep(vec2(0.9),vec2(1.0),cover)));
+    }
+
+    float draft=top.y+0.33*parcel.w+0.18*top.z;
+    float particle=0.45*puffs+0.23*grain.x+0.136*tuft.y+0.26*draft+0.18*top.z+0.56*lifted;
+    vec2 cap=smoothstep(vec2(0.28),vec2(0.847),cover+0.62*parcel.w);
+    vec2 cirrus=vec2(0.54*cap.x,0.53+0.301*smoothstep(-0.26,0.19,parcel.z));
+    vec2 mist=vec2(particle);
+    if(radius>572.0)
+    {
+        float mid=smoothstep(0.361,0.674,abs(z))*(1.0-0.824*smoothstep(0.79,0.963,abs(z)));
+        vec3 upper=0.375*sign(z)*cross(air,body)+air*(0.626*dot(air,air)-0.374);
+        vec3 shear=upper+(0.32*mid-0.136)*sign(planet.SpinAxis.w)*cross(axis,body)+0.16*parcel.xyz;
+        vec3 across=cross(body,shear);
+        across*=inversesqrt(dot(across,across)+0.00003);
+        vec3 bend=0.112*top+0.058*grain+0.158*lift;
+        float veil=PlanetCloudFibers(106.0*body+origin+bend,across,smoothstep(1810.0,3560.0,radius));
+        if(radius>3640.0)
+        {
+            vec3 trail=634.0*body+origin+0.32*top+0.139*tuft+0.33*gust;
+            float wisp=PlanetCloudFibers(trail,across,smoothstep(10600.0,17700.0,radius));
+            veil+=0.49*wisp*smoothstep(3640.0,8110.0,radius);
+        }
+        cirrus*=smoothstep(572.0,1350.0,radius);
+        float ice=0.187*top.x+0.083*veil+0.095*puffs;
+        mist=mix(mist,vec2(ice),cirrus);
+        mist+=0.09*veil*vec2(1.0,0.72)*smoothstep(572.0,1580.0,radius);
+    }
+    vec2 liftLog=fine*((8.15-1.25*spread)*mist-0.09);
+    // Lobes modify liquid odds only. A pure ice sample still needs
+    // the common shear, wind and fibre terms above.
+    if(liquid)
+    {
+        vec3 shift=vec3(uvec3(seed,seed>>8u,seed>>16u)&uvec3(255u))/256.0;
+        float outerRadius=planet.Shape.x;
+        vec4 broad=PlanetBankLobe(body,shift,outerRadius,depth,12.37*depth,footprint);
+        vec4 middle=PlanetBankLobe(body,shift.yzx,outerRadius,depth,5.23*depth,footprint);
+        vec4 head=PlanetBankLobe(body,shift,outerRadius,depth,2.21*depth,footprint);
+        vec4 small=PlanetBankLobe(body,shift.zxy,outerRadius,depth,depth,footprint);
+        float tower=smoothstep(0.07,0.74,convection);
+        float billow=column*(0.61+0.39*tower)*(1.0-0.72*cirrus.x);
+        vec4 shape=1.19*broad+0.845*middle+0.49*head+0.23*small;
+        float puff=2.25*shape.x+1.17*small.x;
+        liftLog.x+=billow*puff;
+        vec3 relief=0.305*billow*shape.yzw;
+        bankSlope=relief-body*dot(body,relief);
+    }
+
+    // Perturb the occupancy odds, before extinction, using the same
+    // footprint for both phases. A clear or full column stays exact.
+    // A coherent cell occupies only a fraction of a filtered fringe.
+    // Restore its sub-cell area without lifting the clear side.
+    liftLog+=fine*(smoothstep(vec2(0.012),vec2(0.09),cover)-1.0);
+    vec2 odds=exp2(liftLog);
+    return cover*odds/(1.0-cover+cover*odds);
+}
+
+vec2 PlanetCloudBanks(uint index,PlanetData planet,vec3 body,uint seed,float footprint,vec2 cover,
+    float convection,float depth,out vec3 bankSlope)
+{
+    return PlanetCloudBanks(index,planet,body,seed,footprint,cover,convection,depth,true,bankSlope);
+}
+
+vec2 PlanetCloudBanks(uint index,PlanetData planet,vec3 body,uint seed,float footprint,vec2 cover,float convection,
+    float depth)
+{
+    vec3 unused;
+    return PlanetCloudBanks(index,planet,body,seed,footprint,cover,convection,depth,true,unused);
+}
+
+// Recover optical depth times the covered-area scale. Solving for their
+// product keeps the opaque limit finite without dividing by the scale.
+float PlanetPlumeColumnDepth(vec4 field,float coverage)
+{
+    if(!(field.x>0.0)) return 0.0;
+    float scale=field.z/field.x;
+    float q=field.y;
+    vec2 fit=PlanetPlumeStatistics(field.x,q);
+    float a=1.0-scale*(1.0+fit.y);
+    float b=scale*(1.0-scale);
+    float root=sqrt(a*a+4.0*b);
+    float depth=fit.x*(a<0.0 ? (2.0*b)/(root-a) : 0.5*(root+a));
+    // Bilinear fit to the integrals of the shared 64-point plume profiles.
+    float mass=coverage*(0.17106+1.23503*q+coverage*(0.79183-0.71634*q));
+    return mass*depth;
+}
+
+// A straight beam is dominated by holes, whereas a diffuse photon can
+// change columns. Fit the latter to the transport optical depth of the
+// same subcolumns. The weak sources and shadow rays use the beam path.
+float PlanetPlumeTransportScale(PlanetCloudLayer layer,float cover,float convection)
+{
+    vec2 q=convection/vec2(0.22,0.5);
+    vec2 band=1.0/(1.0+q*q*q);
+    float cover2=cover*cover;
+    float thick=1.0+cover2*cover2*(6.82856+9.75589*band.x-8.24120*band.y);
+    float holes=(0.20842-0.05980*band.x)/(thick*thick);
+    float variance=(0.11617+0.11026*convection)*(1.0-0.78498*cover2);
+    float asymptote=0.16633+0.04061*cover;
+    float g=PlanetDropletValues[PlanetDropletStride*layer.State.y+516u].y;
+    float transport=(1.0-g)*layer.Extinction.y*(layer.Shape.y-layer.Shape.x);
+    return 1.0/(1.0+transport*(holes+variance/(1.0+asymptote*transport)));
+}
+
 vec4 PlanetCloudFamilyDensities(uint index,vec3 radial,float altitude,
     float footprintMeters,uint activeLayers,uint families,bool clipGround,bool meanOnly,
-    int cachedParent,vec4 cachedWeather,out mat4x2 boundaries)
+    int cachedParent,vec4 cachedWeather,out mat4x2 boundaries,
+    bool transportColumn,out vec4 beam,bool filteredBank,bool shadeBoundary)
 {
+    beam=vec4(0.0);
     boundaries=mat4x2(0.0);
     if(activeLayers==0u) return vec4(0.0);
     vec3 body = PlanetCloudBodyRadial(index, radial);
     PlanetData planet = Planets[index].Surface;
-    if (clipGround && planet.Shape.w > 0.0)
+    if (!PlanetIndependentGiant && clipGround && planet.Shape.w > 0.0)
     {
         float floorHeight = planet.Ocean.x > 0.0 ? planet.Terrain.z : 0.0;
         if (planet.Ocean.x > 0.0 && altitude <= floorHeight) return vec4(0.0);
@@ -857,9 +1216,11 @@ vec4 PlanetCloudFamilyDensities(uint index,vec3 radial,float altitude,
         uint parent=uint(findLSB(parents));
         parents&=parents-1u;
         PlanetCloudLayer layer=PlanetClouds[4u*index+parent];
-        if(!(layer.Shape.z>0.0)) continue;
+        // Water pairs admit only enabled liquid parents and their linked ice.
+        // A parent bit can also be set by a segment crossing only the ice.
+        if(!PlanetHasWaterCloudPair && !(layer.Shape.z>0.0)) continue;
         PlanetCloudLayer morphology=layer;
-        uint child=bitfieldExtract(families,int(4u+3u*parent),3)-1u;
+        uint child=PlanetIndependentGiant ? 4u : bitfieldExtract(families,int(4u+3u*parent),3)-1u;
         PlanetCloudLayer ice;
         if(child<4u)
         {
@@ -868,27 +1229,48 @@ vec4 PlanetCloudFamilyDensities(uint index,vec3 radial,float altitude,
         }
         bool liquidActive=(activeLayers&(1u<<parent))!=0u;
         bool iceActive=child<4u && (activeLayers&(1u<<child))!=0u;
-        if(!liquidActive && !iceActive) continue;
+        if(!PlanetHasWaterCloudPair && !liquidActive && !iceActive) continue;
         vec4 weather;
         if(int(parent)==cachedParent)
-            weather=planet.Shape.w==0.0 ? PlanetGiantWeatherLayer(layer,cachedWeather) : cachedWeather;
+            weather=PlanetMayHaveGiantClouds && planet.Shape.w==0.0
+                ? PlanetGiantWeatherLayer(layer,cachedWeather) : cachedWeather;
         else weather=PlanetReadWeather(index,parent,body);
-        if(layer.State.w!=1u && !(weather.x>0.0)) continue;
+        float columnScale=1.0;
+        float iceCover=weather.x;
+        float straight=1.0;
+        bool water=!PlanetIndependentGiant && planet.Shape.w>0.0 && layer.State.w==0u;
+        if(water)
+        {
+            // The third channel carries the covered-area weighted mass ratio.
+            // Filtering it before division keeps clear texels from filling holes.
+            columnScale=filteredBank ? cachedWeather.z : (weather.x>0.0 ? weather.z/weather.x : 0.0);
+            if(transportColumn)
+            {
+                float diffuseScale=PlanetPlumeTransportScale(layer,weather.x,weather.y);
+                straight=columnScale/diffuseScale;
+                columnScale=diffuseScale;
+            }
+            iceCover=weather.w;
+            weather.zw=PlanetPlumeHeights(weather.y);
+        }
+        if((PlanetHasWaterCloudPair || layer.State.w!=1u) && !(max(weather.x,iceCover)>0.0)) continue;
         float vertical=(altitude-morphology.Shape.x)/(morphology.Shape.y-morphology.Shape.x);
         float height=(vertical-weather.z)/(weather.w-weather.z);
         bool inPlume=height>0.0 && height<1.0;
         uint seed=planet.State.z^(0x68bc21ebu*(parent+1u));
-        if(!PlanetHasWaterCloudPair && layer.State.w==1u)
+        if(PlanetMayHaveGiantClouds && !PlanetHasWaterCloudPair && layer.State.w==1u)
         {
             if(inPlume) result[parent]=meanOnly
                 ? PlanetPhotosphereDensity(height,smoothstep(0.15,0.85,weather.y))
                 : PlanetGiantCloudDensity(planet,layer,body,weather,height,footprintMeters,seed);
+            beam[parent]=result[parent];
             continue;
         }
         if(!PlanetHasWaterCloudPair && layer.State.w==3u)
         {
             if(inPlume) result[parent]=meanOnly ? PlanetSolidCloudMean(planet,layer,weather,height)
                 : PlanetSolidCloudDensity(planet,layer,body,weather,height,footprintMeters,seed);
+            beam[parent]=result[parent];
             continue;
         }
         float phase=0.0;
@@ -898,21 +1280,63 @@ vec4 PlanetCloudFamilyDensities(uint index,vec3 radial,float altitude,
         float fibrous=phase*(1.0-smoothstep(0.60,0.90,weather.y));
         bool needsPlume=(liquidActive && phase<1.0)
             || (iceActive && phase>0.0 && fibrous<1.0);
+        bool samplePlume=inPlume && needsPlume && weather.x>0.0;
+        bool sampleIce=iceActive && phase>0.0 && fibrous>0.0 && iceCover>0.0;
+        // Empty independent-ice support also occurs inside a rising plume.
+        // Suppress that branch without suppressing ice carried by the plume.
+        if(water && !filteredBank && !meanOnly && !transportColumn && (samplePlume || sampleIce))
+        {
+            if(sampleIce)
+            {
+                // Reject only outside *both* resolved and filtered ice support.
+                // Cellular mean centre +/- half width is [.34038,.65602].
+                // The cirrus trail starts above .511 before filtering and
+                // above .406 for its widest permitted mean or detailed tail.
+                float thickness=ice.Shape.y-ice.Shape.x;
+                float h=(altitude-ice.Shape.x)/thickness;
+                float w=footprintMeters/thickness;
+                bool trail=weather.y<0.60 && h>=max(0.406,0.511-w);
+                bool cells=weather.y>0.25 && h>=min(0.22,0.340-w) && h<=max(0.78,0.657+w);
+                sampleIce=trail || cells;
+            }
+            if(!samplePlume && !sampleIce) continue;
+            // At exactly full coverage both the parcel gain and the
+            // derivative of lifted odds vanish. The slope is unused here.
+            bool liquidBank=samplePlume && weather.x!=1.0;
+            if(liquidBank || (sampleIce && iceCover!=1.0))
+            {
+                vec3 unused;
+                vec2 cover=PlanetCloudBanks(index,planet,body,seed,footprintMeters,
+                    vec2(weather.x,iceCover),weather.y,layer.Shape.y-layer.Shape.x,liquidBank,unused);
+                weather.x=cover.x;
+                iceCover=cover.y;
+            }
+        }
         float plume=0.0;
-        if(inPlume && needsPlume)
-            plume=meanOnly ? 2.0*PlanetLiquidMeanProfile(weather.x,weather.y,height)/(weather.w-weather.z)
-                : PlanetLiquidCloudDensity(planet,morphology,body,weather,height,footprintMeters,seed,boundaries[parent]);
-        if(liquidActive) result[parent]=(1.0-phase)*plume;
-        if(iceActive && phase>0.0)
+        if(samplePlume)
+            plume=meanOnly || filteredBank ? 2.0*columnScale*PlanetLiquidMeanProfile(weather.x,weather.y,height)/(weather.w-weather.z)
+                : PlanetLiquidCloudDensity(planet,morphology,body,weather,height,footprintMeters,
+                    seed,columnScale,shadeBoundary && liquidActive && phase<1.0,boundaries[parent]);
+        if(liquidActive)
+        {
+            result[parent]=(1.0-phase)*plume;
+            beam[parent]=result[parent]*straight;
+        }
+        if(!PlanetIndependentGiant && iceActive && phase>0.0)
         {
             float iceHeight=(altitude-ice.Shape.x)/(ice.Shape.y-ice.Shape.x);
             float cirrus=0.0;
-            if(fibrous>0.0)
-                cirrus=meanOnly ? PlanetIceCloudMean(weather,iceHeight)
+            weather.x=iceCover;
+            if(sampleIce)
+            {
+                float width=filteredBank ? footprintMeters/(ice.Shape.y-ice.Shape.x) : 0.0;
+                cirrus=meanOnly || filteredBank ? PlanetIceCloudMean(weather,iceHeight,width)
                     : PlanetIceCloudDensity(planet,ice,body,weather,iceHeight,footprintMeters,seed);
+            }
             // Carry the same plume through freezing. Stable upper cloud can
             // gradually become fibrous; it must not switch density at 0 C.
             result[child]=phase*mix(plume,cirrus,fibrous);
+            beam[child]=phase*mix(plume*straight,cirrus,fibrous);
         }
     }
     return result;
@@ -920,16 +1344,27 @@ vec4 PlanetCloudFamilyDensities(uint index,vec3 radial,float altitude,
 
 vec4 PlanetCloudFamilyDensities(uint index,vec3 radial,float altitude,
     float footprintMeters,uint activeLayers,uint families,bool clipGround,bool meanOnly,
+    int cachedParent,vec4 cachedWeather,out mat4x2 boundaries)
+{
+    vec4 unused;
+    return PlanetCloudFamilyDensities(index,radial,altitude,footprintMeters,activeLayers,
+        families,clipGround,meanOnly,cachedParent,cachedWeather,boundaries,false,unused,false,true);
+}
+
+vec4 PlanetCloudFamilyDensities(uint index,vec3 radial,float altitude,
+    float footprintMeters,uint activeLayers,uint families,bool clipGround,bool meanOnly,
     int cachedParent,vec4 cachedWeather)
 {
     mat4x2 unused;
+    vec4 beam;
     return PlanetCloudFamilyDensities(index,radial,altitude,footprintMeters,activeLayers,
-        families,clipGround,meanOnly,cachedParent,cachedWeather,unused);
+        families,clipGround,meanOnly,cachedParent,cachedWeather,unused,false,beam,false,false);
 }
 
 vec4 PlanetCloudDensities(uint index,vec3 radial,float altitude,
-    float footprintMeters,uint requested,bool clipGround,bool meanOnly)
+    float footprintMeters,uint requested,bool clipGround,bool meanOnly,bool transportColumn,out vec4 beam)
 {
+    beam=vec4(0.0);
     uint activeLayers=0u;
     for(uint layer=0u;layer<4u;++layer)
     {
@@ -938,8 +1373,18 @@ vec4 PlanetCloudDensities(uint index,vec3 radial,float altitude,
             && altitude>cloud.Shape.x && altitude<cloud.Shape.y) activeLayers|=1u<<layer;
     }
     if(activeLayers==0u) return vec4(0.0);
+    mat4x2 boundaries;
     return PlanetCloudFamilyDensities(index,radial,altitude,footprintMeters,activeLayers,
-        PlanetCloudFamilies(index,activeLayers),clipGround,meanOnly,-1,vec4(0.0));
+        PlanetCloudFamilies(index,activeLayers),clipGround,meanOnly,-1,vec4(0.0),
+        boundaries,transportColumn,beam,false,false);
+}
+
+vec4 PlanetCloudDensities(uint index,vec3 radial,float altitude,
+    float footprintMeters,uint requested,bool clipGround,bool meanOnly)
+{
+    vec4 unused;
+    return PlanetCloudDensities(index,radial,altitude,footprintMeters,requested,clipGround,
+        meanOnly,false,unused);
 }
 
 vec4 PlanetCloudDensities(uint index,vec3 radial,float altitude,
@@ -966,16 +1411,16 @@ float PlanetCloudFractalScale(uint index,uint layerIndex)
     if(cloud.State.w==1u)
         return 0.5*max(0.6*(cloud.Shape.y-cloud.Shape.x),0.004*cloud.Shape.w);
     PlanetCloudLayer morphology=cloud;
-    if(cloud.State.w==3u && Planets[index].Surface.Shape.w>0.0 && cloud.State.x==0u)
+    if(!PlanetIndependentGiant && cloud.State.w==3u && Planets[index].Surface.Shape.w>0.0 && cloud.State.x==0u)
         // Cirrus uses smaller cloudlets and a 3.8x fibre coordinate stretch.
         // Alpha has half the base cell frequency of the RGB cellular field.
         return max(0.15*(cloud.Shape.y-cloud.Shape.x),0.0001*cloud.Shape.w)/1.9;
-    if(cloud.State.w==2u)
+    if(!PlanetIndependentGiant && cloud.State.w==2u)
     {
         morphology=PlanetClouds[4u*index+cloud.State.y];
         morphology.Shape.y=cloud.Shape.y;
     }
-    else
+    else if(!PlanetIndependentGiant)
         for(uint other=0u;other<4u;++other)
         {
             PlanetCloudLayer ice=PlanetClouds[4u*index+other];
@@ -983,7 +1428,7 @@ float PlanetCloudFractalScale(uint index,uint layerIndex)
                 morphology.Shape.y=ice.Shape.y;
         }
     float scale=max(0.65*(morphology.Shape.y-morphology.Shape.x),0.002*morphology.Shape.w);
-    if(cloud.State.w==2u)
+    if(!PlanetIndependentGiant && cloud.State.w==2u)
         scale=min(scale,max(0.15*(cloud.Shape.y-cloud.Shape.x),0.0001*cloud.Shape.w)/1.9);
     return scale;
 }

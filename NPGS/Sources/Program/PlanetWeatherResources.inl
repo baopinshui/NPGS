@@ -9,7 +9,7 @@ void FBlackHoleRenderer::RecordPlanetWeather(vk::CommandBuffer CommandBuffer)
         auto Columns=std::min(std::uint32_t(std::ceil(std::sqrt(double(Required)))),MaximumExtent/(3*FaceSize));
         if (Columns==0u) throw std::length_error("Planet weather face exceeds device image extent");
         auto Rows=std::uint32_t((Required+Columns-1)/Columns);
-        vk::Extent3D Extent(3*FaceSize*Columns,2*FaceSize*Rows,4);
+        vk::Extent3D Extent(3*FaceSize*Columns,World::PlanetWeatherRows*Rows,4);
         if (std::max(Extent.width,Extent.height)>MaximumExtent)
             throw std::length_error("Planet weather atlas exceeds device image extent");
         VmaAllocationCreateInfo Allocation{};

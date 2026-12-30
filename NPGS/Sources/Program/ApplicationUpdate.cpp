@@ -188,7 +188,8 @@ void FApplication::UpdateShaderParameters()
         _Settings.BlackHoleArgs.ObserverMode = -1;
         _Settings.BlackHoleArgs.iCamDataCoordisOutgoing = _Geodesic.IsOutgoing ? 1 : 0;
         // 机身、镜头与桥接 boost 分开传入；类空镜头的三轴始终在 U 正交补中。
-        glm::dmat4 body = _Geodesic.CameraBaseFrame();
+        glm::dmat4 body = _Geodesic.KerrCameraBaseFrame(_Settings.BlackHoleArgs.Spin * 0.5,
+                                                         _Settings.ChargeSquared() * 0.25);
         _Settings.BlackHoleArgs.iU_up = glm::vec4(body[0]);
         _Settings.BlackHoleArgs.ie1_up = glm::vec4(body[1]);
         _Settings.BlackHoleArgs.ie2_up = glm::vec4(body[2]);

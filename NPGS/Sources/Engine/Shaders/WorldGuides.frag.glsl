@@ -3,6 +3,8 @@
 #define NPGS_MOTION_REQUESTS_READ_ONLY
 #include "Common/MotionRequests.glsl"
 #include "Common/WorldDepth.h"
+#define NPGS_ORBIT_DEPTH_READ
+#include "Common/WorldOrbitDepth.glsl"
 
 layout(location = 0) flat in vec4 StartPixel;
 layout(location = 1) flat in vec4 EndPixel;
@@ -10,6 +12,7 @@ layout(location = 2) flat in vec3 StartWorld;
 layout(location = 3) flat in vec3 EndWorld;
 layout(location = 4) flat in vec4 ColorWidth;
 layout(location = 5) flat in uint Through;
+layout(location = 6) flat in uint OrbitStride;
 layout(location = 0) out vec4 FragColor;
 
 void main()
@@ -25,6 +28,13 @@ void main()
     float alpha = coverage * mix(StartPixel.w, EndPixel.w, weight);
     if (alpha <= 0.0) discard;
     vec3 relative = mix(StartWorld, EndWorld, weight);
-    gl_FragDepth = Through != 0u ? 0.0 : WorldDepthEncode(length(relative));
+    float depth = Through != 0u ? 0.0 : WorldDepthEncode(length(relative));
+    if (OrbitStride != 0u)
+    {
+        uint pixel = uint(gl_FragCoord.y) * OrbitStride + uint(gl_FragCoord.x);
+        if (depth > uintBitsToFloat(OrbitDepth[pixel])) discard;
+        depth = 0.0;
+    }
+    gl_FragDepth = depth;
     FragColor = vec4(ColorWidth.rgb * alpha, alpha);
 }

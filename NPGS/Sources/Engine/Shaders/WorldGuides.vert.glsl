@@ -23,6 +23,7 @@ layout(location = 2) flat out vec3 StartWorld;
 layout(location = 3) flat out vec3 EndWorld;
 layout(location = 4) flat out vec4 ColorWidth;
 layout(location = 5) flat out uint Through;
+layout(location = 6) flat out uint OrbitStride;
 
 vec3 Project(vec3 position)
 {
@@ -47,6 +48,7 @@ void main()
     vec3 p = Project(a.xyz), q = Project(b.xyz);
     ColorWidth = segment.ColorWidth;
     Through = segment.Through;
+    OrbitStride = segment.Category == 0u && Through == 0u ? uint(Camera.View.x) : 0u;
     if (max(p.z, q.z) <= 0.0)
     {
         gl_Position = vec4(2.0, 2.0, 0.0, 1.0);

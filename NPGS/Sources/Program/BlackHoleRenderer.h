@@ -325,6 +325,7 @@ private:
     std::array<vk::Extent3D, Config::Graphics::kMaxFrameInFlight> _PlanetCloudFluxExtent{};
     std::array<std::uint64_t, Config::Graphics::kMaxFrameInFlight> _PlanetCloudFluxSerial{};
     std::array<std::uint64_t, Config::Graphics::kMaxFrameInFlight> _PlanetSkyFluxSerial{};
+    std::array<bool, Config::Graphics::kMaxFrameInFlight> _PlanetSkyVolumeClouds{};
     std::array<FPlanetLightingStamp, Config::Graphics::kMaxFrameInFlight> _PlanetCloudFluxStamps;
     struct FPlanetWeatherAtlas
     {
@@ -439,8 +440,15 @@ private:
     std::uint32_t WorldCoarseCapacity = 0;
     std::vector<std::unique_ptr<Runtime::Graphics::FDeviceLocalBuffer>> WorldSurfaceBuffers;
     std::array<std::unique_ptr<Runtime::Graphics::FDeviceLocalBuffer>, Config::Graphics::kMaxFrameInFlight> WorldCoverageBuffers;
-    std::array<std::size_t, Config::Graphics::kMaxFrameInFlight> WorldCoverageBytes{};
-    std::array<bool, Config::Graphics::kMaxFrameInFlight> WorldProxyDepthIsFar{};
+    struct FWorldCoverageLayout
+    {
+        std::size_t Capacity = 0;
+        std::size_t MaskBytes = 0;
+        std::size_t ProxyBytes = 0;
+        std::size_t OrbitOffset = 0;
+        std::size_t OrbitBytes = 0;
+    };
+    std::array<FWorldCoverageLayout, Config::Graphics::kMaxFrameInFlight> WorldCoverageLayouts{};
     vk::Pipeline PrepassPipeline;
     vk::Pipeline CompositePipeline;
     std::array<vk::Pipeline, WorldTransportStageCount> WorldTransportPipelines;

@@ -137,7 +137,8 @@ Kinematics StationaryKinematics(float mass, vec3 spin, float chargeSquared)
     motion.Q2 = 0.0;
     motion.M1 = mass;
     motion.M2 = 0.0;
-    motion.alpha = 0.0;
+    motion.IsRemnant = false;
+    motion.InteractionMass = vec2(motion.M1, motion.M2);
     motion.EarliestSourceTime = 0.0;
     motion.LatestSourceTime = 0.0;
     return motion;

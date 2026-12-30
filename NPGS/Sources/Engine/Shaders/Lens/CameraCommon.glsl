@@ -54,6 +54,46 @@ vec3 ReadSmoothBloom(sampler2D image, vec2 uv)
         + b.x * textureLod(image, p1, 0.0).rgb);
 }
 
+// Nonnegative, compact profile. Its value and slope vanish at three texels.
+vec2 GlowWeight(vec2 offset)
+{
+    vec2 u = offset * offset / 9.0;
+    vec2 edge = 1.0 - u;
+    return edge * edge * (edge + 1.5 * u * u);
+}
+
+vec3 ReadGlowCore(sampler2D image, vec2 uv)
+{
+    vec2 size = vec2(textureSize(image, 0));
+    vec2 position = uv * size - 0.5;
+    vec2 base = floor(position);
+    vec2 f = position - base;
+    // Pair adjacent positive weights along both axes. Each pair has
+    // nonzero mass even when the outside tap lies on the support edge.
+    vec2 w1 = GlowWeight(f + 1.0);
+    vec2 w3 = GlowWeight(f - 1.0);
+    vec2 w5 = GlowWeight(f - 3.0);
+    vec2 a = GlowWeight(f + 2.0) + w1;
+    vec2 b = GlowWeight(f) + w3;
+    vec2 c = GlowWeight(f - 2.0) + w5;
+    vec2 p0 = (base - 1.5 + w1 / a) / size;
+    vec2 p1 = (base + 0.5 + w3 / b) / size;
+    vec2 p2 = (base + 2.5 + w5 / c) / size;
+    vec2 total = a + b + c;
+    a /= total;
+    b /= total;
+    c /= total;
+    return a.y * (a.x * textureLod(image, p0, 0.0).rgb
+        + b.x * textureLod(image, vec2(p1.x, p0.y), 0.0).rgb
+        + c.x * textureLod(image, vec2(p2.x, p0.y), 0.0).rgb)
+        + b.y * (a.x * textureLod(image, vec2(p0.x, p1.y), 0.0).rgb
+        + b.x * textureLod(image, p1, 0.0).rgb
+        + c.x * textureLod(image, vec2(p2.x, p1.y), 0.0).rgb)
+        + c.y * (a.x * textureLod(image, vec2(p0.x, p2.y), 0.0).rgb
+        + b.x * textureLod(image, vec2(p1.x, p2.y), 0.0).rgb
+        + c.x * textureLod(image, p2, 0.0).rgb);
+}
+
 vec3 EvaluateCamera(vec2 uv, ivec2 size)
 {
     vec3 color = ReadExposed(uv);
@@ -84,8 +124,13 @@ vec3 EvaluateCamera(vec2 uv, ivec2 size)
     }
     // 饱和后的大圆亮区：阈值驱动的各向同性扩散近似，与线性镜头核分离。
     if (Glow > 0.0)
-        effects += Glow * (0.5*textureLod(Level5,uv,0).rgb
-            + 0.3*textureLod(Level6,uv,0).rgb + 0.2*textureLod(Level7,uv,0).rgb);
+    {
+        // Fit the original radial falloff while preserving DC and width.
+        vec3 glow = 0.47878020 * ReadGlowCore(Level4, uv)
+            + 0.42873156 * ReadSmoothBloom(Level6, uv)
+            + 0.09248824 * ReadSmoothBloom(Level7, uv);
+        effects += Glow * glow;
+    }
     // 旧 Bloom 的八级权重及无阈值输入，独立于满阱溢出与统一色调映射。
     if (ArtisticBloom > 0.0)
         effects += ArtisticBloom * (textureLod(Art1, uv, 0.0).rgb + 1.5 * textureLod(Art2, uv, 0.0).rgb

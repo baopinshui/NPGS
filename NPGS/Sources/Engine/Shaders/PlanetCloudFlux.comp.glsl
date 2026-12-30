@@ -36,10 +36,15 @@ shared vec3 ColumnGroundAlbedo;
 shared float ColumnGroundHeight;
 shared PlanetLayerResponse Below[64];
 shared PlanetLayerResponse Above[64];
-shared vec3 GasMeanAtHeight[64];
 shared vec3 GasUpAtHeight[64];
 shared vec3 GasDownAtHeight[64];
-shared vec3 CloudColumnDepth[64];
+shared vec3 GasThroughUp[64];
+shared vec3 GasThroughDown[64];
+shared vec3 DepthUp[64];
+shared vec3 DepthDown[64];
+shared vec3 BeamUp[64];
+shared vec3 BeamDown[64];
+shared vec3 FloorLoss;
 
 float PlanetAirglowCumulative(float x)
 {
@@ -170,7 +175,34 @@ void PlanetCloudBeamSources(uint index,vec3 radial,float lo,float hi,float metri
     }
 }
 
-vec3 PlanetCloudGroundLight(uint index,vec3 radial,float altitude)
+// Keep the diffuse-column solve coherent from top to ground. The outer
+// transport reads a differently filtered straight beam. At each interface
+// reclassify just that signed difference, once per analytic illuminant.
+void PlanetCloudBeamPartition(uint index,vec3 radial,float altitude,
+    vec3 diffuseAbove,vec3 directAbove,vec3 diffuseBelow,vec3 directBelow,
+    out vec3 upward,out vec3 downward)
+{
+    upward=downward=vec3(0.0);
+    if(all(equal(diffuseAbove,directAbove)) && all(equal(diffuseBelow,directBelow))) return;
+    PlanetData planet=Planets[index].Surface;
+    vec3 normal=PlanetSurfaceNormal(planet,radial);
+    uint base=PlanetAnalyticBase(index);
+    uint count=floatBitsToUint(PlanetLightValues[base].x);
+    for(uint source=0u;source<count;++source)
+    {
+        uint at=base+1u+4u*source;
+        PlanetLight light=PlanetLight(PlanetLightValues[at],PlanetLightValues[at+1u],PlanetLightValues[at+2u]);
+        vec3 incoming;
+        vec3 energy=PlanetAnalyticEnergy(planet,light,at,radial,altitude,incoming);
+        float mu=dot(normal,incoming);
+        if(mu>0.0)
+            downward+=energy*mu*(exp(-directAbove/mu)-exp(-diffuseAbove/mu));
+        else if(mu<0.0)
+            upward+=energy*(-mu)*(exp(directBelow/mu)-exp(diffuseBelow/mu));
+    }
+}
+
+vec3 PlanetCloudGroundLight(uint index,vec3 radial,float altitude,vec3 diffuseDepth)
 {
     PlanetData planet=Planets[index].Surface;
     vec3 normal=PlanetSurfaceNormal(planet,radial);
@@ -187,11 +219,30 @@ vec3 PlanetCloudGroundLight(uint index,vec3 radial,float altitude)
         PlanetLight light=PlanetLight(PlanetLightValues[at],PlanetLightValues[at+1u],PlanetLightValues[at+2u]);
         vec3 incoming;
         vec3 energy=PlanetAnalyticEnergy(planet,light,at,radial,altitude,incoming);
-        if(any(greaterThan(energy,vec3(0.0))))
-            irradiance+=energy*max(0.0,dot(normal,incoming))
-                *PlanetCloudCachedTransmission(index,source,radial,altitude,position,incoming,0.0);
+        float mu=dot(normal,incoming);
+        if(mu>0.0) irradiance+=energy*mu*exp(-diffuseDepth/mu);
     }
     return irradiance;
+}
+
+struct PlanetGasLeg
+{
+    vec3 Filter;
+    vec3 Source;
+    vec3 Direct;
+};
+
+// Separate attenuation of incident sky light from new gas scattering.
+// When the angular field falls faster than mu=1/2 transport can explain,
+// the deficit is extra loss on entry, never negative volume emission.
+PlanetGasLeg PlanetGasThroughCloud(vec3 start,vec3 end,vec3 airTransmission,
+    vec3 airIntegral,vec3 fullIntegral)
+{
+    vec3 expected=start*airTransmission;
+    bvec3 loss=lessThan(end,expected);
+    vec3 entryFilter=mix(vec3(1.0),end,loss)/mix(vec3(1.0),expected,loss);
+    vec3 source=max(end-expected,vec3(0.0))/airIntegral;
+    return PlanetGasLeg(entryFilter,source,source*fullIntegral);
 }
 
 void main()
@@ -220,7 +271,7 @@ void main()
         ColumnGroundAlbedo=vec3(0.0);
         if(planet.Shape.w>0.0)
         {
-            PlanetGroundSample ground=PlanetReadGround(index,radial,0.0);
+            PlanetGroundSample ground=PlanetReadGround(index,radial,0.0,0.0);
             ColumnGroundHeight=planet.Ocean.x>0.0 ? max(ground.Height,planet.Terrain.z) : ground.Height;
             ColumnGroundAlbedo=PlanetHasWaterReflection(planet) ? ground.Albedo*(1.0-ground.Water) : ground.Albedo;
         }
@@ -270,14 +321,16 @@ void main()
     if(gas) absorption=gasExtinction;
     vec3 moment=gas ? vec3(0.0) : planet.MieScattering.rgb*(density.y*planet.MieExtinction.w);
     // One filtered query shares mixed-phase plume, weather and ground clipping.
-    vec4 amount=PlanetCloudDensities(index,radial,middle,planet.Shape.x/32.0,15u,true);
-    vec3 cloudExtinction=vec3(0.0);
+    vec4 straight;
+    vec4 amount=PlanetCloudDensities(index,radial,middle,planet.Shape.x/32.0,15u,true,false,true,straight);
+    vec3 cloudExtinction=vec3(0.0),beamExtinction=vec3(0.0);
     for(uint layer=0u;layer<4u;++layer)
     {
         PlanetCloudLayer cloud=PlanetLocalCloudOptics(index,layer,radial);
         // The diffuse grid cannot resolve individual towers. Sampling their
         // point density aliases fine geometry into kilometre-scale lighting.
         cloudExtinction+=amount[layer]*cloud.Extinction.rgb;
+        beamExtinction+=straight[layer]*cloud.Extinction.rgb;
         absorption+=amount[layer]*(cloud.Extinction.rgb-cloud.Scattering.rgb);
         scattering+=amount[layer]*cloud.Scattering.rgb;
         moment+=amount[layer]*cloud.Scattering.rgb
@@ -288,18 +341,110 @@ void main()
     vec3 extinction=scattering+absorption;
     float metric=1.0/length(PlanetDensityPosition(planet,radial));
     vec3 cellDepth=(hi-lo)*metric*cloudExtinction;
-    CloudColumnDepth[lane]=cellDepth;
+    // One spherical lighting query per distinct height. The last lane
+    // at a height owns its values, plus lane zero for the lower boundary.
+    if(gas && (hi>lo || lane==0u || lane==63u))
+        PlanetSphericalGasField(index,radial,lo,bottom,GasUpAtHeight[lane],GasDownAtHeight[lane]);
+    barrier();
+
+    PlanetGasLeg rising=PlanetGasLeg(vec3(1.0),vec3(0.0),vec3(0.0));
+    PlanetGasLeg falling=rising;
+    vec3 floorLight=vec3(0.0),skyLight=vec3(0.0);
+    vec3 through=vec3(1.0);
+    if(gas)
+    {
+        floorLight=GasUpAtHeight[0];
+        skyLight=GasDownAtHeight[63];
+        if(hi>lo)
+        {
+            uint next=lane+1u;
+            while(next<63u && Heights[next+1u]==hi) ++next;
+            vec3 air=2.0*(hi-lo)*metric*gasExtinction;
+            vec3 total=air+2.0*cellDepth;
+            vec3 airT=exp(-air);
+            vec3 airIntegral=PlanetSegmentIntegral(air);
+            vec3 fullIntegral=PlanetSegmentIntegral(total);
+            through=exp(-total);
+            rising=PlanetGasThroughCloud(GasUpAtHeight[lane],GasUpAtHeight[next],
+                airT,airIntegral,fullIntegral);
+            falling=PlanetGasThroughCloud(GasDownAtHeight[next],GasDownAtHeight[lane],
+                airT,airIntegral,fullIntegral);
+        }
+    }
+    barrier();
+
+    // An unscattered interval carries F -> a F + b. Compose both directions
+    // alongside the depth scans. The clear endpoints can now store b.
+    if(gas)
+    {
+        GasThroughUp[lane]=through*rising.Filter;
+        GasThroughDown[lane]=through*falling.Filter;
+        GasUpAtHeight[lane]=rising.Direct;
+        GasDownAtHeight[lane]=falling.Direct;
+    }
+    DepthUp[lane]=cellDepth;
+    DepthDown[lane]=cellDepth;
+    BeamUp[lane]=BeamDown[lane]=(hi-lo)*metric*beamExtinction;
     barrier();
     for(uint step=1u;step<64u;step*=2u)
     {
-        vec3 depth=CloudColumnDepth[lane];
-        if(lane>=step) depth+=CloudColumnDepth[lane-step];
+        vec3 forward=DepthUp[lane],reverse=DepthDown[lane];
+        vec3 beamForward=BeamUp[lane],beamReverse=BeamDown[lane];
+        vec3 a,b,c,d;
+        if(gas)
+        {
+            a=GasThroughUp[lane];
+            b=GasUpAtHeight[lane];
+            c=GasThroughDown[lane];
+            d=GasDownAtHeight[lane];
+        }
+        if(lane>=step)
+        {
+            forward+=DepthUp[lane-step];
+            beamForward+=BeamUp[lane-step];
+            if(gas)
+            {
+                b+=a*GasUpAtHeight[lane-step];
+                a*=GasThroughUp[lane-step];
+            }
+        }
+        if(lane+step<64u)
+        {
+            reverse+=DepthDown[lane+step];
+            beamReverse+=BeamDown[lane+step];
+            if(gas)
+            {
+                d+=c*GasDownAtHeight[lane+step];
+                c*=GasThroughDown[lane+step];
+            }
+        }
         barrier();
-        CloudColumnDepth[lane]=depth;
+        DepthUp[lane]=forward;
+        DepthDown[lane]=reverse;
+        BeamUp[lane]=beamForward;
+        BeamDown[lane]=beamReverse;
+        if(gas)
+        {
+            GasThroughUp[lane]=a;
+            GasUpAtHeight[lane]=b;
+            GasThroughDown[lane]=c;
+            GasDownAtHeight[lane]=d;
+        }
         barrier();
     }
-    vec3 cloudBelow=lane>0u ? CloudColumnDepth[lane-1u] : vec3(0.0);
-    vec3 cloudAbove=max(vec3(0.0),CloudColumnDepth[63u]-CloudColumnDepth[lane]);
+    vec3 cloudBelow=lane>0u ? DepthUp[lane-1u] : vec3(0.0);
+    vec3 cloudAbove=lane<63u ? DepthDown[lane+1u] : vec3(0.0);
+    vec3 gasUp=vec3(0.0),gasDown=vec3(0.0);
+    vec3 incidentUp=vec3(0.0),incidentDown=vec3(0.0);
+    if(gas)
+    {
+        gasUp=lane>0u ? GasThroughUp[lane-1u]*floorLight+GasUpAtHeight[lane-1u] : floorLight;
+        gasDown=GasThroughDown[lane]*skyLight+GasDownAtHeight[lane];
+        incidentUp=gasUp*rising.Filter;
+        if(lane<63u)
+            incidentDown=(GasThroughDown[lane+1u]*skyLight+GasDownAtHeight[lane+1u])*falling.Filter;
+    }
+
     vec3 upSource=vec3(0.0),downSource=vec3(0.0);
     vec3 beamUp=vec3(0.0),beamDown=vec3(0.0);
     if(hi>lo)
@@ -316,35 +461,13 @@ void main()
         upSource+=6.283185307179586*intrinsic;
         downSource+=6.283185307179586*intrinsic;
     }
-    // Sorting creates coincident ground/cloud nodes and unused top nodes.
-    // Only the final lane at a physical height contracts the source list.
-    if(hi>lo || lane==63u)
-        PlanetSphericalGasField(index,radial,lo,GasMeanAtHeight[lane],GasUpAtHeight[lane],GasDownAtHeight[lane]);
-    barrier();
-    uint owner=lane;
-    while(owner<63u && Heights[owner+1u]==lo) ++owner;
-    vec3 gasMean=GasMeanAtHeight[owner];
-    vec3 gasUp=GasUpAtHeight[owner];
-    vec3 gasDown=GasDownAtHeight[owner];
-    if(gas)
-    {
-        vec3 position=planet.Shape.x*PlanetPhysicalPosition(planet,radial*(1.0+lo/planet.Shape.x));
-        vec3 normal=PlanetSurfaceNormal(planet,radial);
-        vec3 aboveCloud=PlanetCloudTransmission(index,position,normal,0.0);
-        PlanetLocalRay inward=PlanetMakeLocalRay(planet,position,vec3(0.0),-normal);
-        float groundDistance=PlanetGroundDistance(planet.Shape.x+PlanetOpaqueHeight(planet),
-            max(0.0,lo-PlanetOpaqueHeight(planet)),inward.Mu)/inward.MetricLength;
-        vec3 belowCloud=PlanetCloudSegmentTransmission(index,inward,0.0,max(0.0,groundDistance),0.0);
-        // One gas/cloud feedback iteration. Gas transport is spherical and
-        // black-ground; this local solve owns cloud and ground reflection.
-        gasMean*=0.5*(aboveCloud+belowCloud);
-        gasUp*=belowCloud;
-        gasDown*=aboveCloud;
-        upSource+=6.283185307179586*scattering*gasMean;
-        downSource+=6.283185307179586*scattering*gasMean;
-    }
+    // The output plane is lo, including any coincident height nodes.
+    vec3 splitUp=vec3(0.0),splitDown=vec3(0.0);
+    if(lane==0u || Ids[lane]<PlanetCloudFluxNodes)
+        PlanetCloudBeamPartition(index,radial,lo,DepthDown[lane],BeamDown[lane],
+            cloudBelow,lane>0u ? BeamUp[lane-1u] : vec3(0.0),splitUp,splitDown);
     vec3 surfaceLight=vec3(0.0);
-    if(lane==0u && planet.Shape.w>0.0) surfaceLight=PlanetCloudGroundLight(index,radial,bottom)+gasDown;
+    if(lane==0u && planet.Shape.w>0.0) surfaceLight=PlanetCloudGroundLight(index,radial,bottom,DepthDown[0])+gasDown;
     vec3 up=vec3(0.0),down=vec3(0.0);
     for(int channel=0;channel<3;++channel)
     {
@@ -353,8 +476,24 @@ void main()
         {
             vec2 probability=PlanetCloudProbabilities(scattering[channel],absorption[channel]);
             float g=scattering[channel]>0.0 ? moment[channel]/scattering[channel] : 0.0;
-            slab=PlanetUniformLayerLoss((hi-lo)*metric*extinction[channel],probability.x,probability.y,g,
-                upSource[channel]/extinction[channel],downSource[channel]/extinction[channel]);
+            float depth=(hi-lo)*metric*extinction[channel];
+            vec2 sources=vec2(upSource[channel],downSource[channel])/extinction[channel];
+            bool illuminated=gas && cellDepth[channel]>0.0;
+            if(illuminated)
+                sources+=vec2(rising.Source[channel],falling.Source[channel])/depth;
+            slab=PlanetUniformLayerLoss(depth,probability.x,probability.y,g,sources.x,sources.y);
+            // For the hemispheric closure mu=1/2 and the backscatter fraction
+            // (1-g)/2 give R and T-exp(-2*tau), without subtracting two bright
+            // through beams. Only scattered energy enters the local stack.
+            if(illuminated)
+            {
+                vec2 feedback=PlanetBeamLayerClosedLoss(depth,
+                    probability.x,probability.y,g,0.5,0.5*(1.0-g)).zw;
+                slab.SourceUp+=feedback.x*incidentDown[channel]+feedback.y*incidentUp[channel]
+                    -rising.Direct[channel];
+                slab.SourceDown+=feedback.x*incidentUp[channel]+feedback.y*incidentDown[channel]
+                    -falling.Direct[channel];
+            }
             slab.SourceUp+=beamUp[channel];
             slab.SourceDown+=beamDown[channel];
         }
@@ -384,10 +523,19 @@ void main()
         vec2 flux=PlanetLayerInterfaceFlux(Above[lane],lane>0u ? Below[lane-1u] : boundary);
         up[channel]=flux.x;
         down[channel]=flux.y;
+        // If the inferred holes carry more than all forward scatter,
+        // the newly exposed surface absorbs a fraction of that excess.
+        if(lane==0u)
+            FloorLoss[channel]=(1.0-albedo)*max(0.0,splitDown[channel]-flux.y-gasDown[channel]);
         barrier();
     }
-    up+=gasUp;
-    down+=gasDown;
+    up+=gasUp-splitUp-FloorLoss;
+    down+=gasDown-splitDown;
+    // The smallest equal increment keeps both hemispheres nonnegative
+    // while leaving net irradiance, hence each slab's absorption, intact.
+    vec3 deficit=min(vec3(0.0),min(up,down));
+    up-=deficit;
+    down-=deficit;
     if(Ids[lane]<PlanetCloudFluxNodes)
     {
         uint columns=uint(imageSize(PlanetCloudFluxImage).x)/65u;

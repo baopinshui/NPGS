@@ -4,6 +4,7 @@
 #include "WorldBinaryData.h"
 #include <glm/glm.hpp>
 #include "ConicOrbit.h"
+#include "TiltedRemnant.h"
 
 namespace Npgs::World::Binary
 {
@@ -35,6 +36,7 @@ struct FBinaryMotion
                          FirstCharge, SecondCharge, glm::dvec3(0, 1, 0), Separation);
         if (Mass > 0.0 && SecondMass > 0.0)
         {
+            SYS.tc = std::numeric_limits<double>::infinity();
             if (History.Trajectory)
             {
                 ConicId = History.Id;
@@ -56,20 +58,57 @@ struct FBinaryMotion
 
     void RefreshConicRemnant()
     {
+        // A history publishes its final state once. Each joint owns its own
+        // charge-dependent readout even if it shares a trajectory with another.
+        if (std::isfinite(SYS.tc))
+            return;
         SYS.tc = ConicTrajectory->MergerEnd * SYS.m;
         if (std::isfinite(SYS.tc))
         {
-            SYS.M_fin = SYS.m * (1.0 + SYS.eta * ConicTrajectory->FinalEnergy);
-            SYS.Q_fin_star = (SYS.bh1.Q_star * SYS.bh1.M + SYS.bh2.Q_star * SYS.bh2.M) / SYS.M_fin;
+            auto HasHorizon = [](const BlackHoleBase& Body) {
+                return glm::dot(Body.a_star_up, Body.a_star_up) + Body.Q_star * Body.Q_star <= 1.0;
+            };
+            const bool BothBlackHoles = HasHorizon(SYS.bh1) && HasHorizon(SYS.bh2);
+            const auto& Orbit = ConicTrajectory->Model;
+            const double Weight = BothBlackHoles ? Orbit.CircularWeight : 0.0;
+            const double Em = 1.0 + SYS.eta * ConicTrajectory->FinalEnergy;
             auto J = ConicTrajectory->FinalAngular;
-            SYS.a_fin_up = glm::dvec3(J.x,J.y,J.z) * (SYS.m * SYS.m / (SYS.M_fin * SYS.M_fin));
+            double Mass = Em;
+            if (Weight > 0.0)
+            {
+                // Retain the scalar calibration at r=3, then transport the spin
+                // direction to the end of the numerical precession history.
+                auto Predict = [&](const Conic::FTrajectory::FSpinFrame& Frame) {
+                    return Conic::FitTiltedRemnant(Orbit.PrimaryFraction, Frame.First, Frame.Second,
+                                                   Frame.Normal, SYS.bh1.Q_star, SYS.bh2.Q_star);
+                };
+                const auto& History = *ConicTrajectory;
+                auto End = Predict(History.SpinFrame(History.Last.State));
+                auto Fit = Orbit.Contact < 3.0 ? Predict(History.Reference) : End;
+                double Axis = Conic::Length(End.Spin);
+                if (Axis > 0.0)
+                    Fit.Spin = End.Spin * (Conic::Length(Fit.Spin) / Axis);
+
+                // Interpolate mass and angular momentum in the same initial units.
+                Mass = std::lerp(Em, Fit.MassFraction, Weight);
+                J = J * (1.0 - Weight) + Fit.Spin * (Weight * Fit.MassFraction * Fit.MassFraction);
+            }
+            SYS.M_fin = SYS.m * Mass;
+            SYS.a_fin_up = glm::dvec3(J.x, J.y, J.z) / (Mass * Mass);
+
+            SYS.Q_fin_star = (SYS.bh1.Q_star * SYS.bh1.M + SYS.bh2.Q_star * SYS.bh2.M) / SYS.M_fin;
             auto Center = ConicTrajectory->MergerCenter;
             auto Kick = ConicTrajectory->KickVelocity;
             SYS.MergerCenter = SYS.m * glm::dvec3(Center.x,Center.y,Center.z);
             SYS.v_kick_up = glm::dvec3(Kick.x,Kick.y,Kick.z);
-            double Limit = std::sqrt(std::max(0.0, 0.998 * 0.998 - SYS.Q_fin_star * SYS.Q_fin_star));
-            double Magnitude = glm::length(SYS.a_fin_up);
-            if (Magnitude > Limit) SYS.a_fin_up *= Limit / Magnitude;
+
+            // Keep the remnant bound only for two Kerr-Newman black holes, including extremality.
+            if (BothBlackHoles)
+            {
+                double Limit = std::sqrt(std::max(0.0, 0.998 * 0.998 - SYS.Q_fin_star * SYS.Q_fin_star));
+                double Magnitude = glm::length(SYS.a_fin_up);
+                if (Magnitude > Limit) SYS.a_fin_up *= Limit / Magnitude;
+            }
         }
     }
 
@@ -104,6 +143,8 @@ struct FBinaryMotion
         }
     }
 
+#include "RingParameters.inl"
+
     Kinematics ConicKinematics(double Time)
     {
         double NormalizedTime = Time / SYS.m;
@@ -116,28 +157,46 @@ struct FBinaryMotion
         }
         auto Jet = ConicTrajectory->Evaluate(NormalizedTime);
         RefreshConicRemnant();
-        double U = std::clamp((Time / SYS.m - ConicTrajectory->MergerStart) / 16.0, 0.0, 1.0);
-        double KickWeight = U * U * U * (10.0 + U * (-15.0 + 6.0 * U));
         auto Center = SYS.m * glm::dvec3(Jet.Position[9],Jet.Position[10],Jet.Position[11]);
         auto Velocity = glm::dvec3(Jet.Velocity[9],Jet.Velocity[10],Jet.Velocity[11]);
         auto Position = SYS.m * glm::dvec3(Jet.Position[0],Jet.Position[1],Jet.Position[2]);
         auto Rate = glm::dvec3(Jet.Velocity[0],Jet.Velocity[1],Jet.Velocity[2]);
         ConicPointCenter = Center;
         ConicPointVelocity = Velocity;
-        double Phase = KickWeight;
         Kinematics Result;
         Result.X1_up = Center + (SYS.bh2.M / SYS.m) * Position;
         Result.X2_up = Center - (SYS.bh1.M / SYS.m) * Position;
         Result.V1_up = Velocity + (SYS.bh2.M / SYS.m) * Rate;
         Result.V2_up = Velocity - (SYS.bh1.M / SYS.m) * Rate;
-        Result.a1_up = glm::mix(glm::dvec3(Jet.Position[3],Jet.Position[4],Jet.Position[5]) * (SYS.m*SYS.m/SYS.bh1.M), SYS.M_fin * SYS.a_fin_up, Phase);
-        Result.a2_up = glm::mix(glm::dvec3(Jet.Position[6],Jet.Position[7],Jet.Position[8]) * (SYS.m*SYS.m/SYS.bh2.M), SYS.M_fin * SYS.a_fin_up, Phase);
-        Result.M1 = glm::mix(SYS.bh1.M, 0.5 * SYS.M_fin, Phase);
-        Result.M2 = glm::mix(SYS.bh2.M, 0.5 * SYS.M_fin, Phase);
-        double Charge = SYS.Q_fin_star * SYS.M_fin * std::numbers::sqrt2_v<double> * 0.5;
-        Result.Q1 = glm::mix(SYS.bh1.Q_star * SYS.bh1.M, Charge, Phase);
-        Result.Q2 = glm::mix(SYS.bh2.Q_star * SYS.bh2.M, Charge, Phase);
-        Result.alpha = Phase;
+        Result.IsRemnant = NormalizedTime >= ConicTrajectory->MergerEnd;
+        if (Result.IsRemnant)
+        {
+            Result.a1_up = Result.a2_up = SYS.M_fin * SYS.a_fin_up;
+            Result.M1 = Result.M2 = 0.5 * SYS.M_fin;
+            Result.Q1 = Result.Q2 = SYS.Q_fin_star * SYS.M_fin * std::numbers::sqrt2_v<double> * 0.5;
+            Result.InteractionMass = glm::dvec2(SYS.M_fin);
+        }
+        else if (NormalizedTime > ConicTrajectory->MergerStart)
+        {
+            auto P = RingParameters(Jet, NormalizedTime).Position;
+            Result.a1_up = SYS.m * glm::dvec3(P[0], P[1], P[2]);
+            Result.a2_up = SYS.m * glm::dvec3(P[4], P[5], P[6]);
+            Result.M1 = SYS.m * P[3];
+            Result.M2 = SYS.m * P[7];
+            Result.Q1 = SYS.m * P[8];
+            Result.Q2 = SYS.m * P[9];
+            Result.InteractionMass = SYS.m * glm::dvec2(P[10], P[11]);
+        }
+        else
+        {
+            Result.a1_up = glm::dvec3(Jet.Position[3], Jet.Position[4], Jet.Position[5]) * (SYS.m * SYS.m / SYS.bh1.M);
+            Result.a2_up = glm::dvec3(Jet.Position[6], Jet.Position[7], Jet.Position[8]) * (SYS.m * SYS.m / SYS.bh2.M);
+            Result.M1 = SYS.bh1.M;
+            Result.M2 = SYS.bh2.M;
+            Result.Q1 = SYS.bh1.Q_star * SYS.bh1.M;
+            Result.Q2 = SYS.bh2.Q_star * SYS.bh2.M;
+            Result.InteractionMass = glm::dvec2(Result.M1, Result.M2);
+        }
         Result.EarliestSourceTime = Result.LatestSourceTime = Time;
         return Result;
     }

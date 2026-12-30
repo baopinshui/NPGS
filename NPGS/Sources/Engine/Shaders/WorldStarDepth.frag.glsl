@@ -1,3 +1,9 @@
 #version 450
 #pragma shader_stage(fragment)
-void main() {}
+#include "WorldScene_parameters.glsl"
+#include "Common/WorldOrbitDepth.glsl"
+
+void main()
+{
+    if (WorldNeedsOrbitDepth()) WorldStoreOrbitDepth(gl_FragCoord.z);
+}

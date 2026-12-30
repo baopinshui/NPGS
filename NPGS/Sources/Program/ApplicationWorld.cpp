@@ -662,10 +662,10 @@ World::FWorldObserver FApplication::ReadCameraGeodesic(const FSingleCameraFrame*
     World::FLocalObserver Local;
     Local.Event = glm::dvec4(_Geodesic.State[0], _Geodesic.State[1], _Geodesic.State[2],
                             _Geodesic.State[3] - Single->TimeOffset);
-    Local.Frame = _Geodesic.OpticalFrame();
+    Local.Carrier = _Geodesic.KerrCameraBaseFrame(Single->A, Single->Q2);
+    Local.Frame = _Geodesic.OpticalFrame(Local.Carrier);
     Local.OpticalScale = _Geodesic.OpticalScale();
     Local.CausalSign = _Geodesic.UsesSpacelikeView() ? 1 : -1;
-    Local.Carrier = _Geodesic.CameraBaseFrame();
     if (Local.CausalSign > 0) std::swap(Local.Carrier[0], Local.Carrier[3]);
     Local.HasCarrier = true;
     return World::ToWorldObserver(Single->Chart, Local);
@@ -881,7 +881,8 @@ void FApplication::InitializeWorldScene()
         _Settings.BlackHoleArgs.Grid = std::clamp(std::atoi(Grid), 0, 1);
     // 旧回归场景由环境变量启用；默认数据来自演示目录。
     if (!std::getenv("NPGS_WORLD_TEST_SCENE") &&
-        (!std::getenv("NPGS_WORLD_SMOKE") || std::getenv("NPGS_CATALOG_SMOKE")))
+        (!std::getenv("NPGS_WORLD_SMOKE") || std::getenv("NPGS_CATALOG_SMOKE")
+            || std::getenv("NPGS_GEODESIC_SMOKE")))
     {
         _World.Catalog = std::make_unique<World::FStellarCatalog>();
         try { _World.Catalog->Generate(); }
@@ -985,12 +986,6 @@ void FApplication::InitializeWorldScene()
     {
         _World.Paused = false;
         _World.PlaybackRate = 1.0;
-        _FreeCamera->SetCameraMode(false);
-        SetWorldReference(World::NoObject);
-    }
-    if (std::getenv("NPGS_GEODESIC_SMOKE"))
-    {
-        _World.Paused = true;
         _FreeCamera->SetCameraMode(false);
         SetWorldReference(World::NoObject);
     }
@@ -1517,7 +1512,6 @@ void FApplication::UpdateWorldParameters()
         std::ofstream SceneFile(std::filesystem::path(Directory) / "catalog-scene.bin", std::ios::binary);
         SceneFile.write(reinterpret_cast<const char*>(&_World.Gpu), sizeof(_World.Gpu));
     }
-    _Renderer->UploadWorldScene(_World.Gpu, Surfaces);
     if (_World.Catalog && !_World.Gpu.OtherUniverse() && !_bHideUIAndMouse
         && std::abs(glm::determinant(glm::dmat4(_World.Gpu.CameraFrame))) > 1e-20)
     {
@@ -1531,6 +1525,7 @@ void FApplication::UpdateWorldParameters()
             _World.Scene.GetParameters().HoleRadiusMeters, _World.TimeSeconds, View, _Renderer->GetGuideSettings()));
     }
     else _Renderer->SetWorldGuides({});
+    _Renderer->UploadWorldScene(_World.Gpu, Surfaces);
     if (_BlackHoleDemo && !_DemoBinary) CapturePenroseFrame();
 #endif
 }
@@ -1793,7 +1788,33 @@ void FApplication::UpdateWorldClock()
         }
         else
         {
-            if (_World.Catalog)
+            if (std::getenv("NPGS_GEODESIC_SMOKE"))
+            {
+                // 从实际目录的静止镜头出发，沿视线起步，在类空段翻转时间投影。
+                auto Single = SingleCameraFrame();
+                double A = Single ? Single->A : 0.0;
+                double Q = Single ? std::sqrt(std::abs(Single->Q2)) : 0.0;
+                double Rapidity = std::atanh(.995);
+                auto Look = _FreeCamera->GetOrientation();
+                if (Next == 1 || Next == 6) ToggleWorldGeodesic();
+                if (Next == 2) _Geodesic.ApplyRapidity(Rapidity, true, Look, A, Q);
+                if (Next == 4)
+                {
+                    _Geodesic.LookSpacelike(.035, -.02);
+                    _Geodesic.RollSpacelike(.45);
+                    _Geodesic.ApplyRapidity(2 * Rapidity, true, Look, A, Q);
+                }
+                if (Next == 3 || Next == 4)
+                {
+                    if (!_Geodesic.StartCausalBridge(A, Q)) throw std::runtime_error("World manual bridge unavailable");
+                    _Geodesic.AdvanceBridge(FGeodesicCamera::BridgeDuration);
+                }
+                if (Next == 5 && (!_World.ObserverValid || _World.Gpu.CausalSign != -1
+                    || !_Geodesic.IsPastDirected() || !(_Geodesic.Tangent().w < 0)
+                    || !(_World.Gpu.CameraFrame[0].w > 0) || _World.Gpu.CameraTopology.w != -1))
+                    throw std::runtime_error("Expected past-directed motion, future-directed photons and negative receiver energy");
+            }
+            else if (_World.Catalog)
             {
                 if (std::getenv("NPGS_VISIBILITY_SMOKE"))
                 {
@@ -1861,25 +1882,6 @@ void FApplication::UpdateWorldClock()
                         throw std::runtime_error("Orbit reference switch moved the camera");
                     // 转心平滑尚未结束时不要求居中；第五幅使用最终锁定姿态。
                     _FreeCamera->TeleportOrbit(30.0f, 70.0f);
-                }
-            }
-            else if (std::getenv("NPGS_GEODESIC_SMOKE"))
-            {
-                if (Next == 1 || Next == 4) ToggleWorldGeodesic();
-                if (Next == 2)
-                {
-                    auto Parameters = World::MakeCpuScene(_World.Scene, _World.Observer, _World.TimeSeconds);
-                    auto Metric = World::EvaluateWorldMetric(Parameters, Parameters.CameraEvent);
-                    auto Reference = -Metric.Inverse[3] / std::sqrt(-Metric.Inverse[3][3]);
-                    World::BuildWorldObserver(Parameters, Parameters.CameraEvent, Reference, _World.Observer);
-                    _Geodesic.SetFrame(Parameters.CameraEvent, _World.Observer.Frame / _World.Observer.OpticalScale, -1);
-                    _Geodesic.ApplyRapidity(std::atanh(.995), false, glm::quat(1, 0, 0, 0), 0.0, 0.0);
-                    _FreeCamera->SetOrientation(glm::quat(1, 0, 0, 0));
-                }
-                if (Next == 3)
-                {
-                    if (!_Geodesic.StartCausalBridge(0.0, 0.0)) throw std::runtime_error("World manual bridge unavailable");
-                    _Geodesic.AdvanceBridge(Npgs::FGeodesicCamera::BridgeDuration);
                 }
             }
             else if (std::getenv("NPGS_FREE_NAVIGATION_SMOKE"))
@@ -2294,8 +2296,13 @@ void FApplication::DrawWorldUI()
     if (_bGeodesicMode)
     {
         auto Single = SingleCameraFrame();
-        ImGui::Text("相对局部参考速度：%.6g c", _Geodesic.LocalSpeed(
-            Single ? Single->A : 0.0, Single ? std::sqrt(std::abs(Single->Q2)) : 0.0));
+        bool HasStaticObserver;
+        double Speed = _Geodesic.LocalSpeed(Single ? Single->A : 0.0,
+            Single ? std::sqrt(std::abs(Single->Q2)) : 0.0, &HasStaticObserver);
+        if (std::isnan(Speed)) ImGui::TextUnformatted("静态参考速度未定义");
+        else if (!HasStaticObserver) ImGui::Text("速度参数 %.6g c", Speed);
+        else ImGui::Text("静态参考速度 %.6g c", Speed);
+        DrawTimeDirectionHint();
         if (_Geodesic.UsesSpacelikeView())
         {
             int Mode = _Geodesic.SpacelikeMode;

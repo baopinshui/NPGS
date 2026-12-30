@@ -9,6 +9,7 @@
 
 #include "WorldScene_camera.glsl"
 #include "WorldScene_proxy.glsl"
+#include "Common/WorldOrbitDepth.glsl"
 
 layout(location = 0) flat in int SurfaceIndex;
 layout(location = 0, index = 0) out vec4 FragColor;
@@ -46,6 +47,22 @@ void main()
     WorldAddOffset(entry, entryLow, distanceLow * direction);
     WorldFinishSurface(SurfaceIndex, Scene.CameraEvent, vec4(0.0), entry, entryLow, end, endLow, ray.Momentum, ray);
     gl_FragDepth = WorldDepthEncode(distance);
+    if (WorldNeedsOrbitDepth() && all(equal(ray.Transmittance, vec3(0.0))))
+    {
+        WorldSurface surface = WorldGetSurface(SurfaceIndex);
+        if (!WorldSurfaceIsVolume(surface)) WorldStoreOrbitDepth(gl_FragDepth);
+        else if (surface.Material == WorldGiantMaterial)
+        {
+            vec3 localDirection;
+            float anchor, anchorLow;
+            vec3 origin = WorldSurfaceClosest(surface, Scene.CameraEvent, vec4(0.0), direction,
+                localDirection, anchor, anchorLow);
+            vec3 roots = SpheroidInterval(origin, localDirection, surface.Radius, surface.ShapeAxis);
+            float reference = anchor + (anchorLow + roots.x);
+            if (roots.z > 0.0 && reference >= 0.0 && reference <= maximum)
+                WorldStoreOrbitDepth(WorldDepthEncode(reference));
+        }
+    }
     FragColor = vec4(ray.Radiance, 1.0);
     FragTransmission = vec4(ray.Transmittance, 0.0);
     if (Scene.Debug == 7)

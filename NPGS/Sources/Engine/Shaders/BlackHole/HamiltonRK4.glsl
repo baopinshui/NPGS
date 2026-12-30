@@ -8,7 +8,8 @@ bool SamePhotonMotion(Kinematics a, Kinematics b)
     return a.X1_up == b.X1_up && a.X2_up == b.X2_up
         && a.V1_up == b.V1_up && a.V2_up == b.V2_up
         && a.a1_up == b.a1_up && a.a2_up == b.a2_up
-        && a.M1 == b.M1 && a.M2 == b.M2 && a.Q1 == b.Q1 && a.Q2 == b.Q2 && a.alpha == b.alpha;
+        && a.M1 == b.M1 && a.M2 == b.M2 && a.Q1 == b.Q1 && a.Q2 == b.Q2
+        && a.InteractionMass == b.InteractionMass && a.IsRemnant == b.IsRemnant;
 }
 
 #endif
@@ -274,15 +275,14 @@ float MeanGravityFade(vec3 first, vec3 second, float mass)
 // 两成员沿当前切向预测本步末的位置，只用于选取本步冻结的淡出系数。
 vec2 PredictedMeanGeometryFade(BinaryGeometry geometry, vec4 tangent, float step)
 {
-    float scale = 1.0 + geometry.Motion.alpha;
     KerrData first = geometry.First;
     KerrData second = geometry.Second;
     vec3 firstRate = tangent.xyz + first.BoostK * dot(first.Velocity, tangent.xyz) * first.Velocity
         - first.Gamma * tangent.w * first.Velocity;
     vec3 secondRate = tangent.xyz + second.BoostK * dot(second.Velocity, tangent.xyz) * second.Velocity
         - second.Gamma * tangent.w * second.Velocity;
-    return vec2(MeanGravityFade(first.Position, first.Position + step * firstRate, scale * geometry.Motion.M1),
-        MeanGravityFade(second.Position, second.Position + step * secondRate, scale * geometry.Motion.M2));
+    return vec2(MeanGravityFade(first.Position, first.Position + step * firstRate, geometry.Motion.InteractionMass.x),
+        MeanGravityFade(second.Position, second.Position + step * secondRate, geometry.Motion.InteractionMass.y));
 }
 
 #include "HamiltonStep.glsl"

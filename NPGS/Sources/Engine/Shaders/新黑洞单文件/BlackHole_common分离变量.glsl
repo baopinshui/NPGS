@@ -2182,8 +2182,9 @@ void InitializeSeparatedRay(vec3 X, vec4 P, float af, float qf, float Side, bool
     } else {
         vec2 lp = PairDot(l, p), p2 = PairDot(p, p), lpe = PairAdd(lp, energy);
         vec2 h = PairAdd(PairAdd(p2, -PairMul(energy, energy)), -PairMul(f, PairMul(lpe, lpe)));
-        if (f.x > 1.0 && abs(P.w) < 0.001 * length(P.xyz)) {
-            // 沿类光约束的空间法向修正，零能时也不会塌到零动量解。
+        if (f.x > 1.0) {
+            // 能层内固定 E 时，沿 p 缩放可能选到接近零动量的另一根。
+            // 改沿 ∂H/∂p = k 的空间分量修正，E 穿过零时仍保留原来的光线方向。
             mat3x2 normal = PairVectorAdd(p, -PairScale(l, PairMul(f, lpe)));
             vec2 norm = PairDot(normal, normal), ln = PairDot(l, normal);
             vec2 coefficient = PairAdd(norm, -PairMul(f, PairMul(ln, ln)));
@@ -8702,7 +8703,7 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
     // ----------------------------------------
     KerrGeometry geo;
     ComputeGeometryScalars(X.xyz, PhysicalSpinA, PhysicalQ2, GravityFade, CurrentUniverseSign, isoutgoing, geo);
-    bool RestoreCameraConstants = !Seed.Ready && abs(iSpin) >= 0.5
+    bool RestoreCameraConstants = geo.f <= 1.0 && !Seed.Ready && abs(iSpin) >= 0.5
         && iSpin * iSpin + iQ2 <= 1.0 && iSpin * iSpin + iQ2 >= 0.98
         && iEnableHeatHaze == 0 && iObserverMode == -1 && CameraStartR > 0.25 && CameraStartR < 0.9;
     if (RestoreCameraConstants) {

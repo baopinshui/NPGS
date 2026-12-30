@@ -9,6 +9,14 @@
 #include "PlanetCloudLightGrid.glsl"
 #endif
 
+#ifdef NPGS_PLANET_MEDIUM_PREPARE
+// Green cloud interactions visible to this ray. x is their first height
+// moment (metres), y their probability. Gas and rings only attenuate them.
+// Height, weight, and path distance of visible green cloud scattering.
+// Distance stays well defined at the horizon and discriminates both crossings.
+vec3 PlanetCloudMoment=vec3(0.0);
+#endif
+
 float PlanetCloudRayPhase(uint seed)
 {
 #ifdef NPGS_SKY_CONTENT_BUILD
@@ -55,22 +63,44 @@ vec3 PlanetCloudOpticalCell(uint index,PlanetLocalRay ray,float distance,float f
 
 // Each spectral channel integrates extinction at the original finite cells.
 // Lighting is sampled at the scattering-weighted mean distance in each
-// half-column. The expectation inside a homogeneous cell uses its exponential
+// subcolumn. The expectation inside a homogeneous cell uses its exponential
 // attenuation, including the optically thick entrance skin.
-WorldVolumeResult PlanetOpticalSingleSpecies(uint index,PlanetLocalRay ray,vec3 direction,vec2 interval,
-    vec2 cone,uint samples,uint layers,uint families,bool meanOnly,out bool cloudy)
+WorldVolumeResult PlanetOpticalSingleFamily(uint index,PlanetLocalRay ray,vec3 direction,vec2 interval,
+    vec2 cone,uint samples,uint layers,uint families,bool meanOnly,bool paired,out bool cloudy)
 {
     PlanetData planet=Planets[index].Surface;
-    uint layer=uint(findLSB(layers));
+    uint layer=uint(findLSB(paired ? families&15u : layers));
+    uint child=paired ? bitfieldExtract(families,int(4u+3u*layer),3)-1u : layer;
+    PlanetCloudLayer ice=PlanetClouds[4u*index+child];
     float step=(interval.y-interval.x)/float(samples);
+    uint bankStride=1u;
+    if(paired)
+    {
+        // Dense vertical extinction needs more nodes than horizontal
+        // weather. Project the segment on the tangent plane, splitting
+        // a lighting interval when its traversal can resolve another feature.
+        float mapped=(interval.x+0.5*(interval.y-interval.x))*ray.MetricLength;
+        vec3 radial=normalize(ray.Radial+mapped/(planet.Shape.x+ray.Altitude)*ray.Direction);
+        float mu=dot(radial,ray.Direction);
+        float across=(interval.y-interval.x)*ray.MetricLength*sqrt(max(0.0,1.0-mu*mu));
+        float bins=clamp(ceil(across/cone.x),1.0,float(samples));
+        bankStride=max(1u,(samples/2u)/uint(bins));
+    }
     WorldVolumeResult result=WorldVolume(vec3(0.0),1.0);
     cloudy=false;
     CloudRayPhaseMask=0u;
-    for(uint part=0u;part<2u;++part)
+    // A linked liquid/ice column spans up to three distinct phase ranges.
+    // Retain the two lighting centroids per range of the split solution.
+    uint parts=paired ? 6u : 2u;
+    for(uint part=0u;part<parts;++part)
     {
         vec3 gasWeight=vec3(0.0),cloudWeight=vec3(0.0);
+        vec3 iceWeight=vec3(0.0);
         float firstMoment=0.0,weight=0.0;
-        for(uint cell=part*samples/2u;cell<(part+1u)*samples/2u;++cell)
+        uint first=part*samples/parts,last=(part+1u)*samples/parts;
+        uint nextBank=first;
+        vec4 bank=vec4(0.0);
+        for(uint cell=first;cell<last;++cell)
         {
             float distance=interval.x+(float(cell)+0.5)*step;
             float mapped=distance*ray.MetricLength;
@@ -79,8 +109,30 @@ WorldVolumeResult PlanetOpticalSingleSpecies(uint index,PlanetLocalRay ray,vec3 
             vec3 gasDensity=PlanetDensity(planet,altitude);
             float width=max(cone.x+cone.y*distance,0.5*step);
             PlanetCloudLayer cloud=PlanetClouds[4u*index+layer];
-            float amount;
-            if(cloud.State.w==1u || cloud.State.w==3u)
+            float amount,frozen=0.0;
+            if(paired)
+            {
+                if(cell==nextBank)
+                {
+                    nextBank=min(last,cell+bankStride);
+                    float at=interval.x+0.5*float(cell+nextBank)*step;
+                    vec3 center=normalize(ray.Radial+at*ray.MetricLength/(planet.Shape.x+ray.Altitude)*ray.Direction);
+                    vec3 body=PlanetCloudBodyRadial(index,center);
+                    bank=PlanetReadWeather(index,layer,body);
+                    // Keep the mass ratio separate from the redistributed
+                    // coverage. Only this local record has been divided.
+                    bank.z=bank.x>0.0 ? bank.z/bank.x : 0.0;
+                    bank.xw=PlanetCloudBanks(index,planet,body,planet.State.z^(0x68bc21ebu*(layer+1u)),
+                        max(cone.x+cone.y*at,0.5*step),bank.xw,bank.y,cloud.Shape.y-cloud.Shape.x);
+                }
+                mat4x2 boundaries;
+                vec4 beam;
+                vec4 density=PlanetCloudFamilyDensities(index,radial,altitude,width,layers,families,
+                    false,false,int(layer),bank,boundaries,false,beam,true,false);
+                amount=density[layer];
+                frozen=density[child];
+            }
+            else if(cloud.State.w==1u || cloud.State.w==3u)
             {
                 vec3 body=PlanetCloudBodyRadial(index,radial);
                 vec4 weather=PlanetReadWeather(index,layer,body);
@@ -122,8 +174,9 @@ WorldVolumeResult PlanetOpticalSingleSpecies(uint index,PlanetLocalRay ray,vec3 
                 vec4 suspended=PlanetCloudFamilyDensities(index,radial,altitude,width,layers,families,false,meanOnly,-1,vec4(0.0));
                 amount=suspended[layer];
             }
-            cloudy=cloudy || amount>0.0;
+            cloudy=cloudy || amount>0.0 || frozen>0.0;
             vec3 extinction=PlanetOpticalDepth(planet,gasDensity)+amount*cloud.Extinction.rgb;
+            if(paired) extinction+=frozen*ice.Extinction.rgb;
             vec3 tau=step*extinction,transmission=exp(-tau);
             vec3 integral,location;
             for(int c=0;c<3;++c)
@@ -139,6 +192,20 @@ WorldVolumeResult PlanetOpticalSingleSpecies(uint index,PlanetLocalRay ray,vec3 
             cloudWeight+=aerosol;
             result.Radiance+=integral*(amount*PlanetCloudThermalSource(index,cloud,altitude));
             vec3 scattering=gas+aerosol;
+            if(paired)
+            {
+                vec3 crystals=integral*(frozen*ice.Scattering.rgb);
+                iceWeight+=crystals;
+                scattering+=crystals;
+            }
+#ifdef NPGS_PLANET_MEDIUM_PREPARE
+            // Evaluate the entrance skin at the exponential centroid, not
+            // at the middle of a long, nearly opaque cell.
+            float interaction=scattering.y-gas.y;
+            float centerDistance=mapped+step*ray.MetricLength*(location.y-0.5);
+            float level=PlanetAltitude(planet.Shape.x,ray.Altitude,ray.Mu,centerDistance);
+            PlanetCloudMoment+=interaction*vec3(level,1.0,centerDistance/ray.MetricLength);
+#endif
             float mass=dot(scattering,vec3(1.0));
             firstMoment+=mass*float(cell)+dot(scattering,location);
             weight+=mass;
@@ -147,10 +214,12 @@ WorldVolumeResult PlanetOpticalSingleSpecies(uint index,PlanetLocalRay ray,vec3 
         if(weight>0.0)
         {
             float at=interval.x+step*(firstMoment/weight);
-            uint visible=any(greaterThan(cloudWeight,vec3(0.0))) ? layers : 0u;
+            uint visible=any(greaterThan(cloudWeight,vec3(0.0))) ? 1u<<layer : 0u;
+            if(paired && any(greaterThan(iceWeight,vec3(0.0)))) visible|=1u<<child;
             PlanetCloudIncidentCoefficients field=PlanetCloudIncidentCoefficientsAt(index,visible,
                 ray,-direction,at,0.0,0.0);
             result.Radiance+=gasWeight*(field.Gas+field.Diffuse)+cloudWeight*(field.Clouds[layer]+field.Diffuse);
+            if(paired) result.Radiance+=iceWeight*(field.Clouds[child]+field.Diffuse);
         }
     }
     return result;
@@ -159,9 +228,26 @@ WorldVolumeResult PlanetOpticalSingleSpecies(uint index,PlanetLocalRay ray,vec3 
 WorldVolumeResult PlanetOpticalCloudInterval(uint index,PlanetLocalRay ray,vec3 direction,
     vec2 interval,vec2 footprintCone,bool cachedCamera,uint samples,uint activeLayers,uint families,bool meanOnly,out bool cloudy)
 {
-    if(bitCount(activeLayers)==1u && Planets[index].Surface.Shape.w==0.0)
-        return PlanetOpticalSingleSpecies(index,ray,direction,interval,footprintCone,samples,activeLayers,families,meanOnly,cloudy);
     PlanetData planet=Planets[index].Surface;
+    bool paired=false;
+#ifdef NPGS_PLANET_PRIMARY_MEDIUM
+    // Two active phases with one parent share a single mass and weather
+    // field. Only the fully filtered limit may reuse the bank samples.
+    if(!PlanetIndependentGiant && !meanOnly && planet.Shape.w>0.0
+        && bitCount(activeLayers)==2 && bitCount(families&15u)==1)
+    {
+        uint parent=uint(findLSB(families&15u));
+        uint child=bitfieldExtract(families,int(4u+3u*parent),3)-1u;
+        PlanetCloudLayer root=PlanetClouds[4u*index+parent];
+        PlanetCloudLayer ice=PlanetClouds[4u*index+child];
+        float liquidScale=max(0.65*(ice.Shape.y-root.Shape.x),0.002*root.Shape.w);
+        float iceScale=max(0.15*(ice.Shape.y-ice.Shape.x),0.0001*ice.Shape.w);
+        paired=root.State.w==0u && footprintCone.x>=0.8*max(liquidScale,iceScale);
+    }
+#endif
+    if(paired || (PlanetMayHaveGiantClouds && bitCount(activeLayers)==1u && planet.Shape.w==0.0))
+        return PlanetOpticalSingleFamily(index,ray,direction,interval,footprintCone,samples,
+            activeLayers,families,meanOnly,paired,cloudy);
     float step=(interval.y-interval.x)/float(samples);
     // This branch only sees vertically unresolved, filtered columns. Keep
     // deterministic quadrature here; randomizing a smooth profile adds variance.
@@ -224,6 +310,18 @@ WorldVolumeResult PlanetOpticalCloudInterval(uint index,PlanetLocalRay ray,vec3 
                         planet.Rayleigh.rgb*gasDensity.x,cloudDensity,vec3(0.0));
                     ready=true;
                 }
+#ifdef NPGS_PLANET_MEDIUM_PREPARE
+                if(channel==1u)
+                {
+                    float amount=0.0;
+                    for(uint i=0u;i<4u;++i)
+                        if(cloudDensity[i]>0.0)
+                            amount+=cloudDensity[i]*PlanetClouds[4u*index+i].Scattering.y;
+                    float mapped=(start+fraction*step)*ray.MetricLength;
+                    float level=PlanetAltitude(planet.Shape.x,ray.Altitude,ray.Mu,mapped);
+                    PlanetCloudMoment+=(weight.y*amount/extinction.y)*vec3(level,1.0,start+fraction*step);
+                }
+#endif
                 radiance[channel]+=weight[channel]*emission[channel]/extinction[channel];
                 evaluated|=bit;
             }
@@ -325,6 +423,80 @@ vec3 PlanetCloudRayDiffuse(uint index,PlanetLocalRay ray,vec3 radial,float altit
     return mix(low.rgb,high.rgb,vertical)*0.159154943091895;
 }
 
+vec3 PlanetCloudRayEmission(uint index,vec3 radial,vec3 gasWeight,vec4 density,
+    mat4x2 boundaries,vec3 thermal,float footprint,float visibility,uint layers,
+    PlanetCloudIncidentCoefficients field)
+{
+    vec3 emission=gasWeight*(field.Gas+field.Diffuse)+thermal;
+    while(layers!=0u)
+    {
+        uint layer=uint(findLSB(layers));
+        layers&=layers-1u;
+        if(!(density[layer]>0.0)) continue;
+        PlanetCloudLayer cloud=PlanetLocalCloudOptics(index,layer,radial);
+        float feature=max(0.6*(cloud.Shape.y-cloud.Shape.x),0.002*cloud.Shape.w);
+        float resolved=visibility*(1.0-smoothstep(0.125,0.5,footprint/feature));
+        vec3 incident=field.Diffuse;
+        if(resolved>0.0)
+        {
+            vec3 transport=max(vec3(0.0),cloud.Extinction.rgb-cloud.Scattering.rgb*PlanetCloudFirstMoment(cloud));
+            incident=PlanetResolvedCloudDiffuse(field.Diffuse,field.HemisphericDifference,
+                boundaries[layer],(0.25*feature*density[layer])*transport,0.25*feature,resolved);
+        }
+        emission+=density[layer]*cloud.Scattering.rgb*(field.Clouds[layer]+incident);
+    }
+    return emission;
+}
+
+// A water cell contains the parent plume (including its frozen mass)
+// and optional cellular/cirrus ice. Bound both before marching. A
+// projected straight weather chord stays inside the four atlas corners.
+vec2 PlanetWaterSampleSupport(PlanetCloudLayer ice,float width,vec2 convection)
+{
+    float thickness=ice.Shape.y-ice.Shape.x;
+    float scale=max(0.15*thickness,0.0001*ice.Shape.w);
+    float w=width/thickness;
+    // The cellular field is restricted to [.22,.78], its mean to
+    // [.34038,.65602] expanded by w. The independent trail begins
+    // above .511-w, even after accounting for regional displacement.
+    float low=convection.y<0.25 ? max(0.406,0.511-w) : min(0.22,0.340-w);
+    float high=max(0.78,0.657+w);
+    if(convection.x<=0.60)
+    {
+        // Regional vertical offset plus the last turbulent octaves
+        // contribute <.039. The filtered mean can extend past the head.
+        float reach=max(0.477*scale/thickness,min(0.10,w));
+        high=max(high,0.839+reach);
+        if(width>=0.15*scale) high=max(high,0.847+min(w,0.154));
+    }
+    return ice.Shape.x+thickness*vec2(max(0.0,low),min(1.0,high));
+}
+
+// A long chord will often cross several weather cells. Its first projected
+// cell alone can contain dozens of fine foreground samples. For signed face
+// coordinate u, u(s)-u(0) = s*du/(1+s*b); solve both crossings directly.
+float PlanetWaterCellReach(vec3 body,vec3 rate,float maximum)
+{
+    vec3 cube=PlanetCubeCoordinate(body);
+    uint axis=uint(cube.z)>>1u;
+    vec3 normalized=rate/body[axis];
+    vec2 other=axis==0u ? vec2(-normalized.z,normalized.y)
+        : axis==1u ? vec2(normalized.x,-normalized.z) : normalized.xy;
+    float b=normalized[axis];
+    float extent=float(PlanetWeatherSize-1u);
+    vec2 speed=extent*(other-b*(2.0*cube.xy-1.0));
+    vec2 f=fract((2.0*extent)*cube.xy);
+    // Reserve one four-bit subtexel and room for the normalized atlas
+    // address and body transform. Near a cell edge keep the original path.
+    const float guard=0.070;
+    if(any(lessThanEqual(min(f,1.0-f),vec2(guard)))) return 0.0;
+    vec2 gap=mix(f,1.0-f,greaterThanEqual(speed,vec2(0.0)))-guard;
+    vec2 outward=abs(speed)-b*gap;
+    if(outward.x>0.0) maximum=min(maximum,gap.x/outward.x);
+    if(outward.y>0.0) maximum=min(maximum,gap.y/outward.y);
+    return maximum;
+}
+
 WorldVolumeResult PlanetCloudVolumeInterval(uint index, PlanetLocalRay ray, vec3 direction, vec2 interval,
     bool ringActive, vec2 footprintCone, bool cachedCamera, uint activeLayers)
 {
@@ -343,14 +515,17 @@ WorldVolumeResult PlanetCloudVolumeInterval(uint index, PlanetLocalRay ray, vec3
     float nearStep=3.0*stepScale;
     // A vertically unresolved shell has smooth source variation across
     // its footprint. Keep dense extinction sampling but only six light queries.
-    if (evaluateCloud && !ringActive && !PlanetCloudSharedGridEnabled() && footprintMeters>=24.0*stepScale)
+    if (!PlanetCloudSharedGridEnabled() && evaluateCloud && !ringActive && footprintMeters>=24.0*stepScale)
     {
         float mapped=0.5*(interval.x+interval.y)*ray.MetricLength;
         vec3 radial=normalize(ray.Radial+mapped/(planet.Shape.x+ray.Altitude)*ray.Direction);
         float transverse=(interval.y-interval.x)*sqrt(max(0.0,1.0-pow(dot(radial,ray.Direction),2.0)));
         // Unresolved vertical structure is a small stack of relightable
         // optical layers. Tangential structure still receives extra samples.
-        uint columnSamples=uint(clamp(ceil(4.0+transverse/max(footprintMeters,24.0*stepScale)),4.0,32.0));
+        // Four density nodes per scattering centroid resolve the joint vertical
+        // profile. Oblique columns also retain their transverse samples.
+        float vertical=bitCount(activeLayers)>1 && bitCount(families&15u)==1 ? 24.0 : 4.0;
+        uint columnSamples=uint(min(ceil(vertical+transverse/max(footprintMeters,24.0*stepScale)),32.0));
         bool cloudy;
         WorldVolumeResult optical = PlanetOpticalCloudInterval(index,ray,direction,interval,
             footprintCone,cachedCamera,columnSamples,activeLayers,families,false,cloudy);
@@ -390,7 +565,33 @@ WorldVolumeResult PlanetCloudVolumeInterval(uint index, PlanetLocalRay ray, vec3
 #endif
     PlanetCloudCells cells=PlanetCloudMakeCells(interval.y-interval.x,nearStep,
         vec2(footprintMeters,footprintCone.y),capacity,resolvedPlume);
+    // Short, nearly unresolved slices still need enough vertical nodes
+    // to see cloud base and plume top. The analytic far column uses four.
+    float phase=PlanetCloudRayPhase(planet.State.z);
+    if(evaluateCloud && !PlanetIndependentGiant && planet.Shape.w>0.0 && !ringActive)
+    {
+        cells.Count=max(min(4u,uint(capacity)),cells.Count);
+        float smoothColumn=smoothstep(3.0,12.0,footprintMeters/stepScale);
+        if(bitCount(parentBits)==1 && PlanetClouds[4u*index+uint(findLSB(parentBits))].State.w==0u)
+        {
+            // Measure the cloud height crossed per cell from squared
+            // radii. A whole-ray phase shift through a thin cloud sheet
+            // would otherwise reproduce the screen strata in its opacity.
+            float midpoint=0.5*(interval.x+interval.y)*ray.MetricLength;
+            float projection=(planet.Shape.x+ray.Altitude)*ray.Mu+midpoint;
+            float span=(interval.y-interval.x)*ray.MetricLength;
+            float heightStep=(abs(projection)/planet.Shape.x)*(span/float(cells.Count));
+            smoothColumn=max(smoothColumn,smoothstep(0.38,1.32,heightStep/stepScale));
+        }
+        phase=mix(phase,0.5,smoothColumn);
+    }
     uint samples=evaluateCloud ? cells.Count : 0u;
+    vec2 densityCone = footprintCone;
+#ifdef NPGS_PLANET_MEDIUM_PREPARE
+    // The work-grid stride selects which rays to trace. The nonlinear
+    // droplet surface on each resolved ray sees its native camera pixel.
+    if (resolvedPlume) densityCone /= PlanetMediumSamplingWidth(planet.Shape.w > 0.0);
+#endif
     PlanetWeatherChord weatherChord;
     weatherChord.Parent=-1;
     uvec2 firstCells=uvec2(0u,samples),lastCells=uvec2(samples);
@@ -399,14 +600,30 @@ WorldVolumeResult PlanetCloudVolumeInterval(uint index, PlanetLocalRay ray, vec3
         uint parent=uint(findLSB(parentBits));
         vec3 slope=ray.MetricLength/(planet.Shape.x+ray.Altitude)*ray.Direction;
         vec4 low,high;
-        weatherChord=PlanetMakeWeatherChord(index,parent,
-            PlanetCloudBodyRadial(index,ray.Radial+interval.x*slope),
+        vec3 firstBody=PlanetCloudBodyRadial(index,ray.Radial+interval.x*slope);
+        weatherChord=PlanetMakeWeatherChord(index,parent,firstBody,
             PlanetCloudBodyRadial(index,ray.Radial+interval.y*slope),low,high);
+        bool prefix=false;
+        float end=interval.y;
+        uint ice=bitfieldExtract(families,int(4u+3u*parent),3)-1u;
+        if(PlanetHasWaterCloudPair && resolvedPlume && planet.Shape.w>0.0
+            && weatherChord.Parent<0 && ice<4u && (activeLayers&(1u<<ice))!=0u
+            && PlanetWeatherQuadrants(index))
+        {
+            end=interval.x+PlanetWaterCellReach(firstBody,PlanetCloudBodyRadial(index,slope),
+                interval.y-interval.x);
+            if(end>interval.x)
+            {
+                // Use all four corner extrema. Retained samples continue to
+                // use the hardware-filtered weather of the original long ray.
+                weatherChord=PlanetMakeWeatherChord(index,parent,firstBody,firstBody,low,high);
+                prefix=true;
+            }
+        }
         if(weatherChord.Parent>=0)
         {
             PlanetCloudLayer layer=PlanetClouds[4u*index+parent];
-            uint ice=bitfieldExtract(families,int(4u+3u*parent),3)-1u;
-            if(planet.Shape.w==0.0)
+            if(PlanetMayHaveGiantClouds && planet.Shape.w==0.0)
             {
                 // Lift monotonically lowers the base and raises the top.
                 high=PlanetGiantWeatherLayer(layer,high);
@@ -414,15 +631,61 @@ WorldVolumeResult PlanetCloudVolumeInterval(uint index, PlanetLocalRay ray, vec3
             }
             float top=ice<4u ? PlanetClouds[4u*index+ice].Shape.y : layer.Shape.y;
             vec2 heights=mix(vec2(layer.Shape.x),vec2(top),vec2(low.z,high.w));
+            vec2 gap=vec2(0.0);
             if(ice<4u && (activeLayers&(1u<<ice))!=0u)
             {
                 vec2 iceSpan=PlanetClouds[4u*index+ice].Shape.xy;
-                heights=vec2(min(heights.x,iceSpan.x),max(heights.y,iceSpan.y));
+                if(PlanetHasWaterCloudPair && resolvedPlume && planet.Shape.w>0.0)
+                {
+                    // Clamp the corner extrema by the endpoint line and
+                    // the maximum quadratic excursion along the actual ray.
+                    float a=weatherChord.Start.y;
+                    float b=a+weatherChord.Change.y;
+                    float q=0.25*weatherChord.Quadratic.y;
+                    float upper=prefix ? high.y+0.002 : min(high.y,max(a,b)-min(q,0.0))+0.000001;
+                    float lower=prefix ? low.y-0.002 : max(low.y,min(a,b)-max(q,0.0))-0.000001;
+                    heights=mix(vec2(layer.Shape.x),vec2(top),PlanetPlumeHeights(upper));
+                    bool liquid=weatherChord.Start.x!=0.0 || weatherChord.Change.x!=0.0
+                        || weatherChord.Quadratic.x!=0.0;
+                    bool veil=lower<0.90 && (weatherChord.Start.w!=0.0
+                        || weatherChord.Change.w!=0.0 || weatherChord.Quadratic.w!=0.0);
+                    if(veil)
+                    {
+                        float width=densityCone.x+densityCone.y*end;
+                        iceSpan=PlanetWaterSampleSupport(PlanetClouds[4u*index+ice],width,vec2(lower,upper));
+                        if(!liquid) heights=iceSpan;
+                        else
+                        {
+                            gap=vec2(heights.y,iceSpan.x);
+                            heights=vec2(min(heights.x,iceSpan.x),max(heights.y,iceSpan.y));
+                        }
+                    }
+                    else if(!liquid) high.x=0.0;
+                }
+                else heights=vec2(min(heights.x,iceSpan.x),max(heights.y,iceSpan.y));
             }
             firstCells=uvec2(samples);
             if(high.x>0.0 || layer.State.w==1u)
             {
-                PlanetRingSegments support=PlanetCloudIntervals(planet,ray,heights,interval.y);
+                PlanetRingSegments support=PlanetCloudIntervals(planet,ray,heights,end);
+                // Reuse the second range only when the primary shell has
+                // not already used it for a far-side crossing. Empty space
+                // is still integrated by the pending gas segment.
+                if(PlanetHasWaterCloudPair && gap.y>gap.x && support.Count==1)
+                {
+                    PlanetRingSegments empty=PlanetCloudIntervals(planet,ray,gap,end);
+                    if(empty.Count>0)
+                    {
+                        vec2 span=clamp(empty.Near,support.Near.xx,support.Near.yy);
+                        if(span.x<=support.Near.x) support.Near.x=span.y;
+                        else
+                        {
+                            support.Far=vec2(span.y,support.Near.y);
+                            support.Near.y=span.x;
+                            support.Count=2;
+                        }
+                    }
+                }
                 for(int side=0;side<support.Count;++side)
                 {
                     vec2 segment=side==0 ? support.Near : support.Far;
@@ -434,15 +697,17 @@ WorldVolumeResult PlanetCloudVolumeInterval(uint index, PlanetLocalRay ray, vec3
                     else lastCells=range;
                 }
             }
+            if(prefix)
+            {
+                // No assumptions about the next atlas cell. Only the leading
+                // run before the first possible cloud or texel edge is empty.
+                uint first=PlanetCloudBoundaryIndex(cells,end-interval.x);
+                firstCells=uvec2(min(firstCells.x,first>0u ? first-1u : 0u),samples);
+                lastCells=uvec2(samples);
+                weatherChord.Parent=-1;
+            }
         }
     }
-    vec2 densityCone = footprintCone;
-#ifdef NPGS_PLANET_MEDIUM_PREPARE
-    // The work-grid stride selects which rays to trace. The nonlinear
-    // droplet surface on each resolved ray sees its native camera pixel.
-    if (resolvedPlume) densityCone /= PlanetMediumSamplingWidth(planet.Shape.w > 0.0);
-#endif
-    float phase=PlanetCloudRayPhase(planet.State.z);
     WorldVolumeResult result = WorldVolume(vec3(0.0), 1.0);
     bool phaseReady = false;
     vec3 tailSource=vec3(0.0);
@@ -460,33 +725,51 @@ WorldVolumeResult PlanetCloudVolumeInterval(uint index, PlanetLocalRay ray, vec3
     if(reuseGas) gasRayValid=PlanetPrepareViewGasRay(index,ray,direction,gasRay);
 #endif
 #ifdef NPGS_PLANET_LIGHT_GRID_CONSUMER
+    PlanetCloudIncidentCoefficients field;
+    float lightEnd=-1.0;
+    uint candidates=0u;
+    float span=0.0;
     PlanetCloudGridRay gridCache;
     gridCache.Last=-1.0;
     float originDistance=0.0;
-    if(PlanetSharedCloudLighting)
+    if(PlanetSharedCloudLighting && PlanetHasWaterCloudPair)
+    {
+        span=PlanetCloudIncidentCoefficientStep(index,activeLayers,ray,interval,candidates);
+    }
+    else if(PlanetSharedCloudLighting)
     {
         PlanetLocalRay camera=PlanetCameraRay(index,direction);
         originDistance=dot((ray.OriginHigh-camera.OriginHigh)+(ray.OriginLow-camera.OriginLow),direction);
     }
 #endif
+    float previousEnd=interval.y;
     for (uint sampleIndex = firstCells.x; sampleIndex <= samples; ++sampleIndex)
     {
-        if(sampleIndex>=firstCells.y && sampleIndex<lastCells.x) sampleIndex=lastCells.x;
+        bool firstCell=sampleIndex==firstCells.x;
+        if(sampleIndex>=firstCells.y && sampleIndex<lastCells.x)
+        {
+            sampleIndex=lastCells.x;
+            firstCell=true;
+        }
         if(sampleIndex>=lastCells.y) sampleIndex=samples;
         bool tail = sampleIndex == samples;
-        float cellStart=tail ? interval.y : interval.x+PlanetCloudCellBoundary(cells,sampleIndex);
+        // Only consecutive cells share a face. Evaluate a fresh left face
+        // after a skipped weather gap and keep the clipped endpoint exact.
+        float cellStart=tail ? interval.y : previousEnd;
+        if(firstCell && !tail) cellStart=interval.x+PlanetCloudCellBoundary(cells,sampleIndex);
         float cellEnd=tail ? interval.y : interval.x+PlanetCloudCellBoundary(cells,sampleIndex+1u);
+        previousEnd=cellEnd;
         float step=cellEnd-cellStart;
         float altitude = 0.0;
         vec3 radial = vec3(0.0);
         mat4x2 boundaries=mat4x2(0.0);
         vec4 cloudDensity = vec4(0.0);
         bool cloudy = false;
+        float distance=mix(cellStart,cellEnd,phase);
         if (!tail)
         {
             // Shift evaluation inside every cell, not its integration bounds.
             // The first and last finite segments keep their complete extinction.
-            float distance=mix(cellStart,cellEnd,phase);
             float mapped = distance * ray.MetricLength;
             altitude = PlanetAltitude(planet.Shape.x, ray.Altitude, ray.Mu, mapped);
             radial = normalize(ray.Radial + mapped / (planet.Shape.x + ray.Altitude) * ray.Direction);
@@ -498,8 +781,14 @@ WorldVolumeResult PlanetCloudVolumeInterval(uint index, PlanetLocalRay ray, vec3
             vec4 weather=vec4(0.0);
             if(weatherChord.Parent>=0)
                 weather=PlanetChordWeather(weatherChord,(distance-interval.x)/(interval.y-interval.x));
+            // The existing diffuse visibility is exactly zero at and below
+            // this point. Any pending clear segment can only attenuate it.
+            // Keep sampling extinction for every finite cell of the tail.
+            bool shadeBoundary=any(greaterThan(result.Transmission,vec3(0.0001)));
+            vec4 unused;
             cloudDensity=PlanetCloudFamilyDensities(index,radial,altitude,sampleFootprint,
-                activeLayers,families,false,false,weatherChord.Parent,weather,boundaries);
+                activeLayers,families,false,false,weatherChord.Parent,weather,boundaries,
+                false,unused,false,shadeBoundary);
             cloudy = any(greaterThan(cloudDensity,vec4(0.0))) || ringActive;
         }
         if (!cloudy && !tail) continue;
@@ -515,10 +804,11 @@ WorldVolumeResult PlanetCloudVolumeInterval(uint index, PlanetLocalRay ray, vec3
                     PlanetPathInterval(vec2(clearStart,0.0),vec2(cellStart,0.0)),cachedCamera);
             result.Radiance+=result.Transmission*clear.Radiance;
             result.Transmission*=clear.Transmission;
+            if(all(equal(result.Transmission,vec3(0.0)))) break;
         }
         if (tail) break;
         clearStart=cellEnd;
-        if (!phaseReady && !PlanetCloudSharedGridEnabled())
+        if (!PlanetCloudSharedGridEnabled() && !phaseReady)
         {
             PlanetPrepareCloudRay(index,ray,-direction,interval);
             phaseReady=true;
@@ -527,14 +817,21 @@ WorldVolumeResult PlanetCloudVolumeInterval(uint index, PlanetLocalRay ray, vec3
         vec3 extinction = PlanetOpticalDepth(planet, density);
         vec3 isotropicWeight=vec3(0.0);
         vec3 thermal=vec3(0.0);
-        for (uint layer = 0u; layer < 4u; ++layer)
+#ifdef NPGS_PLANET_MEDIUM_PREPARE
+        float cloudScattering=0.0;
+#endif
+        for(uint remaining=activeLayers;remaining!=0u;remaining&=remaining-1u)
         {
+            uint layer=uint(findLSB(remaining));
             float amount = cloudDensity[layer];
             if(amount>0.0)
             {
                 PlanetCloudLayer cloud=PlanetLocalCloudOptics(index,layer,radial);
                 extinction+=amount*cloud.Extinction.rgb;
                 thermal+=amount*PlanetCloudThermalSource(index,cloud,altitude);
+#ifdef NPGS_PLANET_MEDIUM_PREPARE
+                cloudScattering+=amount*cloud.Scattering.y;
+#endif
             }
         }
         if (ringActive)
@@ -543,7 +840,6 @@ WorldVolumeResult PlanetCloudVolumeInterval(uint index, PlanetLocalRay ray, vec3
             extinction += vec3(ringExtinction);
             isotropicWeight=ringExtinction*planet.RingOptics.rgb;
         }
-        float distance=mix(cellStart,cellEnd,phase);
         vec3 emission;
         if(tailReady && all(lessThan(result.Transmission,vec3(1e-5))))
         {
@@ -557,7 +853,48 @@ WorldVolumeResult PlanetCloudVolumeInterval(uint index, PlanetLocalRay ray, vec3
         else
         {
 #ifdef NPGS_PLANET_LIGHT_GRID_CONSUMER
-            if(PlanetSharedCloudLighting)
+            if(PlanetSharedCloudLighting && PlanetHasWaterCloudPair)
+            {
+                float width=max(footprintCone.x+footprintCone.y*distance,0.5*step);
+                float visibility=smoothstep(0.0001,0.01,max(result.Transmission.x,max(result.Transmission.y,result.Transmission.z)));
+                if(distance>=lightEnd)
+                {
+                    if(!phaseReady)
+                    {
+                        PlanetPrepareCloudRay(index,ray,-direction,interval);
+                        phaseReady=true;
+                    }
+                    // Keep the original maximum receiver-to-lighting displacement.
+                    // On a uniform sequence of cells with constant extinction, the
+                    // weighted mean of the sample positions is the exponential
+                    // centroid of the covered interval minus that of one cell.
+                    float reach=max(span,width);
+                    float available=interval.y-distance;
+                    float advance=0.0;
+                    // Preserve every first occupied face and restart after a weather gap.
+                    if(lightEnd>=0.0 && distance-lightEnd<=step && available>reach && 2.0*span>step)
+                    {
+                        float rate=max(extinction.x,max(extinction.y,extinction.z));
+                        vec2 lengthPair=vec2(step,min(2.0*span,available+step));
+                        vec2 center;
+                        for(int i=0;i<2;++i)
+                        {
+                            float t=rate*lengthPair[i];
+                            float transmission=exp(-t);
+                            center[i]=t<0.2 ? 0.5-t*(1.0/12.0-t*t/720.0)
+                                : 1.0/t-transmission/(1.0-transmission);
+                        }
+                        advance=max(0.0,lengthPair.y*center.y-lengthPair.x*center.x);
+                    }
+                    float at=distance+advance;
+                    float lightWidth=max(footprintCone.x+footprintCone.y*at,0.5*step);
+                    field=PlanetCloudIncidentCoefficientsAt(index,activeLayers,ray,-direction,at,lightWidth,visibility,candidates);
+                    lightEnd=at+reach;
+                }
+                emission=PlanetCloudRayEmission(index,radial,planet.Rayleigh.rgb*density.x,cloudDensity,
+                    boundaries,thermal,width,visibility,activeLayers,field);
+            }
+            else if(PlanetSharedCloudLighting)
             {
                 if(!PlanetCloudGridEmission(index,direction,originDistance+distance,radial,altitude,
                     planet.Rayleigh.rgb*density.x,cloudDensity,boundaries,thermal,
@@ -599,6 +936,9 @@ WorldVolumeResult PlanetCloudVolumeInterval(uint index, PlanetLocalRay ray, vec3
             integral[channel] = optical[channel] < 0.001
                 ? step * (1.0 - optical[channel] * (0.5 - optical[channel] / 6.0))
                 : (1.0 - transmission[channel]) / extinction[channel];
+#ifdef NPGS_PLANET_MEDIUM_PREPARE
+        PlanetCloudMoment+=(result.Transmission.y*integral.y*cloudScattering)*vec3(altitude,1.0,distance);
+#endif
         result.Radiance += result.Transmission * integral * emission;
         result.Transmission *= transmission;
         if (all(equal(result.Transmission, vec3(0.0)))) break;
@@ -611,7 +951,8 @@ WorldVolumeResult PlanetCloudInterval(uint index,PlanetLocalRay ray,vec3 directi
 {
     WorldVolumeResult surface;
     float weight=0.0;
-    if(activeLayers!=0u && !ringActive && !PlanetCloudSharedGridEnabled() && interval.y>interval.x)
+    if(PlanetMayHaveGiantClouds && activeLayers!=0u && !ringActive
+        && !PlanetCloudSharedGridEnabled() && interval.y>interval.x)
     {
         float radius=Planets[index].Surface.Shape.x;
         vec2 heights=vec2(PlanetAltitude(radius,ray.Altitude,ray.Mu,interval.x*ray.MetricLength),
@@ -688,6 +1029,16 @@ WorldVolumeResult PlanetCloudProfileInterval(uint index,PlanetLocalRay ray,vec3 
     return result;
 }
 
+// Reconstruct excludes rings at dispatch. Each active hollow cloud shell
+// contributes at most two intervals. The gas contributes one more interval.
+#if defined(NPGS_PLANET_MEDIUM_PREPARE) || defined(NPGS_PLANET_EARLY_FALLBACK)
+const bool PlanetMediumAllowsRings=false;
+const uint PlanetMediumCutCount=2u+4u*PlanetCloudGridFields;
+#else
+const bool PlanetMediumAllowsRings=true;
+const uint PlanetMediumCutCount=24u;
+#endif
+
 WorldVolumeResult PlanetLayeredMedium(uint index, PlanetLocalRay ray, vec3 direction, vec4 gas,
     PlanetRingSegments rings, float maximumMeters, vec2 footprintCone, bool cachedCamera,
     float cloudVisibility)
@@ -700,7 +1051,7 @@ WorldVolumeResult PlanetLayeredMedium(uint index, PlanetLocalRay ray, vec3 direc
 #else
     PlanetData planet = Planets[index].Surface;
     float end = gas.z >= 0.0 ? gas.z / ray.MetricLength : maximumMeters;
-    if(gas.w!=0.0 && planet.Shape.w==0.0)
+    if(PlanetMayHaveGiantClouds && gas.w!=0.0 && planet.Shape.w==0.0)
     {
         float cap=min(gas.y,end*ray.MetricLength);
         float visible=PlanetGasVisibleEnd(planet,ray,vec2(gas.x,cap));
@@ -709,8 +1060,8 @@ WorldVolumeResult PlanetLayeredMedium(uint index, PlanetLocalRay ray, vec3 direc
     // Clipped shell intersections already identify their material on entry
     // and exit. Sweep them once in physical distance, including tied endpoints.
     const uint gasBit=32u,ringBit=16u;
-    vec2 cuts[24];
-    uint toggles[24];
+    vec2 cuts[PlanetMediumCutCount];
+    uint toggles[PlanetMediumCutCount];
     uint count=0u;
     if(gas.w!=0.0)
     {
@@ -719,7 +1070,7 @@ WorldVolumeResult PlanetLayeredMedium(uint index, PlanetLocalRay ray, vec3 direc
         toggles[count]=gasBit;
         cuts[count++]=vec2(min(end,gas.y/ray.MetricLength),0.0);
     }
-    for(int side=0;side<rings.Count;++side)
+    for(int side=0;PlanetMediumAllowsRings && side<rings.Count;++side)
     {
         PlanetPathInterval path=PlanetRingIntervalAt(rings,side);
         toggles[count]=ringBit;
@@ -731,7 +1082,7 @@ WorldVolumeResult PlanetLayeredMedium(uint index, PlanetLocalRay ray, vec3 direc
     uvec4 masks=uvec4(1u,2u,4u,8u);
     vec4 joinedTops=vec4(0.0);
 #ifdef NPGS_PLANET_PRIMARY_MEDIUM
-    if(cloudVisibility>0.0 && PlanetVolumeCloudsEnabled())
+    if(!PlanetIndependentGiant && cloudVisibility>0.0 && PlanetVolumeCloudsEnabled())
     {
         // The liquid and its frozen child occupy one physical plume. Their
         // phase weights vanish outside their original, nested-height bounds.
@@ -744,7 +1095,19 @@ WorldVolumeResult PlanetLayeredMedium(uint index, PlanetLocalRay ray, vec3 direc
             if(liquid.State.w!=0u || !(liquid.Shape.z>0.0)
                 || liquid.Shape.x>ice.Shape.x || ice.Shape.x>liquid.Shape.y || liquid.Shape.y>ice.Shape.y) continue;
             float scale=max(0.65*(ice.Shape.y-liquid.Shape.x),0.002*liquid.Shape.w);
-            if(footprintCone.x>=0.125*scale) continue;
+            // Vertical detail is unresolved once the footprint at entry covers
+            // both phases. Near an observer inside the cloud, retain the
+            // original joined volume solver and its resolved density field.
+            float thickness=max(liquid.Shape.y-liquid.Shape.x,ice.Shape.y-ice.Shape.x);
+            if(footprintCone.x>=0.125*scale && footprintCone.x<thickness)
+            {
+                // At every point of both phases the cone is at least as
+                // wide as at the outer entry, even after a numerical reanchor.
+                float enter=PlanetShellInterval(planet.Shape.x,ice.Shape.y,ray.Altitude,ray.Mu).x;
+                float width=footprintCone.x+footprintCone.y*(enter/ray.MetricLength);
+                float iceScale=max(0.15*(ice.Shape.y-ice.Shape.x),0.0001*ice.Shape.w);
+                if(width<max(thickness,0.8*max(scale,iceScale))) continue;
+            }
             masks[parent]|=1u<<child;
             joinedTops[parent]=ice.Shape.y;
             joinedChildren|=1u<<child;
@@ -789,7 +1152,7 @@ WorldVolumeResult PlanetLayeredMedium(uint index, PlanetLocalRay ray, vec3 direc
         float distance=PlanetSplitDifference(path.Last,path.First);
         if(!(distance>0.0) || coverage==0u) continue;
         uint clouds=coverage&15u;
-        bool ringActive=(coverage&ringBit)!=0u;
+        bool ringActive=PlanetMediumAllowsRings && (coverage&ringBit)!=0u;
         WorldVolumeResult material;
         if(clouds==0u && ringActive)
             material=PlanetRingInterval(index,ray,direction,path);
@@ -801,7 +1164,17 @@ WorldVolumeResult PlanetLayeredMedium(uint index, PlanetLocalRay ray, vec3 direc
             vec2 cone=vec2(footprintCone.x+footprintCone.y*(path.First.x+path.First.y),footprintCone.y);
             vec2 interval=vec2(0.0,distance);
             if(PlanetVolumeCloudsEnabled())
+            {
+#ifdef NPGS_PLANET_MEDIUM_PREPARE
+                vec3 accumulated=PlanetCloudMoment;
+                PlanetCloudMoment=vec3(0.0);
+#endif
                 material=PlanetCloudInterval(index,local,direction,interval,ringActive,cone,cachedCamera,clouds);
+#ifdef NPGS_PLANET_MEDIUM_PREPARE
+                PlanetCloudMoment.z+=PlanetCloudMoment.y*(path.First.x+path.First.y);
+                PlanetCloudMoment=accumulated+result.Transmission.y*PlanetCloudMoment;
+#endif
+            }
             else
                 material=PlanetCloudProfileInterval(index,local,direction,interval,ringActive,cloudVisibility,cachedCamera,clouds);
         }

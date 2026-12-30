@@ -12,7 +12,7 @@ struct PlanetCloudIncidentCoefficients
 // Shared illumination coefficients; material density, absorption, local
 // colour and emission remain at the fine geometry samples, including mixed phase.
 PlanetCloudIncidentCoefficients PlanetCloudIncidentCoefficientsAt(uint index,uint layers,
-    PlanetLocalRay ray,vec3 outgoing,float distance,float footprint,float visibility)
+    PlanetLocalRay ray,vec3 outgoing,float distance,float footprint,float visibility,uint candidates)
 {
     PlanetData planet=Planets[index].Surface;
     float mapped=distance*ray.MetricLength;
@@ -30,10 +30,10 @@ PlanetCloudIncidentCoefficients PlanetCloudIncidentCoefficientsAt(uint index,uin
     result.Diffuse=diffuse;
     result.HemisphericDifference=(down-up)*0.159154943091895;
     vec3 background=vec3(0.0);
-    for(uint layer=0u;layer<4u;++layer)
+    for(uint layer=0u;layer<4u;++layer) result.Clouds[layer]=vec3(0.0);
+    for(uint bits=layers;bits!=0u;bits&=bits-1u)
     {
-        result.Clouds[layer]=vec3(0.0);
-        if((layers&(1u<<layer))==0u) continue;
+        uint layer=uint(findLSB(bits));
         PlanetCloudLayer cloud=PlanetClouds[4u*index+layer];
         vec3 first=PlanetCloudFirstMoment(cloud);
         vec3 second=cloud.State.w!=0u ? first*first
@@ -48,9 +48,9 @@ PlanetCloudIncidentCoefficients PlanetCloudIncidentCoefficientsAt(uint index,uin
     }
     vec3 point=planet.Shape.x*PlanetPhysicalPosition(planet,radial*(1.0+altitude/planet.Shape.x));
     uint base=PlanetAnalyticBase(index);
-    uint count=floatBitsToUint(PlanetLightValues[base].x);
-    for(uint source=0u;source<count;++source)
+    for(;candidates!=0u;candidates&=candidates-1u)
     {
+        uint source=uint(findLSB(candidates));
         uint at=base+1u+4u*source;
         PlanetLight light=PlanetLight(PlanetLightValues[at],PlanetLightValues[at+1u],PlanetLightValues[at+2u]);
         vec3 incoming;
@@ -59,28 +59,40 @@ PlanetCloudIncidentCoefficients PlanetCloudIncidentCoefficientsAt(uint index,uin
         vec3 delta=light.PositionRadius.xyz-point/planet.Shape.x;
         float sourceDistance=WorldLength(delta);
         float sineRadius=min(1.0,light.PositionRadius.w/sourceDistance);
-        float theta=atan(length(cross(incoming,outgoing)),-dot(incoming,outgoing));
-        vec3 phases[4];
-        vec3 strongest=vec3(0.0);
-        for(uint layer=0u;layer<4u;++layer)
+        bool cached=source<CloudRayCachedSources && (CloudRayPhaseMask&(1u<<source))!=0u;
+        float theta=0.0,radius=0.0;
+        if(layers!=0u && !(cached && layers==(1u<<CloudRayLayer)))
         {
-            phases[layer]=vec3(0.0);
-            if((layers&(1u<<layer))==0u) continue;
-            bool cached=source<CloudRayCachedSources && (CloudRayPhaseMask&(1u<<source))!=0u
-                && CloudRayLayer==layer;
-            phases[layer]=cached ? CloudRayResponse[source]
-                : PlanetCloudLayerPhase(PlanetClouds[4u*index+layer],theta,asin(sineRadius));
-            strongest=max(strongest,energy*phases[layer]);
+            // Finite nearby disks and any unmatched phase use the live
+            // visible-centroid direction, even if another layer was cached.
+            theta=atan(length(cross(incoming,outgoing)),-dot(incoming,outgoing));
+            radius=asin(sineRadius);
         }
-        float importance=0.0;
-        for(uint channel=0u;channel<3u;++channel)
-            if(strongest[channel]>0.0)
-                importance=max(importance,strongest[channel]/(strongest[channel]+background[channel]));
+        // Compact active members, preserving physical slot order. Read the
+        // same disk-filtered response for importance and final RGB scattering.
+        vec3 phases[PlanetCloudGridFields];
+        vec3 strongest=vec3(0.0);
+        uint bits=layers;
+        for(uint member=0u;bits!=0u;++member)
+        {
+            uint layer=uint(findLSB(bits));
+            bits&=bits-1u;
+            vec3 phase=cached && CloudRayLayer==layer ? CloudRayResponse[source]
+                : PlanetCloudLayerPhase(PlanetClouds[4u*index+layer],theta,radius);
+            phases[member]=phase;
+            strongest=max(strongest,energy*phase);
+        }
         float score=max(light.Energy.x,max(light.Energy.y,light.Energy.z));
-        float detail=score>CloudRayDetailThreshold
-            ? visibility*(1.0-smoothstep(0.125,0.5,footprint/feature))*smoothstep(0.005,0.05,importance) : 0.0;
-        if(detail>0.0 && CloudRayDetailThreshold>0.0)
-            detail*=smoothstep(CloudRayDetailThreshold,2.0*CloudRayDetailThreshold,score);
+        float importance=0.0,detail=0.0;
+        if(score>CloudRayDetailThreshold && visibility>0.0)
+        {
+            for(uint channel=0u;channel<3u;++channel)
+                if(strongest[channel]>0.0)
+                    importance=max(importance,strongest[channel]/(strongest[channel]+background[channel]));
+            detail=visibility*(1.0-smoothstep(0.125,0.5,footprint/feature))*smoothstep(0.005,0.05,importance);
+            if(detail>0.0 && CloudRayDetailThreshold>0.0)
+                detail*=smoothstep(CloudRayDetailThreshold,2.0*CloudRayDetailThreshold,score);
+        }
         vec3 shadow;
         if(detail>0.0)
         {
@@ -93,19 +105,31 @@ PlanetCloudIncidentCoefficients PlanetCloudIncidentCoefficientsAt(uint index,uin
         else shadow=PlanetCloudCachedTransmission(index,source,radial,altitude,point,incoming,footprint);
         energy*=shadow;
         result.Gas+=energy*PlanetRayleighDisk(incoming,light.Direction.w,outgoing,planet.Chemistry.y);
-        for(uint layer=0u;layer<4u;++layer)
-            if((layers&(1u<<layer))!=0u) result.Clouds[layer]+=energy*phases[layer];
+        bits=layers;
+        for(uint member=0u;bits!=0u;++member)
+        {
+            uint layer=uint(findLSB(bits));
+            bits&=bits-1u;
+            result.Clouds[layer]+=energy*phases[member];
+        }
     }
     return result;
 }
 
-float PlanetCloudIncidentCoefficientStep(uint index,uint layers,PlanetLocalRay ray,vec2 interval)
+PlanetCloudIncidentCoefficients PlanetCloudIncidentCoefficientsAt(uint index,uint layers,
+    PlanetLocalRay ray,vec3 outgoing,float distance,float footprint,float visibility)
+{
+    uint count=floatBitsToUint(PlanetLightValues[PlanetAnalyticBase(index)].x);
+    return PlanetCloudIncidentCoefficientsAt(index,layers,ray,outgoing,distance,footprint,visibility,(1u<<count)-1u);
+}
+
+float PlanetCloudIncidentCoefficientStep(uint index,uint layers,PlanetLocalRay ray,vec2 interval,out uint visible)
 {
     PlanetData planet=Planets[index].Surface;
     float step=interval.y-interval.x,angularScale=1.0;
-    for(uint layer=0u;layer<4u;++layer)
+    for(uint bits=layers;bits!=0u;bits&=bits-1u)
     {
-        if((layers&(1u<<layer))==0u) continue;
+        uint layer=uint(findLSB(bits));
         PlanetCloudLayer cloud=PlanetClouds[4u*index+layer];
         float feature=max(0.6*(cloud.Shape.y-cloud.Shape.x),0.002*cloud.Shape.w);
         float extinction=max(cloud.Extinction.x,max(cloud.Extinction.y,cloud.Extinction.z));
@@ -118,9 +142,25 @@ float PlanetCloudIncidentCoefficientStep(uint index,uint layers,PlanetLocalRay r
     vec3 point=PlanetPhysicalPosition(planet,radial*(1.0+altitude/planet.Shape.x));
     uint base=PlanetAnalyticBase(index);
     uint count=floatBitsToUint(PlanetLightValues[base].x);
+    // For a point within halfSpan of the midpoint the unit radial
+    // changes by at most halfSpan/(radius-halfSpan). The mapped light
+    // vector changes by at most halfSpan/R. Bound the deepest horizon
+    // and largest apparent disk over the entire clipped chord.
+    float halfSpan=0.5*(interval.y-interval.x)*ray.MetricLength;
+    float radius=planet.Shape.x+altitude;
+    float endHeight=max(0.0,altitude+halfSpan-PlanetOpaqueHeight(planet));
+    float dip=sqrt(endHeight*(2.0*(radius+halfSpan)-endHeight))/(radius+halfSpan);
+    float pivot=halfSpan/planet.Shape.x;
+    float sweep=halfSpan<0.5*radius ? halfSpan/(radius-halfSpan) : 2.0;
+    float stretch=max(1.0,1.0/planet.Shape.y);
+    visible=0u;
     for(uint source=0u;source<count;++source)
     {
         vec4 sphere=PlanetLightValues[base+1u+4u*source];
+        vec3 delta=PlanetDensityPosition(planet,sphere.xyz-point);
+        float lengthMid=length(delta);
+        float margin=sweep*lengthMid+pivot+dip*(lengthMid+pivot)+stretch*sphere.w;
+        if(dot(radial,delta)+margin+0.000002*(1.0+lengthMid)>=0.0) visible|=1u<<source;
         float distance=length(sphere.xyz-point);
         float nearDistance=max(0.0,planet.Shape.x*distance-0.5*(interval.y-interval.x));
         float angle=max(asin(min(1.0,sphere.w/distance)),angularScale);

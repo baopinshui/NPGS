@@ -71,6 +71,12 @@ PLANET_TERRAIN_INLINE vec4 PlanetTerrainNoise(vec3 position, uint seed)
     return PlanetTerrainNoiseCell(position, seed, ivec3(0));
 }
 
+// 陆架细节、导数界和相机判空共用频率与振幅。残余界仅适用于分异地壳。
+const float PlanetResidualBound = 0.2375166f / (1.0f - 0.48f);
+const float PlanetShelfFrequency = 128.0f;
+const float PlanetShelfStrength = 0.49f;
+const float PlanetShelfFilter = 0.95f;
+
 struct PlanetTerrainSample
 {
     float Height;
@@ -82,6 +88,7 @@ struct PlanetTerrainSample
     float Ridge;
     vec4 Valley; // 有符号谷轴坐标及其解析梯度，供地表径流和岸线过滤复用。
     vec4 Fold;
+    vec4 Shelf; // 梯度 xyz 与余量 w，两者单位与 Height 一致。
 };
 
 // 有限支撑的碗、坑缘、中央峰。x 是归一化弦长平方，外缘的值和前两阶导数均为零。
@@ -107,7 +114,8 @@ PLANET_TERRAIN_INLINE vec4 PlanetImpactSite(vec3 radial, float frequency, vec3 o
     vec3 center = vec3(cell) - offset + 0.41f + (0.18f / 255.0f) * shift;
     float distance = sqrt(dot(center, center));
     float radius = 0.40f - abs(distance - frequency);
-    if (radius <= 0.11f) return vec4(0.0f);
+    // 坑深随半径平方消失。仅在支撑为空时退出，避免点积舍入使整座坑跳变。
+    if (radius <= 0.0f) return vec4(0.0f);
     vec3 delta = position - (frequency / distance) * center;
     float length2 = dot(delta, delta);
     if (length2 >= radius * radius) return vec4(0.0f);
@@ -165,6 +173,7 @@ PLANET_TERRAIN_INLINE PlanetTerrainSample PlanetTerrainField(vec3 radial, uint s
     vec4 base = band.x * region + band.y * belt + band.z * massif + band.w * hill;
 
     PlanetTerrainSample result;
+    result.Shelf = vec4(0.0f);
     result.Fold = region + 0.25f * belt + 0.064f * massif;
     result.Valley = belt + 0.24f * massif + 0.061f * hill;
     vec4 ridge = PlanetTerrainFold(result.Fold, 14.0f);
@@ -233,31 +242,70 @@ PLANET_TERRAIN_INLINE vec4 PlanetRegionalClimate(vec3 radial, vec3 axis, float l
 PLANET_TERRAIN_INLINE vec2 PlanetContinentPlateau(float field, vec4 geology)
 {
     float u = clamp((field - geology.y) / geology.z + 0.5f, 0.0f, 1.0f);
-    return vec2(u*u*u*(u*(6.0f*u - 15.0f) + 10.0f),
-        30.0f*u*u*(u-1.0f)*(u-1.0f) / geology.z);
+    // S(1-u)=1-S(u)。在靠近 1 的一侧避免 FP32 多项式越过 1，保证陆架幅度非负。
+    float v = min(u, 1.0f - u);
+    float p = v*v*v*(v*(6.0f*v - 15.0f) + 10.0f);
+    float t = u * (1.0f - u);
+    return vec2(u <= 0.5f ? p : 1.0f - p, 30.0f * t * t / geology.z);
 }
 
 // 上界还保留未用的几何级数尾项，供浮点累计误差使用。
+PLANET_TERRAIN_INLINE float PlanetTerrainBroadUpper(float field, vec4 geology, float band)
+{
+    float plateau = PlanetContinentPlateau(field, geology).x;
+    float upper = plateau + PlanetShelfStrength * plateau * (1.0f - plateau);
+    return PlanetResidualBound + geology.x * (geology.w + band * (upper - geology.w));
+}
+
 PLANET_TERRAIN_INLINE float PlanetTerrainSurfaceUpper(vec3 radial, uint seed, vec4 geology)
 {
-    float roughness = 1.0f / (1.0f - 0.48f);
-    if (!(geology.x > 0.0f)) return roughness;
-    float plateau = PlanetContinentPlateau(PlanetContinentField(radial, seed).w, geology).x;
-    return 0.2375166f * roughness + geology.x * plateau;
+    if (!(geology.x > 0.0f)) return 1.0f / (1.0f - 0.48f);
+    return PlanetTerrainBroadUpper(PlanetContinentField(radial, seed).w, geology, 1.0f);
+}
+
+PLANET_TERRAIN_INLINE PlanetTerrainSample PlanetTerrainEnvelope(vec3 radial, uint seed, float footprint,
+    vec4 geology, vec4 evolution, vec4 broad, float band)
+{
+    PlanetTerrainSample result = PlanetTerrainField(radial, seed, footprint, evolution);
+    if (!(geology.x > 0.0f)) return result;
+    vec2 plateau = PlanetContinentPlateau(broad.w, geology);
+    result.Height = 0.2375166f * result.Height + geology.x * (geology.w + band * (plateau.x - geology.w));
+    vec3 plateGradient = plateau.y * (vec3(broad) - radial * dot(radial, vec3(broad)));
+    result.Gradient = 0.2375166f * result.Gradient + geology.x * band * plateGradient;
+
+    // 残余地形与分异端元分别建模，不改变组成均值。水蚀只改变本体坐标中的地形。
+    float slope = PlanetShelfStrength * geology.x;
+    float amplitude = slope * plateau.x * (1.0f - plateau.x);
+    float width = PlanetShelfFrequency * footprint;
+    float weight = evolution.z * exp(-PlanetShelfFilter * width * width);
+    result.Shelf = weight * vec4(slope * (1.0f - 2.0f * plateau.x) * plateGradient, amplitude);
+    return result;
+}
+
+PLANET_TERRAIN_INLINE PlanetTerrainSample PlanetResolveShelf(PlanetTerrainSample surface,
+    vec3 radial, uint seed)
+{
+    if (surface.Shelf.w > 0.0f)
+    {
+        const mat3 rotation = mat3(0.36f, 0.8f, -0.48f, -0.8f, 0.0f, -0.6f, -0.48f, 0.6f, 0.64f);
+        vec4 grain = PlanetTerrainBand(radial, PlanetShelfFrequency * rotation,
+            vec3(0.37f, 0.18f, 0.54f), ivec3(0), seed ^ 0xa5f0768du);
+        // 与地表汇流同一谷轴。谷中心下切，谷肩保留突出的海岬。
+        grain = 0.78f * grain - 0.44f * PlanetTerrainFold(surface.Valley, 7.0f);
+        vec3 tangent = vec3(grain) - radial * dot(radial, vec3(grain));
+        surface.Height += surface.Shelf.w * grain.w;
+        surface.Gradient += surface.Shelf.w * tangent + grain.w * vec3(surface.Shelf);
+    }
+    return surface;
 }
 
 PLANET_TERRAIN_INLINE PlanetTerrainSample PlanetTerrainSurface(vec3 radial, uint seed, float footprint,
     vec4 geology, vec4 evolution)
 {
-    PlanetTerrainSample result = PlanetTerrainField(radial, seed, footprint, evolution);
-    if (!(geology.x > 0.0f)) return result;
-    vec4 broad = PlanetContinentField(radial, seed);
-    vec2 plateau = PlanetContinentPlateau(broad.w, geology);
-    float band = exp(-0.5f * (1.3f*footprint) * (1.3f*footprint));
-    result.Height = 0.2375166f * result.Height + geology.x * (geology.w + band * (plateau.x - geology.w));
-    result.Gradient = 0.2375166f * result.Gradient + geology.x * band * plateau.y
-        * (vec3(broad) - radial * dot(radial, vec3(broad)));
-    return result;
+    vec4 broad = geology.x > 0.0f ? PlanetContinentField(radial, seed) : vec4(0.0f);
+    float band = exp(-0.5f * (1.3f * footprint) * (1.3f * footprint));
+    PlanetTerrainSample shape = PlanetTerrainEnvelope(radial, seed, footprint, geology, evolution, broad, band);
+    return PlanetResolveShelf(shape, radial, seed);
 }
 
 #ifdef __cplusplus

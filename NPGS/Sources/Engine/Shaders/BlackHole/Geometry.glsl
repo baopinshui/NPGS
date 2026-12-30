@@ -178,7 +178,16 @@ void ComputeKerr(float mass, vec3 spin, float charge, vec3 center, vec3 velocity
     ComputeKerr(mass, spin, charge * charge, center, velocity, position, fade, true, data);
 }
 
-void MatchCovariantMetric(inout BinaryGeometry geometry)
+// 双项 KS 逆矩阵的三个对称系数共用同一分母。号差检查只取行列式，无需求逆。
+struct BinaryMetricFactors
+{
+    float First;
+    float Second;
+    float Cross;
+    float Determinant;
+};
+
+BinaryMetricFactors GetBinaryMetricFactors(BinaryGeometry geometry)
 {
     vec4 first = geometry.First.NullVector;
     vec4 second = geometry.Second.NullVector;
@@ -191,10 +200,15 @@ void MatchCovariantMetric(inout BinaryGeometry geometry)
     float secondFactor = 1.0 - f2 * secondNorm;
     float determinant = firstFactor * secondFactor - f1 * f2 * crossNorm * crossNorm;
 
-    // 仅供降指标使用；传播阶段不再按行列式判定度规并提前终止。
-    geometry.LowerFirst = f1 * secondFactor / determinant;
-    geometry.LowerSecond = f2 * firstFactor / determinant;
-    geometry.LowerCross = f1 * f2 * crossNorm / determinant;
+    return BinaryMetricFactors(f1 * secondFactor, f2 * firstFactor, f1 * f2 * crossNorm, determinant);
+}
+
+void MatchCovariantMetric(inout BinaryGeometry geometry)
+{
+    BinaryMetricFactors factors = GetBinaryMetricFactors(geometry);
+    geometry.LowerFirst = factors.First / factors.Determinant;
+    geometry.LowerSecond = factors.Second / factors.Determinant;
+    geometry.LowerCross = factors.Cross / factors.Determinant;
 }
 
 // 调用方保证旧淡出非零；沿用冻结淡出的梯度，按新系数同比缩放。
@@ -218,7 +232,7 @@ void ComputeMotionGeometry(vec4 position, Kinematics motion, vec2 fade, bool ski
     ComputeKerr(motion.M1, motion.a1_up, motion.FirstChargeSquared, motion.X1_up, motion.V1_up, position.xyz, fade.x,
                 skipInactive, geometry.First);
     // 只复用输入完全相同的重合场项；保留两项表示及原有求和顺序。
-    if (motion.alpha == 1.0 && fade.x == fade.y
+    if (motion.IsRemnant && fade.x == fade.y
         && motion.M1 == motion.M2 && motion.Q1 == motion.Q2
         && motion.a1_up == motion.a2_up && motion.X1_up == motion.X2_up && motion.V1_up == motion.V2_up)
     {
@@ -258,23 +272,15 @@ void ComputeGeometry(vec4 position, vec2 fade, out BinaryGeometry geometry)
 
 vec2 BinaryGeometryFade(BinaryGeometry geometry)
 {
-    float scale = 1.0;
-#ifdef NPGS_WORLD_TRANSPORT
-    scale += geometry.Motion.alpha;
-#endif
-    float first = geometry.Motion.M1 > 0.0 ? GravityFade(geometry.First.Position, scale * geometry.Motion.M1) : 0.0;
-    float second = geometry.Motion.M2 > 0.0 ? GravityFade(geometry.Second.Position, scale * geometry.Motion.M2) : 0.0;
+    float first = geometry.Motion.M1 > 0.0 ? GravityFade(geometry.First.Position, geometry.Motion.InteractionMass.x) : 0.0;
+    float second = geometry.Motion.M2 > 0.0 ? GravityFade(geometry.Second.Position, geometry.Motion.InteractionMass.y) : 0.0;
     return vec2(first, second);
 }
 
 vec2 GeometryFade(BinaryGeometry geometry)
 {
-    float scale = 1.0;
-#ifdef NPGS_WORLD_TRANSPORT
-    scale += geometry.Motion.alpha;
-#endif
-    float first = geometry.Motion.M1 > 0.0 ? GravityFade(geometry.First.Position, scale * geometry.Motion.M1) : 0.0;
-    float second = geometry.Motion.M2 > 0.0 ? GravityFade(geometry.Second.Position, scale * geometry.Motion.M2) : 0.0;
+    float first = geometry.Motion.M1 > 0.0 ? GravityFade(geometry.First.Position, geometry.Motion.InteractionMass.x) : 0.0;
+    float second = geometry.Motion.M2 > 0.0 ? GravityFade(geometry.Second.Position, geometry.Motion.InteractionMass.y) : 0.0;
 #ifdef NPGS_WORLD_TRANSPORT
     if (WorldDomainKind(TransportDomain) == 3)
     {

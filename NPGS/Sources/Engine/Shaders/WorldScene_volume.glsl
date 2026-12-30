@@ -8,7 +8,7 @@
 #include "Materials/StarSurface.glsl"
 #include "Materials/DenseStarSurface.glsl"
 
-layout(set = 1, binding = 11) uniform sampler3D CatalogNoise;
+#include "Materials/PlanetCloudNoise.glsl"
 #include "WorldScene_footprint.glsl"
 #include "Materials/PlanetMaterial.glsl"
 
@@ -471,7 +471,7 @@ WorldVolumeResult WorldSampleFlatMaterial(WorldFlatMeanAddress mean, WorldSurfac
     else if (surface.Material == WorldDenseStarMaterial)
     {
         vec2 phase = WorldDenseStarPhases(elapsedTime, max(surface.RotationPeriod, 1e-6), surface.ObservationClock.xy);
-        radiance *= pow(DenseStarTemperatureFactor(normal, phase.x, phase.y, CatalogNoise), 4.0);
+        radiance *= pow(DenseStarTemperatureFactor(normal, phase.x, phase.y, PlanetCloudNoiseTexture), 4.0);
     }
     else if (surface.Material == WorldDiffuseSurfaceMaterial)
         radiance *= 0.2 + 0.8 * max(0.0, dot(normal, view));
