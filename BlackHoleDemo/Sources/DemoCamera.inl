@@ -105,6 +105,12 @@ void FApplication::UploadDemoFrame(const FSingleCameraFrame& Single, const World
         Args.ObserverMode = -1;
         if (_World.ObserverValid && Observer.OpticalScale > 0.0)
             Frame /= Observer.OpticalScale;
+
+        // 镜头已朝向未来，实际 U 的时间定向或类空分片另传。标架除去共同尺度后，
+        // 中心光线的接收量为 ±1，类光极限和零能接缝处为 0。
+        float CenterEnergy = Observer.OpticalScale == 0.0 ? 0.0f : float(_World.Gpu.CameraTopology.w);
+        Args.CameraVelocity = glm::vec4(0.0f, 0.0f, CenterEnergy, float(Observer.CausalSign));
+
         Args.BlackHoleTime = float(Event.w);
         Args.BlackHoleRelativePosRs = glm::vec4(glm::dvec3(Event), 0.0);
         double Sign = Observer.CausalSign > 0 ? 1.0 : -1.0;

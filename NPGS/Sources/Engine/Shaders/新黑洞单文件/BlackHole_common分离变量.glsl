@@ -73,14 +73,14 @@ layout(set = 0, binding = 1) uniform BlackHoleArgs
     vec4  iBlackHoleRelativeDiskTangen;  //黑洞在相机系下吸积盘切向。单位倍Rs
 
     vec4  iCameraVelocity;               //模式 2、3 传入黑洞 KS 系下的坐标三速 v = dx/dt，分别用 (v, 1)、(-v, 1) 构造四速。
-                                         //模式 -1 使用桥接镜头时，这里传入 boost 的单位法向轴。
+                                         //模式 -1 使用 iCameraView 时传入桥接 boost 的单位法向轴。
+                                         //基础四维接口用 zw 传入中心光线的接收量和 U²（类时 -1，类空 +1）。
+                                         //w 为 0 时，第四根轴就是实际 U，由标架判断类时、类空。
 
-
-                                             
     vec4  ie1_up;                        //四维模式下的第一根空间轴，使用 iCameraView 时传入机身轴。
     vec4  ie2_up;                        //四维模式下的第二根空间轴，使用 iCameraView 时传入机身轴。
     vec4  ie3_up;                        //新接口类空相机的 E_z 为类时；类时相机则为类空。
-    vec4  iU_up ;                        // 机身单位四速；桥接 boost 另行应用。
+    vec4  iU_up ;                        //基础接口为镜头纵轴，使用 iCameraView 时传入机身 U。
 
     mat4x4 iCameraView;                  // 镜头的机身系数；类空为 -cU/缩放R/缩放V/缩放H
     vec4  iCameraProjection;             // x:类空双曲视场, y:c或时间定向, z:桥接1/gamma, sign(w):机身U²；abs(w)≥2 启用 RayFrame
@@ -1018,7 +1018,7 @@ float ObserverNormSq(vec3 v, float f, float Projection)
 // 趋近类光时，纵轴与时间轴趋于同一条零方向，两个横轴的长度趋于零。
 struct ObserverLens {
     vec3 Axis;            // 纵轴 N，类空时由它确定视野分片
-    float Scale;          // 光学尺度，生成的光子动量与接收量共用
+    float Scale;          // 三维接口为光学尺度，基础四维接口为中心光线的有符号接收量
     float Plus;           // 两条零方向 (±N, 1) 的权重，乘积为 Scale²
     float Minus;
 };
@@ -1035,7 +1035,7 @@ bool GetKSObserverFrame(vec3 X, KerrGeometry geo, int ObserverMode, bool isOutgo
     CameraSpacelike = false;
     Lens = ObserverLens(vec3(0.0), 1.0, 1.0, 1.0);
 
-    // 四维模式沿用外传标架。类空时前两列是横向空间轴，后两列依次为 H、U。
+    // 四维模式沿用外传标架。类空镜头前两列为横向空间轴，后两列为 H 和纵轴。
     if (ObserverMode == -1) {
         Frame_up = mat4(ie1_up, ie2_up, ie3_up, iU_up);
         // l是两套度规共用的零矢量。沿l修正四根轴，保持各轴之间的内积。
@@ -1044,8 +1044,21 @@ bool GetKSObserverFrame(vec3 X, KerrGeometry geo, int ObserverMode, bool isOutgo
             for (int i = 0; i < 4; ++i)
                 Frame_up[i] += 0.5 * (PhysicalF - geo.f) * dot(geo.l_down, Frame_up[i]) * geo.l_up;
         }
-        CameraSpacelike = HasCausalCamera() ? iCameraProjection.x != 0.0
-                                             : dot(Frame_up[3], LowerIndex(Frame_up[3], geo)) > 0.0;
+
+        if (HasCausalCamera()) {
+            CameraSpacelike = iCameraProjection.x != 0.0;
+            return true;
+        }
+
+        // 镜头决定入射动量，接收量取相对实际 U 的投影 -P·U。
+        if (iCameraVelocity.w != 0.0) {
+            CameraSpacelike = iCameraVelocity.w > 0.0;
+            Lens.Scale = iCameraVelocity.z;
+        }
+        else {
+            CameraSpacelike = dot(Frame_up[3], LowerIndex(Frame_up[3], geo)) > 0.0;
+            Lens.Scale = CameraSpacelike ? -1.0 : 1.0;
+        }
         return true;
     }
 
@@ -1218,9 +1231,9 @@ vec4 GetInitialMomentum(vec3 ViewDir, mat3 CameraToLocal, ObserverLens Lens,
     }
 
     if (iObserverMode == -1) {
-        // 外传的四根轴已与镜头对齐，直接按局部分量合成动量。
+        // 类空镜头的纵向分量从中心向外按 1/cosh(ρ) 减小。
         if (Receiver.Spacelike) {
-            Receiver.Energy = ViewDir.z;
+            Receiver.Energy = -ViewDir.z * Lens.Scale;
             return LowerIndex(Frame_up * vec4(-ViewDir.xy, 1.0, -ViewDir.z), geo);
         }
         return LowerIndex(Frame_up * vec4(ViewDir, 1.0), geo);

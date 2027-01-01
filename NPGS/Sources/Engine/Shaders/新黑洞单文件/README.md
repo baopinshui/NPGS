@@ -240,9 +240,15 @@ In the transition region, supply KS coordinate velocities for modes `2` and `3`,
 
 Supply the vector **from the camera to the hole** in camera coordinates. `iInverseCamRot` maps camera directions to world axes. The disk normal and tangent specify local Y and X in camera coordinates and must be nonparallel. The shader orthogonalizes them, constructs Z, then negates and rotates the position into the hole’s frame. The coordinate velocity for modes 2 and 3 is already in local KS coordinates.
 
-**四维输入（-1） / 4D input.** 同一位置字段直接填写相机的局部 KS 空间坐标。第 2 节的示例在这里应传 `(0, 0, 40, 0)`，并另行提供标架。基础接口用 `mat4(ie1_up, ie2_up, ie3_up, iU_up)` 按列构造镜头标架。类时观者的前三列是空间轴。类空观者的第三列为类时轴 H，第四列为实际类空方向 U。传入前应先核对局部度规下的正交性与符号。盘轴和逆旋转仍用于确定天空的世界方向。
+**四维输入（-1） / 4D input.** 同一位置字段直接填写相机的局部 KS 空间坐标。第 2 节的示例在这里应传 `(0, 0, 40, 0)`，并另行提供标架。基础接口用 `mat4(ie1_up, ie2_up, ie3_up, iU_up)` 按列构造镜头标架。类时观者的前三列是空间轴。类空观者的第三列为类时轴 H，第四列为镜头的类空纵轴。传入前应先核对局部度规下的正交性与符号。盘轴和逆旋转仍用于确定天空的世界方向。
 
-Use the camera’s local KS position directly in the same field. For the example in section 2, supply `(0, 0, 40, 0)` and a separate tetrad. The basic interface takes lens-aligned contravariant columns in the order shown above. For timelike observers the first three are spatial. For spacelike observers the third is timelike H and the fourth is spacelike U. Check orthogonality and signature in the local metric. The disk axes and inverse camera rotation still orient the sky.
+Use the camera’s local KS position directly in the same field. For the example in section 2, supply `(0, 0, 40, 0)` and a separate tetrad. The basic interface takes lens-aligned contravariant columns in the order shown above. For timelike observers the first three are spatial. For spacelike observers the third is timelike H and the fourth is the spacelike lens axis. Check orthogonality and signature in the local metric. The disk axes and inverse camera rotation still orient the sky.
+
+**基础四维接口的接收量 / Receiver projection in the basic 4D interface**
+
+两版都用镜头标架生成光子动量。若镜头已按时间定向或类空分片换向，传入 `iCameraVelocity = vec4(0, 0, E0, s)`。其中 `E0 = −p₀·U` 是中心光线相对实际观者的接收量，`s = U²`，类时取 −1，类空取 +1。类时全屏接收量为 `E0`，类空为 `E0 / cosh(ρ)`。零能接缝上取 `E0 = 0`。若第四列直接传入实际单位 U，令 `iCameraVelocity = vec4(0)`，着色器从标架判断类型，此时类时、类空的 `E0` 分别为 +1、−1。
+
+Both shaders form photon momenta in the lens frame. If the lens has been oriented for the time direction or spacelike sheet, pass `iCameraVelocity = vec4(0, 0, E0, s)`. Here `E0 = −p₀·U` is the central ray’s projection onto the actual observer and `s = U²`. Timelike observers (−1) receive `E0` across the screen. Spacelike observers (+1) receive `E0 / cosh(ρ)`. Set `E0 = 0` at the zero-energy seam. If the fourth column is the actual unit U, pass `vec4(0)` to infer the signature from the frame, with `E0 = +1` for timelike observers and `−1` for spacelike observers.
 
 分离变量版在 `iCameraProjection.w = 0` 时也使用基础接口。非零时，`HasCausalCamera` 启用机身标架、`iCameraView` 和桥接投影。`x` 选择双曲视场，`y` 保存分片系数或时间定向，`z` 为桥接逆洛伦兹因子，`w` 的符号标记机身 U 的模方符号。`abs(w) = 2` 或 `3` 时还需提供 `iCameraRayFrame` 和 `iCameraRadialFrame`。完整上传示例见 [DemoCamera.inl](../../../../../BlackHoleDemo/Sources/DemoCamera.inl)。
 
