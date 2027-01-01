@@ -195,12 +195,42 @@ float ChordAffine(RayCoordinates a, RayCoordinates b)
     return sqrt(dot(delta, delta) / (average2 - dot(change, change) / 12.0));
 }
 
-void ShadeMediaSegment(inout vec4 color, RayCoordinates a, RayCoordinates b, float r0, float r1,
-                       float affine, float ratio, bool outgoing, int crossings)
+// R为给定的有符号半径。星面四速度的归一化因子为√(ΣΔ)/(R²+a²)，
+// 故发射能量只要E、L和命中纬度。输入当前KS图中的交点，返回合成颜色。
+vec4 DenseSurfaceAt(vec4 color, vec4 point, bool outgoing, NearRayOrbit o)
+{
+    float r = SurfaceRadius;
+    float rr = r * r + o.a * o.a;
+    float mu = point.y / r;
+    float sigma = r * r + o.a * o.a * mu * mu;
+    float delta = fma(r - 0.5, r - 0.5, o.a * o.a + o.Q2 - 0.25);
+    if (abs(r) > 100.0)
+        delta = rr - (r - o.Q2) * TransportFade(r).x;
+    float p = fma(o.E, r * r, o.a * fma(o.a, o.E, -o.L));
+    float energy = p / sqrt(sigma * delta);
+    if (outgoing)
+        TransportPositionAtRadius(point, r, CONST_M, o.a, o.Q2, true);
+    return ShadeDenseSurface(color, point, o.a / rr, energy);
+}
+
+// 径向积分已经到达星面。输入终点的方位角和坐标时，再加上球面运动贡献的时延。
+vec4 ReadDenseSurface(vec4 color, vec3 prefix, bool outgoing)
+{
+    NearRayOrbit o = radialPlan.Orbit;
+    vec3 n, w;
+    float polar;
+    StreamAdvanceAngular(observation.Angular.Gamma, n, w, polar);
+    float r = SurfaceRadius;
+    float rho = sqrt(r * r + o.a * o.a);
+    n = RotateChartDirection(normalize(n), prefix.y);
+    vec4 point = vec4(vec3(rho, r, rho) * n, prefix.z + o.a * o.a * o.E * polar);
+    return DenseSurfaceAt(color, point, outgoing, o);
+}
+
+// 输入同一坐标片的两个端点、仿射跨度和半径比，准备中间点的读出曲线。
+void SetStreamCurve(RayCoordinates a, RayCoordinates b, float affine, float ratio)
 {
     vec4 delta = b.Position - a.Position;
-    if (affine == 0.0)
-        return;
     vec4 left = -affine * a.Tangent - delta;
     vec4 right = delta + affine * b.Tangent;
     streamCurve.InverseStep = -1.0 / affine;
@@ -214,7 +244,115 @@ void ShadeMediaSegment(inout vec4 color, RayCoordinates a, RayCoordinates b, flo
     vec3 extent = (0.25 + extra * extra) * max(abs(left.xyz), abs(right.xyz));
     streamCurve.AxialExtent = extent.y;
     streamCurve.PlanarExtent = length(extent.xz);
-    ShadeMedia(color, a.Position, a.Covector, b.Position, b.Covector, r0, r1, outgoing, crossings);
+}
+
+// 有理三次曲线与赤道面求交。用弦上的交点起算，代入两次y及其导数。
+// 取(起点,终点]，恰好落在公共端点上的图片只合成一次。
+float ImageCrossing(float y0, float y1)
+{
+    float u = y0 / (y0 - y1);
+    float l = streamCurve.Left.y;
+    float d = streamCurve.Right.y - l;
+    float q = streamCurve.RelativeRadius;
+    for (int i = 0; i < 2; ++i)
+    {
+        float inv = 1.0 / (1.0 + q * u);
+        float w = u * (1.0 - u) * inv * inv;
+        float dw = (1.0 - u * (2.0 + q)) * inv * inv * inv;
+        float y = mix(y0, y1, u) + w * (l + d * u);
+        float dy = y1 - y0 + dw * (l + d * u) + w * d;
+        u -= y / dy;
+    }
+    return u;
+}
+
+// 输入交点、所在KS图、光子的E和L，返回图片的预乘颜色及不透明度。
+// 赤道上ρ²=r²+a²，圆轨道发射体的共动能量正比于E−ΩL。
+vec4 ImageAt(vec4 point, bool outgoing, float energy, float angularMomentum, out float r)
+{
+    float a = 0.5 * iSpin;
+    float q2 = 0.25 * iQ2;
+    float rho2 = dot(point.xz, point.xz);
+    if (rho2 <= a * a || rho2 > 0.25 * iOuterRadiusRs * iOuterRadiusRs)
+        return vec4(0.0);
+    r = sqrt(rho2 - a * a);
+    if (outgoing)
+        TransportPositionAtRadius(point, r, CONST_M, a, q2, true);
+    vec4 texel = ImageDiskTexel(point, iInterRadiusRs, iOuterRadiusRs);
+    if (texel.a < 0.01) return vec4(0.0);
+
+    float omega = GetKeplerianAngularVelocity(max(iInterRadiusRs, r), 1.0, a, q2);
+    float projection = 1.0 - a * omega;
+    float f = (r - q2) * TransportFade(r).x / (r * r);
+    float norm = 1.0 - omega * omega * rho2 - f * projection * projection;
+    float emitted = (energy - omega * angularMomentum) / sqrt(abs(norm));
+    return ImageDiskLayer(texel, emitted, iRedShiftColorExponent, iRedShiftIntensityExponent);
+}
+
+// 先画图片前面的体积，叠上图片后再处理余下的光段。
+// 输入两端的事件和动量、半径、仿射跨度、曲线半径比、坐标片和宇宙偏移。
+void ShadeMediaSegment(inout vec4 color, RayCoordinates a, RayCoordinates b, float r0, float r1,
+                       float affine, float ratio, bool outgoing, int crossings)
+{
+    if (affine == 0.0 || max(r0, r1) <= 0.0 || !MediaUniverse(crossings) || MaterialIsOpaque())
+        return;
+    bool volume = (media.Disk || media.Jet) && !(SurfaceRadius > 0.0 && max(r0, r1) <= SurfaceRadius);
+    float y0 = a.Position.y, y1 = b.Position.y;
+    bool crosses = media.Image && y0 != 0.0 && (y1 == 0.0 || (y0 < 0.0) != (y1 < 0.0));
+    if (!volume && !crosses) return;
+
+    SetStreamCurve(a, b, affine, ratio);
+    vec4 layer = vec4(0.0);
+    RayCoordinates hit;
+    float u = 1.0, radius;
+    if (crosses)
+    {
+        u = y1 == 0.0 ? 1.0 : ImageCrossing(y0, y1);
+        hit.Position = StreamMaterialPoint(mix(a.Position, b.Position, u), u);
+        hit.Position.y = 0.0;
+        layer = ImageAt(hit.Position, outgoing, radialPlan.Orbit.E, radialPlan.Orbit.L, radius);
+        if (layer.a > 0.0 && volume && u < 1.0)
+        {
+            vec4 chord = b.Position - a.Position;
+            hit.Tangent = StreamMaterialTangent(chord, u);
+            hit.Covector = StreamMaterialCovector(hit.Position, chord, u, a.Covector.w,
+                                                 radius, 0.5 * iSpin, 0.25 * iQ2, outgoing);
+        }
+    }
+
+    bool split = layer.a > 0.0 && volume && u < 1.0;
+    [[dont_unroll]] for (int part = 0; part <= int(split); ++part)
+    {
+        if (volume)
+        {
+            RayCoordinates first = a, last = b;
+            float ra = r0, rb = r1;
+            if (split)
+            {
+                float scale = 1.0 + u * (ratio - 1.0);
+                if (part == 0)
+                {
+                    last = hit;
+                    rb = radius;
+                    SetStreamCurve(first, last, affine * u, scale);
+                }
+                else
+                {
+                    first = hit;
+                    ra = radius;
+                    SetStreamCurve(first, last, affine * (1.0 - u), ratio / scale);
+                }
+            }
+            DensePath.Hit = SurfaceHit && rb == SurfaceRadius;
+            ShadeMedia(color, first.Position, first.Covector, last.Position, last.Covector, ra, rb, outgoing);
+        }
+        if (part == 0 && layer.a > 0.0)
+        {
+            color.rgb += MaterialTransmission * layer.rgb;
+            ApplyMaterialOpacity(color, layer.a);
+            if (MaterialIsOpaque()) break;
+        }
+    }
 }
 
 void StreamDraw(inout vec4 color, RayCoordinates a, RayCoordinates b, StreamKnot start, StreamKnot end,
@@ -291,6 +429,8 @@ bool AngularSupport(vec4 start, vec4 end)
     if (media.Jet)
         return true;
 #endif
+    if (media.Image && distance <= halfSpan + 1e-5)
+        return true;
     if (!media.Disk)
         return false;
     lo = max(lo, iInterRadiusRs);
@@ -302,14 +442,15 @@ bool AngularSupport(vec4 start, vec4 end)
     return AngularDiskAt(lo, n, spin) || AngularDiskAt(hi, n, spin);
 }
 
-void ReadMedia(inout vec4 color)
+// 从相机出发，γ逐渐减小。按γ把球壳交点插到盘和喷流的采样点之间。
+void ReadMedia(inout vec4 color, inout float side, bool hasTermination, float termination,
+               RayObservation rayObservation, RadiusQueryState query)
 {
     if (radialPlan.Stationary)
         StreamStationary();
-    if (StreamPieceIndex == 0)
-        return;
-
-    StreamAngularInit();
+    int nextGrid = 0;
+    if (StreamPieceIndex != 0)
+        StreamAngularInit();
     float speed = sqrt(max(0.0, observation.Angular.Norm + observation.Angular.AE2));
     int first = 0;
     for (int piece = 0; piece < StreamPieceIndex && !MaterialIsOpaque(); ++piece)
@@ -325,9 +466,34 @@ void ReadMedia(inout vec4 color)
         RayCoordinates a;
         float polarStart;
         vec4 begin = StreamPoints[first];
-        for (int i = first + 1; i < last && !MaterialIsOpaque(); ++i)
+        for (int i = first + 1; i < last && !MaterialIsOpaque(); )
         {
             vec4 finish = StreamPoints[i];
+            if (iGrid == 2 && nextGrid < query.HitCount)
+            {
+                vec4 hit = radiusStorage.Hits[nextGrid];
+                if (hit.x >= begin.y)
+                {
+                    bool stopped;
+                    color = DrawGridRadiusRange(color, radialPlan.Orbit, hasTermination, termination,
+                                                side, nextGrid, nextGrid + 1, stopped, rayObservation);
+                    ++nextGrid;
+                    if (stopped) return;
+                    continue;
+                }
+
+                // 交点在这段中间，先画到交点。下一次接着用原来的末端。
+                int flags = int(hit.w);
+                float r = radiusStorage.Targets[flags & 7];
+                bool sameBranch = ((flags & 8) != 0) == outgoing && ((flags & 16) == 0) == inward;
+                if (sameBranch && hit.x > finish.y && r > min(begin.x, finish.x) && r < max(begin.x, finish.x))
+                    finish = vec4(r, hit.xyz);
+                else
+                    ++i;
+            }
+            else
+                ++i;
+
             if (!AngularSupport(begin, finish))
             {
                 begin = finish;
@@ -369,5 +535,13 @@ void ReadMedia(inout vec4 color)
             begin = finish;
         }
         first = last;
+    }
+
+    // 盘外的网格也要画。光线完全没碰到盘时，所有交点都在这里处理。
+    if (iGrid == 2 && nextGrid < query.HitCount && !MaterialIsOpaque())
+    {
+        bool stopped;
+        color = DrawGridRadiusRange(color, radialPlan.Orbit, hasTermination, termination,
+                                    side, nextGrid, query.HitCount, stopped, rayObservation);
     }
 }

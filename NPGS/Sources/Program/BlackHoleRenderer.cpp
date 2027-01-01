@@ -70,12 +70,13 @@ constexpr unsigned SingleWorkBytes = 112u;
 enum EWorldTransportPass : unsigned
 {
     InitPass, StationaryPass, BinaryPass, ResumePass, FinishPass,
-    PrecomputePass, SeparatedPass, SeparatedGridPass, SeparatedShellsPass, SkyPass,
+    PrecomputePass, SeparatedPass, SeparatedGridPass, SeparatedShellsPass, SeparatedImagePass, SkyPass,
     SkyResolvePass, SkyPointsPass, GatePass, OpaqueDepthPass, GateResetPass,
     GateRestorePass, SingleEntryPass, SingleCorePass, SingleUniformPass, SingleExitPass, SegmentPass,
-    FinishNonplanetPass, SegmentNonplanetPass, BinaryCameraPass, SingleMaterialCameraPass
+    FinishNonplanetPass, SegmentNonplanetPass, BinaryCameraPass, SingleMaterialCameraPass,
+    CameraCellPass, CameraSkyPass
 };
-constexpr std::array<unsigned, SingleMaterialCameraPass+1> WorldTransportTimingIds{0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 57, 5, 57, 31, 31};
+constexpr std::array<unsigned, CameraSkyPass + 1> WorldTransportTimingIds{0, 1, 3, 4, 5, 6, 7, 8, 9, 7, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 57, 5, 57, 31, 31, 0, 4};
 std::array<std::vector<unsigned>, Config::Graphics::kMaxFrameInFlight> WorldTimingPasses;
 #ifdef NPGS_SINGLE_FILE_DEMO
 #include "DemoArgs.h"
@@ -96,12 +97,14 @@ const ESingleBlackHoleMethod SingleBlackHoleMethod = [] {
 
 const bool UsesGridPhaseCache = SingleBlackHoleMethod == ESingleBlackHoleMethod::Separated;
 #endif
-constexpr std::array<const char*, SingleMaterialCameraPass+1> WorldTransportNames{
+constexpr std::array<const char*, CameraSkyPass + 1> WorldTransportNames{
     "WorldScene_init", "WorldScene_stationary",
     "WorldScene_binary", "WorldScene_resume", "WorldScene_finish", "WorldScene_precompute", "WorldScene_separated",
-    "WorldScene_separated_grid", "WorldScene_separated_shells", "WorldSky", "WorldSkyResolve", "WorldSkyPoints", "WorldGate", "WorldOpaqueDepth", "WorldGateReset", "WorldGateRestore",
+    "WorldScene_separated_grid", "WorldScene_separated_shells", "WorldScene_separated_image",
+    "WorldSky", "WorldSkyResolve", "WorldSkyPoints", "WorldGate", "WorldOpaqueDepth", "WorldGateReset", "WorldGateRestore",
     "WorldScene_single_entry", "WorldScene_single_core", "WorldScene_single_uniform", "WorldScene_single_exit", "WorldScene_segment",
-    "WorldScene_finish_nonplanet", "WorldScene_segment_nonplanet", "WorldScene_binary_precompute", "WorldScene_material_precompute"};
+    "WorldScene_finish_nonplanet", "WorldScene_segment_nonplanet", "WorldScene_binary_precompute", "WorldScene_material_precompute",
+    "WorldScene_camera_cell", "WorldScene_camera_sky"};
 
 constexpr std::array<const char*, 32> CatalogComputeNames{"WorldCatalog_prepare", "WorldSkyCache", "WorldSkyWide", "WorldSkyProject", "PlanetTransmittance", "PlanetLighting", "PlanetSkyView", "PlanetPhoton", "WorldSkyIndependent", "PlanetReflectionProject", "PlanetResponse", "PlanetRayMeasure", "PlanetResidualProject", "PlanetResponseSky", "PlanetGroundBounds", "PlanetSkySlope", "PlanetIncident32", "PlanetIncident64", "PlanetIncident128", "PlanetOceanResponseSky", "PlanetOceanPrepare", "PlanetOceanCollect", "PlanetOceanIntegrate", "PlanetOceanResolve", "PlanetCloudFlux", "PlanetPathGeometry", "PlanetGasResponse", "PlanetGasSources", "PlanetWeather", "PlanetCloudShadowPrepare", "PlanetCloudShadow", "PlanetCloudShape"};
 constexpr unsigned IndependentSkyShader = 8u;
@@ -4463,9 +4466,28 @@ void FBlackHoleRenderer::RecordWorldScene(vk::CommandBuffer CommandBuffer)
         if (LocalQueued) CommandBuffer.drawIndirect(*WorldLocalQueueBuffer->GetBuffer(), 0, 1, 16);
         else CommandBuffer.draw(3, 1, 0, 0);
     };
-    // 粗采样只缓存首个引力域出口，平直段光源在完整分辨率阶段采样。
-    auto TraceTile = [&](vk::Rect2D Coverage, const std::array<std::uint32_t, 8>& Tile)
+    // 直线离开匀速凸域后不会再入射同一域。其余天体、轨道遮挡和光栅星空都需要完整出口。
+    const auto& Domains = _FrameWorldScene.Domains;
+    const int CameraDomain = _FrameWorldScene.CameraDomain;
+    bool DirectSeparated = false;
+    bool SingleSky = FullTransport && texturedSky && !_CatalogFrame.Sky && _CatalogFrame.StarCount == 0
+        && _FrameWorldSurfaces.Count == 0 && !CoverageLayout.OrbitBytes && _FrameWorldScene.Debug == 0
+        && CameraDomain > 0 && CameraDomain <= int(Domains.size());
+    if (SingleSky)
     {
+        const auto& Owner = Domains[CameraDomain - 1];
+        SingleSky = Owner.Active && Owner.Motion == World::EDomainMotion::Inertial
+            && std::count_if(Domains.begin(), Domains.end(), [](const auto& Object) { return Object.Active != 0; }) == 1;
+        DirectSeparated = SingleSky && Owner.Method == 1;
+    }
+
+    // 粗采样只缓存首个引力域出口，平直段光源在完整分辨率阶段采样。
+    auto TraceTile = [&](vk::Rect2D Coverage, std::array<std::uint32_t, 8> Tile)
+    {
+        // 分离变量直接从相机起算。只有按粗格重建时才需要登记补算队列。
+        if (DirectSeparated) Tile[7] |= 0x02000000u;
+        const bool DirectTrace = DirectSeparated && Tile[3] != 2u;
+        const bool Queue = LocalQueued && !DirectTrace;
         CommandBuffer.setScissor(0, 1, &Coverage);
         RenderingInfo.setRenderArea(Coverage);
         {
@@ -4568,7 +4590,8 @@ void FBlackHoleRenderer::RecordWorldScene(vk::CommandBuffer CommandBuffer)
 
         for (std::size_t Pass : PassOrder)
         {
-            if (Pass == InitPass || (Pass == ResumePass && Tile[3] != 1))
+            if (DirectSeparated && Pass == ResumePass && Tile[3] == 1u) break;
+            if (Pass == InitPass || (Pass == ResumePass && Tile[3] != 1 && !SingleSky))
             {
                 vk::BufferMemoryBarrier2 Reuse(vk::PipelineStageFlagBits2::eAllGraphics,
                     vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eIndirectCommandRead,
@@ -4580,9 +4603,9 @@ void FBlackHoleRenderer::RecordWorldScene(vk::CommandBuffer CommandBuffer)
                 std::array<std::uint32_t, 24> Header{
                     6, 0, 0, 0, 6, 0, 0, 0, 6, 0, 0, 0, 6, 0, 0, 0,
                     Tile[0], Tile[1], Coverage.extent.width, Coverage.extent.height,
-                    _WindowSize.width, _WindowSize.height, LocalQueued ? Columns : 0u, Columns * Rows};
+                    _WindowSize.width, _WindowSize.height, Queue ? Columns : 0u, Columns * Rows};
                 CommandBuffer.updateBuffer(*WorldLocalQueueBuffer->GetBuffer(), 0, sizeof(Header), Header.data());
-                if (LocalQueued) CommandBuffer.fillBuffer(*WorldLocalQueueBuffer->GetBuffer(), 96, Columns * Rows * 4ull, 0);
+                if (Queue) CommandBuffer.fillBuffer(*WorldLocalQueueBuffer->GetBuffer(), 96, Columns * Rows * 4ull, 0);
                 vk::BufferMemoryBarrier2 Ready(vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
                     vk::PipelineStageFlagBits2::eFragmentShader | vk::PipelineStageFlagBits2::eVertexShader
                         | vk::PipelineStageFlagBits2::eDrawIndirect,
@@ -4590,6 +4613,7 @@ void FBlackHoleRenderer::RecordWorldScene(vk::CommandBuffer CommandBuffer)
                     vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *WorldLocalQueueBuffer->GetBuffer(), 0, VK_WHOLE_SIZE);
                 CommandBuffer.pipelineBarrier2(vk::DependencyInfo().setBufferMemoryBarriers(Ready));
             }
+            if (Pass == InitPass && DirectTrace) continue;
             if (Pass == StationaryPass && !LocalKinds[0]) continue;
             if (Pass == BinaryPass && !LocalKinds[2]) continue;
             if (Pass == SeparatedPass && !LocalKinds[3]) continue;
@@ -4645,8 +4669,9 @@ void FBlackHoleRenderer::RecordWorldScene(vk::CommandBuffer CommandBuffer)
                         _WorldTimingPool, WorldTimingStride * CurrentFrame + Stamp);
                 }
             }
-            // 同一个分离变量阶段按网格模式编译；每次只执行其中一个程序。
+            // 网格版都能画图片盘。关闭网格时单独选择图片盘，减少普通体积渲染的寄存器占用。
             if (Pass == SeparatedPass) Pass += std::size_t(std::clamp(_FrameBlackHoleArgs.Grid, 0, 2));
+            if (Pass == SeparatedPass && _FrameBlackHoleArgs.UseImageDisk != 0) Pass = SeparatedImagePass;
             if (Pass == StationaryPass && StagedSingle)
             {
                 auto StageTile = Tile;
@@ -4689,24 +4714,32 @@ void FBlackHoleRenderer::RecordWorldScene(vk::CommandBuffer CommandBuffer)
             CommandBuffer.beginRendering(RenderingInfo);
             auto passTile = Tile;
             const bool firstExit = Pass == ResumePass && Tile[3] != 1u;
-            const auto program = firstExit ? TerminalPass : Pass;
+            const auto program = firstExit ? (SingleSky ? CameraSkyPass : TerminalPass)
+                : (DirectSeparated && Pass == InitPass ? CameraCellPass : Pass);
             if (firstExit) passTile[3] = 12u;
-            CommandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, GetWorldTransportPipeline(program));
+            if (program == CameraCellPass)
+            {
+                vk::Rect2D Cells(Coverage.offset, {(Coverage.extent.width + (Tile[0] & 1u) + 1) / 2,
+                                                   (Coverage.extent.height + (Tile[1] & 1u) + 1) / 2});
+                CommandBuffer.setScissor(0, 1, &Cells);
+            }
+            CommandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, GetWorldTransportPipeline(static_cast<unsigned>(program)));
             CommandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, WorldTransportLayouts[program], 0,
                 WorldTransportShaders[program]->GetDescriptorSets(CurrentFrame), {});
             CommandBuffer.pushConstants(WorldTransportLayouts[program], vk::ShaderStageFlagBits::eFragment,
                 0, sizeof(passTile), passTile.data());
             if (Pass == SegmentPass || Pass == SegmentNonplanetPass || (Pass >= StationaryPass && Pass <= BinaryPass)
-                || (Pass >= SeparatedPass && Pass <= SeparatedShellsPass))
+                || (Pass >= SeparatedPass && Pass <= SeparatedImagePass))
             {
                 unsigned Kind = Pass == SegmentPass || Pass == SegmentNonplanetPass ? 1
                     : Pass == StationaryPass ? 0 : Pass == BinaryPass ? 2 : 3;
                 // 域参数已由每条光线携带；共用双洞管线不再为每个实例重画同一队列。
-                if (LocalQueued) CommandBuffer.drawIndirect(*WorldLocalQueueBuffer->GetBuffer(), Kind * 16, 1, 16);
+                if (Queue) CommandBuffer.drawIndirect(*WorldLocalQueueBuffer->GetBuffer(), Kind * 16, 1, 16);
                 else CommandBuffer.draw(3, 1, 0, 0);
             }
             else if (!ProjectSky) CommandBuffer.draw(3, 1, 6, 0);
             CommandBuffer.endRendering();
+            if (program == CameraCellPass) CommandBuffer.setScissor(0, 1, &Coverage);
             }
             if (Pass == SkyPass)
             {
@@ -4799,7 +4832,7 @@ void FBlackHoleRenderer::RecordWorldScene(vk::CommandBuffer CommandBuffer)
                 WorldTimingPasses[CurrentFrame].push_back(Pass == SkyPass ? 24 : WorldTransportTimingIds[Pass] + (Tile[3] == 1 ? 10 : 0));
             }
             // 首个出口已写入 Coarse；后续光源与跨域传播由完整分辨率阶段执行。
-            if (Tile[3] == 1 && Pass == ResumePass) break;
+            if ((Tile[3] == 1 || SingleSky) && Pass == ResumePass) break;
         }
     };
     auto ValidateCells = [&](unsigned Width, unsigned Height, unsigned Domain, unsigned Base,
@@ -6339,7 +6372,7 @@ void FBlackHoleRenderer::CreateWorldTransportPipelines(bool Full)
         if (PlanetMaterials && (Pass == FinishNonplanetPass || Pass == SegmentNonplanetPass)) continue;
         if ((Pass == StationaryPass || (Pass >= SingleEntryPass && Pass <= SingleExitPass)) && !Kinds[0]) continue;
         if ((Pass == BinaryPass || Pass == BinaryCameraPass) && !Kinds[2]) continue;
-        if (Pass >= SeparatedPass && Pass <= SeparatedShellsPass && !Kinds[3]) continue;
+        if (Pass >= SeparatedPass && Pass <= SeparatedImagePass && !Kinds[3]) continue;
         if (Pass >= SkyPass && Pass <= SkyPointsPass && !_CatalogFrame.Sky) continue;
         // Finish is optimized and fully inlined offline; avoid the driver's pathological second optimization.
         TransportCreateInfo.GraphicsPipelineCreateInfo.setFlags(Pass == FinishPass
@@ -6372,7 +6405,8 @@ void FBlackHoleRenderer::CreateWorldTransportPipelines(bool Full)
             .setFrontFace(vk::FrontFace::eClockwise);
         TransportCreateInfo.ColorBlendAttachmentStates[0].setBlendEnable(false);
         TransportCreateInfo.ColorBlendAttachmentStates[0].setColorWriteMask(
-            Pass == FinishPass || Pass == FinishNonplanetPass || (Pass >= SkyPass && Pass < GatePass)
+            Pass == FinishPass || Pass == FinishNonplanetPass || Pass == CameraSkyPass
+                || (Pass >= SkyPass && Pass < GatePass)
                 ? ColorBlendAttachmentState.colorWriteMask : vk::ColorComponentFlags{});
         if (Pass == SkyPointsPass)
             TransportCreateInfo.ColorBlendAttachmentStates[0].setBlendEnable(true)

@@ -19,8 +19,10 @@ The demo opens directly in a single black hole scene. Use the first slider in Se
 ## 观察与比较 / Comparing the two methods
 
 - **Whitehole** 默认关闭。调到 `1` 后开启最大延拓。 / Set to `1` to enable maximal extension. The default is `0`.
+- **InWhichUniverse** 开启最大延拓后选择 0、1 或 2 号宇宙。关闭延拓会把编号归零。 / Select universe 0, 1 or 2 with maximal extension enabled. Disabling it resets the index to 0.
 - **Grid** 调到 `1` 显示彩色参考网格。 / Set to `1` to display the colored reference grid.
 - **Prepass** 控制低分辨率预计算。比较逐像素光路时可将它调到 `0`。 / Disable the low-resolution prepass with `0` for a per-pixel comparison.
+- **EnableHeatHaze** 开启热折射，**HeatHaze** 调节强度，初值为 `0.2`。 / Enable heat haze and adjust its strength with **HeatHaze**. The initial strength is `0.2`.
 - **BackShiftMax** 限制背景频移的显示范围。 / Limit the displayed frequency shift of the background sky.
 
 想观察高阶像，可以先关掉「盘与喷流」，比较两种方法下的背景天空，再打开吸积盘观察性能变化。[算法说明](../NPGS/Sources/Engine/Shaders/BlackHole_common.glsl)列出了两种积分器的适用范围和已知问题。

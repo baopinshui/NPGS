@@ -32,11 +32,12 @@ struct FMaterialControl
     float FBlackHoleArgs::*Field;
     double Minimum;
     double Maximum;
+    bool ClampInput = true;
 };
 
 const FMaterialControl MaterialControls[] = {
-    {"InterRadiusRs", "盘内半径（Rs）", &FBlackHoleArgs::InterRadiusRs, 0, 50},
-    {"OuterRadiusRs", "盘外半径（Rs）", &FBlackHoleArgs::OuterRadiusRs, 0, 1000},
+    {"InterRadiusRs", "盘内半径（Rs）", &FBlackHoleArgs::InterRadiusRs, 0, 50, false},
+    {"OuterRadiusRs", "盘外半径（Rs）", &FBlackHoleArgs::OuterRadiusRs, 0, 1000, false},
     {"ThinRs", "盘半厚度（Rs）", &FBlackHoleArgs::ThinRs, 0, 10},
     {"Hopper", "盘厚度斜率", &FBlackHoleArgs::Hopper, 0, 1},
     {"AccretionRate", "吸积率（爱丁顿）", &FBlackHoleArgs::AccretionRate, 0, 10},
@@ -48,6 +49,8 @@ const FMaterialControl MaterialControls[] = {
     {"Mu", "吸积物质比荷", &FBlackHoleArgs::Mu, 0, 100},
     {"PhotonRingBoost", "光子环增亮", &FBlackHoleArgs::PhotonRingBoost, 0, 10},
     {"Reddening", "红化系数", &FBlackHoleArgs::Reddening, 0, 3},
+    {"RedShiftColorExponent", "盘频移颜色指数", &FBlackHoleArgs::RedShiftColorExponent, 0, 4, false},
+    {"RedShiftIntensityExponent", "盘频移亮度指数", &FBlackHoleArgs::RedShiftIntensityExponent, 0, 8, false},
 };
 
 World::TWorldSingleMaterial<float> CatalogMaterial(const FBlackHoleArgs& Args)
@@ -506,6 +509,15 @@ double FApplication::WorldMaterialBoundary() const
 std::vector<World::FEditableParameter> FApplication::WorldObjectParameters(World::FObjectId Id) const
 {
     auto Parameters = _World.Scene.EditableParameters(Id);
+    if (_BlackHoleDemo && _DemoBinary)
+    {
+        // 共用时空阶段只计算光路。成员分开时菜单调节共用的盘参数，选中成员可单独设置。
+        bool HasMaterial = std::any_of(_World.Gpu.Domains.begin(), _World.Gpu.Domains.end(), [&](const auto& Domain) {
+            return Domain.Active && Domain.Motion != World::EDomainMotion::Binary
+                && (Id == _World.Scene.ActiveBlackHole() || World::FObjectId(Domain.Reserved) == Id);
+        });
+        if (!HasMaterial) return Parameters;
+    }
     const auto* Star = _World.Catalog ? _World.Catalog->Find(Id) : nullptr;
     if (Star && !_World.Catalog->JointOrbit(Id))
     {
@@ -529,6 +541,7 @@ std::vector<World::FEditableParameter> FApplication::WorldObjectParameters(World
         }
     }
     if ((Star && World::HasCompactSpacetime(Star->Appearance))
+        || (_World.Catalog && _World.Catalog->JointOrbit(Id))
         || (!Star && [&] {
             auto Nodes = _World.Scene.SelectionNodes(_World.TimeSeconds, _World.TimeSeconds, Id);
             const auto* Node = World::FindSelectionNode(Nodes, Id);
@@ -538,7 +551,7 @@ std::vector<World::FEditableParameter> FApplication::WorldObjectParameters(World
         const auto& Args = WorldMaterialArguments(Id);
         for (const auto& Control : MaterialControls)
             Parameters.push_back({Control.Key, Control.Label, Args.*Control.Field, Control.Minimum, Control.Maximum,
-                false, Control.Field != &FBlackHoleArgs::InterRadiusRs && Control.Field != &FBlackHoleArgs::OuterRadiusRs});
+                false, Control.ClampInput});
     }
     return Parameters;
 }
@@ -582,7 +595,7 @@ void FApplication::SetWorldObjectParameter(World::FObjectId Id, const std::strin
         _bGeodesicMode = false;
         _World.FreeFrame.Initialized = false;
     }
-    else if ((Star && World::HasCompactSpacetime(Star->Appearance))
+    else if (JointPhysical || (Star && World::HasCompactSpacetime(Star->Appearance))
         || (!Star && [&] {
             auto Nodes = _World.Scene.SelectionNodes(_World.TimeSeconds, _World.TimeSeconds, Id);
             const auto* Node = World::FindSelectionNode(Nodes, Id);
@@ -592,10 +605,15 @@ void FApplication::SetWorldObjectParameter(World::FObjectId Id, const std::strin
         for (const auto& Control : MaterialControls)
         {
             if (Key != Control.Key) continue;
-            auto* Override = &_World.CatalogMaterialOverrides.try_emplace(Id, WorldMaterialArguments(Id)).first->second;
-            bool Radius = Control.Field == &FBlackHoleArgs::InterRadiusRs || Control.Field == &FBlackHoleArgs::OuterRadiusRs;
-            Override->*Control.Field = float(Radius ? Value : std::clamp(Value, Control.Minimum, Control.Maximum));
-            if (_World.Catalog) _World.Catalog->SetMaterial(Id, CatalogMaterial(*Override));
+            float Accepted = float(Control.ClampInput ? std::clamp(Value, Control.Minimum, Control.Maximum) : Value);
+            if (_BlackHoleDemo && _DemoBinary && Id == _World.Scene.ActiveBlackHole())
+                _Settings.BlackHoleArgs.*Control.Field = Accepted;
+            else
+            {
+                auto& Override = _World.CatalogMaterialOverrides.try_emplace(Id, WorldMaterialArguments(Id)).first->second;
+                Override.*Control.Field = Accepted;
+                if (_World.Catalog) _World.Catalog->SetMaterial(Id, CatalogMaterial(Override));
+            }
             Changed = true;
             break;
         }
@@ -714,7 +732,6 @@ void FApplication::UpdateSingleBranch(const FSingleCameraFrame& Single, const gl
     if (glm::dvec3(Previous) == glm::dvec3(Event)) return;
     int Offset = _Geodesic.AdvanceNavigation(Previous, Event, Single.A, Single.Q2, Static);
     if (Single.Extended) AdvanceSingleUniverse(Offset);
-    else _Geodesic.UniverseSign = 1.0;
 }
 
 void FApplication::ResetSingleBranch()
@@ -1210,6 +1227,8 @@ void FApplication::UpdateWorldParameters()
         : World::MakeCpuScene(_World.Scene, Observer, _World.TimeSeconds);
     UpdateSingleCameraDomain(Parameters);
     auto Single = SingleCameraFrame();
+    // 关闭最大延拓只重置宇宙编号，穿过奇环内盘面仍切换 r 的正负支。
+    if (Single && !Single->Extended) _Settings.BlackHoleArgs.InWhichUniverse = 0;
 #ifdef NPGS_SINGLE_FILE_DEMO
     glm::dvec4 LocalDirection(0.0, 0.0, 0.0, 1.0);
 #endif
@@ -1237,7 +1256,6 @@ void FApplication::UpdateWorldParameters()
         bool Binary = Motion == World::EDomainMotion::Binary || Motion == World::EDomainMotion::BinaryMember;
         if (Single)
         {
-            if (!Single->Extended && Branch) ResetSingleBranch();
             auto Event = Single->Chart.ToLocalEvent(Observer.Event);
             UpdateSingleBranch(*Single, Event);
             SinglePosition = glm::dvec3(Event);
@@ -1350,7 +1368,10 @@ void FApplication::UpdateWorldParameters()
             ObserverCoefficient = _World.FreeFrame.LensRotation(Orientation)[2].z;
         Observer = _World.FreeFrame.View(Orientation);
     }
+    auto PreviousMotion = _World.Gpu.Domains.front().Motion;
     _World.Gpu = World::MakeGpuScene(_World.Scene, Observer, _World.TimeSeconds);
+    if (_BlackHoleDemo && _DemoBinary && PreviousMotion != _World.Gpu.Domains.front().Motion)
+        ++_World.InspectionRevision;
     _World.Gpu.BackgroundShiftMax = _Settings.BlackHoleArgs.BackShiftMax;
     _World.Gpu.CameraTopology.w = Observer.CausalSign * ObserverCoefficient > 0.0 ? -1 : 1;
     if (Single)
@@ -1431,11 +1452,9 @@ void FApplication::UpdateWorldParameters()
             MaterialArgs.CameraProjection.w = 3.0f * Observer.CausalSign;
         }
     }
-    if (!_BlackHoleDemo || !_DemoBinary)
-    {
-        MaterialArgs.Grid = MaterialArgs.Grid > 0 ? 2 : 0;
-        MaterialArgs.DEBUG = _World.Gpu.Debug == 7 ? 0 : _World.Gpu.Debug;
-    }
+    bool Joint = _BlackHoleDemo && _DemoBinary && _World.Gpu.Domains.front().Motion == World::EDomainMotion::Binary;
+    MaterialArgs.Grid = !Joint && MaterialArgs.Grid > 0 ? 2 : 0;
+    MaterialArgs.DEBUG = _World.Gpu.Debug == 7 ? 0 : _World.Gpu.Debug;
     MaterialArgs.BlackHoleMassSol = float(_World.Scene.GetParameters().HoleRadiusMeters / 2953.339382);
     auto& Meter = _Renderer->GetCameraSettings();
     if (std::getenv("NPGS_GIANT_DISTANCE_SMOKE") || std::getenv("NPGS_VISIBILITY_SMOKE"))
@@ -2267,16 +2286,12 @@ void FApplication::DrawWorldUI()
             ImGui::EndCombo();
         }
     }
-    if (ImGui::TreeNode("单洞传播与内容"))
+    bool Joint = _BlackHoleDemo && _DemoBinary && _World.Gpu.Domains.front().Motion == World::EDomainMotion::Binary;
+    if (!Joint && ImGui::TreeNode("单洞传播与内容"))
     {
         auto& Args = _Settings.BlackHoleArgs;
-        if (_BlackHoleDemo && _DemoBinary)
-            ImGui::Combo("参考网格", &Args.Grid, "关闭\0完整网格\0特殊半径网格\0");
-        else
-        {
-            Args.Grid = Args.Grid > 0 ? 1 : 0;
-            ImGui::Combo("参考网格", &Args.Grid, "关闭\0彩色网格\0");
-        }
+        Args.Grid = Args.Grid > 0 ? 1 : 0;
+        ImGui::Combo("参考网格", &Args.Grid, "关闭\0彩色网格\0");
         if (!_BlackHoleDemo)
         {
             ImGui::SliderFloat("背景频移上限", &Args.BackShiftMax, 1.0f, 10000.0f, "%.3f",

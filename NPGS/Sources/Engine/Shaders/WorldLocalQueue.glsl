@@ -12,16 +12,21 @@ layout(std430, set = 1, binding = 19) buffer WorldLocalQueueBuffer
 };
 
 #ifdef NPGS_WORLD_QUEUE_WRITE
-void WorldQueueLocal(int kind)
+void WorldQueueLocal(int kind, uvec2 pixel)
 {
     if (kind < 0 || LocalViewport.z == 0u || gl_HelperInvocation) return;
-    uvec2 cell = uvec2(gl_FragCoord.xy) / 8u - LocalRegion.xy / 8u;
+    uvec2 cell = pixel / 8u - LocalRegion.xy / 8u;
     uint block = cell.y * LocalViewport.z + cell.x;
     uint bit = 1u << uint(kind);
     uint previous = atomicOr(LocalWork[block], bit);
     if ((previous & bit) != 0u) return;
     uint slot = atomicAdd(LocalDraw[kind].y, 1u);
     LocalWork[(1u + uint(kind)) * LocalViewport.w + slot] = block;
+}
+
+void WorldQueueLocal(int kind)
+{
+    WorldQueueLocal(kind, uvec2(gl_FragCoord.xy));
 }
 #endif
 

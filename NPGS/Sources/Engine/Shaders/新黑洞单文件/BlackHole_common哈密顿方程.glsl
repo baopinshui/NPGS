@@ -1421,7 +1421,6 @@ void StepGeodesicAdaptive(
 // SECTION 6: 热折射，吸积盘与喷流,经纬网
 // =============================================================================
 
-#define HAZE_STRENGTH           0.2    // 折射强度
 #define HAZE_SCALE              5.2     // 噪声频率
 #define HAZE_DENSITY_THRESHOLD  0.1     // 密度阈值
 #define HAZE_LAYER_THICKNESS    0.8     // 厚度范围倍数
@@ -5346,7 +5345,7 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
         }
     }
 
-    if (iEnableHeatHaze == 1 &&  iInWhichUniverse==0 && CurrentUniverseSign>0.0)//热折射
+    if (iEnableHeatHaze == 1 && iHeatHaze != 0.0 && iInWhichUniverse == 0 && CurrentUniverseSign > 0.0) // 热折射
     {
         // 1. 坐标与参数准备 (Rg 空间)
         vec3 pos_Rg_Start = X.xyz; 
@@ -5472,9 +5471,7 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
             if (forceMagSq > 1e-10)
             {
                 vec3 forcePerp = avgHazeForce - dot(avgHazeForce, rayDirNorm) * rayDirNorm;
-                // 计算总偏转量
-                vec3 deflection = forcePerp * HAZE_STRENGTH * 25.0; 
-                RayDir = normalize(RayDir + deflection * 0.1);
+                RayDir = normalize(RayDir + forcePerp * (2.5 * iHeatHaze));
                 if (FarCamera) {
                     P_cov.xyz = -abs(P_cov.w) * RayDir;
                     HazeDeflected = true;

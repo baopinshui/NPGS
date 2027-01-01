@@ -14,6 +14,8 @@ layout(early_fragment_tests) in;
 #include "WorldScene_surface.glsl"
 #include "WorldScene_state.glsl"
 
+#include "WorldScene_camera.glsl"
+#include "WorldScene_camera_sky.glsl"
 #include "WorldScene_domain_ray.glsl"
 #include "WorldScene_single_optics.glsl"
 
@@ -54,13 +56,46 @@ void PrepareSeparatedOptics(inout BlackHoleRay ray, bool camera, vec2 pixel, vec
         SetSinglePolarization(ray, frame, chargeSquared, view, camera);
 }
 
+void WriteSingleSky(uint index, int domain, WorldRay ray)
+{
+    WorldOpticalState optical = WorldOpticalState(ray.Event, ray.EventLow, ray.Momentum,
+        ray.Radiance, ray.Transmittance, ray.ObserverEnergy, ray.Status, ray.Crossings,
+        ray.FirstObject, ray.ObservationSystem, ray.PathTurn,
+        ivec4(ray.UniverseOffset, ray.SpaceSide, ray.EnergySign, floatBitsToInt(ray.SourceAngularWidth)));
+    if (Tile.Sampling == 1u)
+        Coarse[index] = WorldCoarseSample(optical, ivec4(domain, ray.FirstObject, ray.Crossings, WorldDomainKind(domain)));
+    else
+        StoreWorldBackground(index, optical);
+}
+
 // 在实际入射事件建立单洞共动图；整个域内使用同一个分离变量核心。
 void main()
 {
+    if (gl_HelperInvocation) return;
     uint index = WorldRayIndex();
-    if (Continuation[index].Kind != 3) return;
-    WorldRay ray = ReadWorldRay(index);
-    int domain = Continuation[index].Domain;
+    // 粗采样、全分辨率重算和材质相位都取 WorldInitialRay 对应的像素中心。
+    vec2 pixel = Tile.Sampling == 1u ? float(WorldGridStride()) * floor(gl_FragCoord.xy) + 0.5
+                                    : gl_FragCoord.xy;
+    bool direct = WorldSingleSky();
+    if ((!direct || Tile.Sampling == 2u) && Continuation[index].Kind != 3) return;
+    WorldRay ray;
+    int domain;
+    if (direct)
+    {
+        domain = Scene.CameraDomain;
+        ray = WorldCameraRay(pixel);
+        if (ray.Status != 1)
+        {
+            WriteSingleSky(index, 0, ray);
+            return;
+        }
+        ray.FirstObject = domain;
+    }
+    else
+    {
+        domain = Continuation[index].Domain;
+        ray = ReadWorldRay(index);
+    }
     int content = WorldSingleContent(domain);
     WorldDomain object = WorldReadDomain(domain);
     if (object.Motion == WorldBinaryMotion)
@@ -121,9 +156,6 @@ void main()
     }
     BlackHoleRay inputRay = MakeBlackHoleRay(event, covector,
         float(WorldObserverEnergySign()) * ray.ObserverEnergy, float(ray.SpaceSide), outgoing);
-    // 粗采样、全分辨率重算和材质相位都取 WorldInitialRay 对应的像素中心。
-    vec2 pixel = Tile.Sampling == 1u ? float(WorldGridStride()) * floor(gl_FragCoord.xy) + 0.5
-                                    : gl_FragCoord.xy;
     SetWorldMaterial(domain);
     inputRay.Materials = (content & 1) != 0;
     vec2 uv = pixel / Scene.Resolution;
@@ -158,18 +190,35 @@ void main()
         event = WorldBoost(event, -velocity);
         vec4 exitEvent = origin, exitLow = originLow;
         WorldAddOffset(exitEvent, exitLow, event);
-        StoreOpticalEvent(index, exitEvent);
-        StoreOpticalEventLow(index, exitLow);
+        ray.Event = exitEvent;
+        ray.EventLow = exitLow;
         momentum = vec4(orientation * result.Covector.xyz, -result.Covector.w);
-        StoreOpticalMomentum(index, WorldBoost(momentum, -velocity));
+        ray.Momentum = WorldBoost(momentum, -velocity);
+    }
+    ray.PathTurn += vec4(orientation * WorldPathTurn.xyz, WorldPathTurn.w);
+    ray.Radiance += ray.Transmittance * result.AccumColor.rgb;
+    ray.Transmittance = result.End == BH_EXITED
+        ? ray.Transmittance * WorldSingleTransmission(MaterialTransmission) : vec3(0.0);
+    ray.Status = result.End;
+    ray.UniverseOffset += result.UniverseOffset;
+    ray.SpaceSide = int(result.Side);
+    ray.EnergySign = result.EnergySign;
+    if (direct)
+    {
+        WriteSingleSky(index, domain, ray);
+        return;
+    }
+    if (result.End == BH_EXITED)
+    {
+        StoreOpticalEvent(index, ray.Event);
+        StoreOpticalEventLow(index, ray.EventLow);
+        StoreOpticalMomentum(index, ray.Momentum);
     }
     StoreOpticalObservationSystem(index, ray.ObservationSystem);
-    StoreOpticalPathTurn(index, ray.PathTurn + vec4(orientation * WorldPathTurn.xyz, WorldPathTurn.w));
-    StoreOpticalRadiance(index, ray.Radiance + ray.Transmittance * result.AccumColor.rgb);
-    StoreOpticalTransmittance(index, result.End == BH_EXITED
-        ? ray.Transmittance * WorldSingleTransmission(MaterialTransmission) : vec3(0.0));
-    StoreOpticalStatus(index, result.End);
-    StoreOpticalTopology(index, ivec4(ray.UniverseOffset + result.UniverseOffset,
-        int(result.Side), result.EnergySign, floatBitsToInt(ray.SourceAngularWidth)));
+    StoreOpticalPathTurn(index, ray.PathTurn);
+    StoreOpticalRadiance(index, ray.Radiance);
+    StoreOpticalTransmittance(index, ray.Transmittance);
+    StoreOpticalStatus(index, ray.Status);
+    StoreOpticalTopology(index, ivec4(ray.UniverseOffset, ray.SpaceSide, ray.EnergySign, floatBitsToInt(ray.SourceAngularWidth)));
     Continuation[index].Kind = -1;
 }

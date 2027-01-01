@@ -42,12 +42,10 @@ vec3 WorldSkyEmission(vec3 emission, int offset)
 float WorldSkyShift(float observerEnergy, float sourceEnergy, int energySign)
 {
     // 限幅同时作用于谱色和四次方亮度，不改写延拓出口的四动量。
-    if (energySign != 0)
-    {
-        float limit = Scene.BackgroundShiftMax;
-        return clamp(observerEnergy / max(abs(sourceEnergy), 1e-14), 1.0 / limit, limit);
-    }
-    return clamp(observerEnergy / max(abs(sourceEnergy), 1e-20), 0.01, 100.0);
+    // 双洞出口没有单洞的能量符号，演示的两种背景都使用菜单设置的上限。
+    float limit = energySign != 0 || CatalogHeader.z != 0u ? Scene.BackgroundShiftMax : 100.0;
+    float energy = max(abs(sourceEnergy), energySign != 0 ? 1e-14 : 1e-20);
+    return clamp(observerEnergy / energy, 1.0 / limit, limit);
 }
 
 vec3 WorldSkyEnergyColor(vec3 color, int energySign)

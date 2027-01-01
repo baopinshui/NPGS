@@ -7,7 +7,7 @@ Each `common` file implements a complete renderer, from the observer frame and r
 | 文件 / File | 用途 / Purpose |
 | --- | --- |
 | [BlackHole_common哈密顿方程.glsl](BlackHole_common哈密顿方程.glsl) | 逐步推进光线，用相邻步的事件和动量绘制盘与喷流。<br>Integrates the ray step by step and samples the disk and jets between successive events. |
-| [BlackHole_common分离变量.glsl](BlackHole_common分离变量.glsl) | 分别求解径向和球面运动，支持纯光路、吸积盘和喷流。体积采样复用光路积分结果。<br>Solves radial and angular motion separately. Volume samples reuse the integrated trajectory. |
+| [BlackHole_common分离变量.glsl](BlackHole_common分离变量.glsl) | 分别求解径向和球面运动，支持体积盘、喷流、图片盘和致密星表面。<br>Solves radial and angular motion separately. Supports volumetric disks, jets, image disks and compact star surfaces. |
 | [BlackHole_prepass.frag.glsl](BlackHole_prepass.frag.glsl) | 半分辨率追踪，输出两张浮点图。<br>Traces a half-resolution grid into two floating-point attachments. |
 | [BlackHole_composite.frag.glsl](BlackHole_composite.frag.glsl) | 全分辨率复用、插值或重新追踪，最后合成天空与历史帧。<br>Reuses, interpolates or retraces rays at full resolution, then composites the sky and blends with the previous frame. |
 
@@ -163,7 +163,7 @@ The field lists above define the CPU layout. `DemoArgs.h` builds the compact Ham
 | `iEnableShadowCulling` | 设为 `1` 可提前剔除落入阴影的光线。要求存在视界、位于正宇宙且网格和最大延拓均关闭。哈密顿版还要求观者模式为 `0` 或 `1`。<br>Set to `1` to cull captured rays early. This requires horizons, the positive sheet, and both grid and extension off. The Hamiltonian version also requires mode `0` or `1`. |
 | `iBackShiftMax` | 设 `B ≥ 1`，背景频率比限制在 `[1/B, B]`。亮度乘以该比值的四次方。`B = 1` 消除背景频移，`B = 2` 允许蓝移把亮度提高到 16 倍。<br>Clamp the sky frequency ratio to `[1/B, B]`. Brightness scales with its fourth power. Use `1` for no sky shift or `2` for up to 16× brightening. |
 | `iBackgroundBrightmut` | 线性缩放整片天空的亮度。仅蓝移区域过亮时，先调低 `iBackShiftMax`。<br>Scales the whole sky linearly. If only blueshifted regions are too bright, lower `iBackShiftMax` first. |
-| `iEnableHeatHaze`, `iHeatHaze` | `iEnableHeatHaze = 1` 在 0 号宇宙的正侧启用热折射。两版都只声明了 `iHeatHaze`，调它没有效果。要改强度，修改对应文件的 `HAZE_STRENGTH`（当前为 `0.2`）并重新编译。<br>Set `iEnableHeatHaze = 1` for refraction on the positive sheet of universe 0. Neither version reads `iHeatHaze`. Change `HAZE_STRENGTH` (currently `0.2`) and recompile to adjust the strength. |
+| `iEnableHeatHaze`, `iHeatHaze` | `iEnableHeatHaze = 1` 在 0 号宇宙的正侧启用热折射。`iHeatHaze` 控制偏折强度，演示初值为 `0.2`，设为 `0` 时没有偏折。<br>Set `iEnableHeatHaze = 1` for refraction on the positive sheet of universe 0. `iHeatHaze` sets the strength. The demo starts at `0.2`, and `0` gives no deflection. |
 
 ### 吸积盘与喷流 / Accretion disk and jets
 
@@ -354,13 +354,15 @@ TraceRay
   CameraViewDirection → GetInitialMomentum
   ├─ Hamiltonian
   │    StepGeodesicAdaptive → StepGeodesicRK4_Optimized
+  │    ImageDiskColor / DensestarColor
   └─ Separated
        SeparatedFullEndpoint
-       ├─ FinishRay
-       ├─ DrawGridRadiusQueries
+       ├─ ReadMedia → ShadeMediaSegment → ImageAt
+       ├─ ReadDenseSurface → DenseSurfaceAt
+       ├─ DrawGridRadiusRange
        ├─ SharedCursorBegin → SharedCursorNext
        └─ BeginNearVolume → StepNearVolume
-  DiskColor / JetColor / ImageDiskColor / DensestarColor / GridColorSimple
+  DiskColor / JetColor / GridColorSimple
   FinishRay → TraceResult
 
 CompositeRay
@@ -396,16 +398,18 @@ The main loop retains successive endpoints for intersections and material sampli
 | --- | --- |
 | 纯天空 / Sky only | `SeparatedFullEndpoint` 求出口或终止状态。只需终点时可直接进入 `FinishRay`。<br>Resolve escape or termination and finish without reconstructing intermediate positions. |
 | 径向转向与临界轨道 / Turning points | `NearRayRootBounds`、`NearRaySegment`、`FarRaySegment` 处理根和分段积分。`PairAdd`、`PairMul` 等保留易相消计算的低位。<br>Inspect the radial roots, segment integrals and compensated arithmetic. |
-| 盘与喷流 / Disk and jets | `StreamBegin`、`StreamRecord` 记录径向前缀。`ReadMedia` 共用 `SharedAngularSample` 的球面整步，`StreamMaterialPoint` 与 `StreamMaterialCovector` 在段内读取事件和协变动量。<br>Partial radial integrals and the shared angular steps define a local curve for sampling events and covectors. |
-| 混合内容 / Mixed content | 当网格、图片盘或致密星表面与体积并存时，`SharedCursorNext` 按光路顺序提供相邻光段，保留沿途遮挡。<br>With a grid, image disk or compact surface present, the shared cursor supplies segments in ray order for compositing. |
-| 仅网格 / Grid only | `BeginGridRadiusQueries` 与 `DrawGridRadiusQueries` 在满足条件时按指定半径读取交点。<br>Eligible grid-only rays evaluate intersections at requested radii. |
+| 盘与喷流 / Disk and jets | `StreamBegin`、`StreamRecord` 记录径向前缀。`ReadMedia` 复用球面整步，`StreamMaterialPoint` 与 `StreamMaterialCovector` 在段内读取事件和协变动量。<br>Partial radial integrals and the shared angular steps define a local curve for sampling events and covectors. |
+| 致密星表面 / Compact star surface | `SurfaceEnd` 将单调径向段截到星面。`DenseSurfaceAt` 用能量、轴向角动量和命中纬度求发射频率。<br>`SurfaceEnd` ends the radial leg at the surface. `DenseSurfaceAt` computes the emitted frequency from the conserved energy, axial angular momentum and latitude. |
+| 图片盘 / Image disk | `ImageCrossing` 在体积采样曲线上求赤道交点。`ShadeMediaSegment` 依次合成前方体积、图片和后方体积。<br>`ImageCrossing` intersects the volume sampling curve with the equatorial plane. `ShadeMediaSegment` composites the front volume, image and remaining volume in that order. |
+| 网格与材质 / Grid with materials | `ReadMedia` 按 Mino 时依次读出网格交点和体积段。在同一径向支和坐标图内，交点将所在段分成两段，前后沿用同一份透射率。<br>`ReadMedia` merges grid hits and volume intervals in Mino time. A hit splits its interval on the same radial leg and chart. Both parts share the accumulated transmission. |
+| 仅网格 / Grid only | `BeginGridRadiusQueries` 登记半径，`DrawGridRadiusRange` 依次绘制命中的网格。<br>`BeginGridRadiusQueries` registers the radii and `DrawGridRadiusRange` draws the intersections in ray order. |
 | 后备路径 / Fallback | 未使用共享光段计划且仍需追踪时，进入 `BeginNearVolume`、`StepNearVolume`。<br>Rays that still require tracing without an active shared plan use the near-volume stepper. |
 
 ### 沿途辐射与背景 / Radiance and background
 
-从 `TraceRay` 进入 `DiskColor` 可找到两版实际使用的体积盘。`iUseImageDisk` 非零时还会调用 `ImageDiskColor`。`GetWalkerPenrose` 提供偏振参考量。`AddLayer` 从近到远合成各层，前层的透射率决定后层还有多少光能到达相机。
+从 `TraceRay` 进入 `DiskColor` 可找到两版实际使用的体积盘。打开图片盘后，哈密顿版用 `ImageDiskColor`，分离变量版用 `ImageAt`。`GetWalkerPenrose` 提供偏振参考量。`AddLayer` 从近到远合成各层，前层的透射率决定后层还有多少光能到达相机。
 
-Follow `TraceRay` into `DiskColor` for the active volume disk. A nonzero `iUseImageDisk` also calls `ImageDiskColor`. `GetWalkerPenrose` supplies the polarization reference. `AddLayer` composites layers from near to far, weighting each contribution by the transmission through the layers in front of it.
+Follow `TraceRay` into `DiskColor` for the active volume disk. With the image disk enabled, the Hamiltonian method calls `ImageDiskColor` and the separated method calls `ImageAt`. `GetWalkerPenrose` supplies the polarization reference. `AddLayer` composites layers from near to far, weighting each contribution by the transmission through the layers in front of it.
 
 ```glsl
 radiance += transmission * emission;

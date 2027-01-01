@@ -1159,11 +1159,6 @@ struct SparseRadialNode
     float Gamma, Phase, Time;
 };
 
-struct SparseGridEvent
-{
-    float Position, Side;
-};
-
 struct SparseRecordState
 {
     bool Requested;
@@ -1202,9 +1197,6 @@ struct CurveSamplingState
 
 struct SparseGridState
 {
-    int VisiblePhaseCount;
-    int Prepared;
-    int Drawn;
     bool Termination;
     float TerminationR;
 };
@@ -1269,14 +1261,6 @@ vec4 PhaseDiagnostics;
 int DiagnosticAngularSteps;
 
 
-struct SparseGridStorage
-{
-    int PhaseCounts[RadiusHitCapacity];
-    vec2 Events[RadiusHitCapacity];
-};
-
-SparseGridStorage gridStorage;
-
 // 含 Gauss 系数数组的回放游标与记录缓存同生命周期。
 SharedCursorState radialCursor;
 
@@ -1314,21 +1298,6 @@ void StoreSparseAnchor(int index, SparseRadialNode value)
 {
     recordStorage.Radial[index] = vec3(value.Gamma, value.Phase, value.Time);
 }
-
-SparseGridEvent LoadSparseEvent(int index)
-{
-    vec2 value = gridStorage.Events[index];
-    return SparseGridEvent(value.x, value.y);
-}
-
-void StoreSparseEvent(int index, SparseGridEvent value)
-{
-    gridStorage.Events[index] = vec2(value.Position, value.Side);
-}
-
-// 曲线构建需要提前消费网格交点；网格材质定义在沿途内容部分。
-void SparsePrepareGrid(float gamma, int leg, RayObservation rayObservation, inout RadiusQueryState radiusQuery,
-                       inout SparseGridState sparseGrid);
 
 // -----------------------------------------------------------------------------
 // 高低位运算与初始守恒量
@@ -2425,21 +2394,9 @@ float SharedPolarIntegral(SharedAngularPolynomialState c, float u, float h)
     return h * u * value;
 }
 
-// 读取指定 Mino 时刻的球面轨迹。
-// 输入/更新 s，输入 gamma，输出 N、W 和极向积分；
-// 按原固定步推进，再在步内插值。
-void SharedAngularSample(inout SharedAngularState s, float gamma, out vec3 N, out vec3 W, out float PolarIntegral)
+// 按原步长走到gamma所在的一步。返回该点在这一步中的相对位置。
+float SharedAngularLocate(inout SharedAngularState s, float gamma)
 {
-
-    // 球对称时角向轨迹是大圆，直接用解析旋转。
-    if (s.AE2 == 0.0)
-    {
-        float speed = length(s.W), angle = speed * gamma;
-        N = speed > 0.0 ? cos(angle) * s.N + sin(angle) / speed * s.W : s.N;
-        W = speed > 0.0 ? -speed * sin(angle) * s.N + cos(angle) * s.W : s.W;
-        PolarIntegral = 0.0;
-        return;
-    }
     float position = gamma == s.Gamma ? float(s.Count) : gamma / s.H;
     int target = min(s.Count - 1, max(0, int(floor(position))));
 
@@ -2455,8 +2412,26 @@ void SharedAngularSample(inout SharedAngularState s, float gamma, out vec3 N, ou
         SharedAngularStep(s.N, s.W, s.H, s.AE2, s.Norm, s.NextN, s.NextW);
     }
 
+    return clamp(position - float(s.Index), 0.0, 1.0);
+}
+
+// 读取指定 Mino 时刻的球面轨迹。
+// 输入/更新 s，输入 gamma，输出 N、W 和极向积分；
+// 按原固定步推进，再在步内插值。
+void SharedAngularSample(inout SharedAngularState s, float gamma, out vec3 N, out vec3 W, out float PolarIntegral)
+{
+
+    // 球对称时角向轨迹是大圆，直接用解析旋转。
+    if (s.AE2 == 0.0)
+    {
+        float speed = length(s.W), angle = speed * gamma;
+        N = speed > 0.0 ? cos(angle) * s.N + sin(angle) / speed * s.W : s.N;
+        W = speed > 0.0 ? -speed * sin(angle) * s.N + cos(angle) * s.W : s.W;
+        PolarIntegral = 0.0;
+        return;
+    }
+    float u = SharedAngularLocate(s, gamma);
     // 在已接受的两端状态之间插值，整步端点直接复用原值。
-    float u = clamp(position - float(s.Index), 0.0, 1.0);
     SharedAngularPolynomialState c;
     SharedAngularPolynomial(s, c);
     N = c.C0 + u * (c.C1 + u * (c.C2 + u * (c.C3 + u * (c.C4 + u * c.C5))));
@@ -2631,6 +2606,9 @@ bool GridSegmentIntersects(float r0, float r1, float a, float Q2)
 // 是否恢复材质段由支撑区间决定，不改变径向求积和球面步数。
 bool MediaEnabled;
 vec2 MediaRange;
+float CameraObserverEnergy;
+float SurfaceRadius;
+bool SurfaceHit;
 
 bool MediaUniverse(int crossings)
 {
@@ -2639,6 +2617,8 @@ bool MediaUniverse(int crossings)
 
 bool SharedSampleDetails(float r0, float r1)
 {
+    if (SurfaceRadius != 0.0 && min(r0, r1) <= SurfaceRadius && max(r0, r1) >= SurfaceRadius)
+        return true;
     if (MediaEnabled && max(r0, r1) >= MediaRange.x && min(r0, r1) <= MediaRange.y)
         return true;
     return iGrid == 1 || (iGrid == 2 && GridSegmentIntersects(r0, r1, 0.5 * iSpin, 0.25 * iQ2));
@@ -2726,6 +2706,30 @@ bool StreamInside;
 float StreamInner;
 float StreamSpeed;
 
+// 星面以 Ω=a/(R²+a²) 转动。光子的共动能量与 E(R²+a²)−aL 同号。
+// 输入单调径向段 (ra,rb] 和守恒量，判断这一支是否碰到当前宇宙的星面。
+bool CrossesSurface(float ra, float rb, NearRayOrbit o, int crossings)
+{
+    float r = SurfaceRadius;
+    if (r == 0.0 || (rb < ra ? r >= ra || r < rb : r <= ra || r > rb) || !MediaUniverse(crossings))
+        return false;
+    float p = fma(o.E, r * r, o.a * fma(o.a, o.E, -o.L));
+    return iWhitehole != 0 || p * CameraObserverEnergy >= 0.0;
+}
+
+// 直接积到星面。盘和喷流的最后一个面板也到这里为止。
+float SurfaceEnd(float ra, float rb, NearRayOrbit o, bool queries)
+{
+    if ((iGrid != 0 && !queries) || StreamFinished ||
+        !CrossesSurface(ra, rb, o, StreamCrossings))
+        return rb;
+    if (StreamBounded && radialPlan.RegionReturn && sign(rb - ra) == radialPlan.ReturnDirection &&
+        (radialPlan.ReturnR - ra) * (radialPlan.ReturnR - SurfaceRadius) < 0.0)
+        return rb;
+    SurfaceHit = true;
+    return SurfaceRadius;
+}
+
 void StreamReset(float r, float a, float q2)
 {
     StreamPointIndex = 0;
@@ -2741,7 +2745,7 @@ void StreamReset(float r, float a, float q2)
 float StreamParameter(float r, NearRayOrbit o, bool far, bool rooted)
 {
     if (far)
-        return rooted ? FarRootParameter(r, o) : 1.0 / r;
+        return rooted ? FarRootParameter(abs(r), o) : 1.0 / abs(r);
     float t = NearRayParameter(r, o);
     return o.Width > 0.0 ? asinh((t - o.Bottleneck) / o.Width) : t;
 }
@@ -2788,7 +2792,7 @@ StreamWindow StreamBegin(float ra, float rb, float za, float h, int panels, bool
 {
     cut = vec2(0.0, -1.0);
     const StreamWindow empty = StreamWindow(1, 0, 1);
-    if (iGrid != 0 || !MediaEnabled || StreamFinished || h == 0.0)
+    if ((iGrid != 0 && !query.Queries) || !MediaEnabled || StreamFinished || h == 0.0)
         return empty;
 
     bool inward = rb < ra;
@@ -3481,6 +3485,8 @@ vec2 NearRaySegment(float ra, float rb, NearRayOrbit o, int Steps, RayPlanningSt
                     inout RadiusQueryState radiusQuery, inout SparseRecordState recording,
                     CurveSamplingState curveState)
 {
+    if (SurfaceHit) return vec2(0.0);
+    rb = SurfaceEnd(ra, rb, o, radiusQuery.Queries);
     float z2 = o.E != 0.0 ? o.a * o.L / o.E - o.a * o.a : -1.0;
     float z = z2 > 0.0 ? sqrt(z2) : 0.0;
     vec2 cuts = rb > ra ? vec2(-z, z) : vec2(z, -z);
@@ -3537,12 +3543,15 @@ vec3 SeparatedTailValue(float x, bool rooted, NearRayOrbit o, float Boundary, in
 vec3 SeparatedTail(NearRayOrbit o, float Boundary, RayPlanningState planning, inout RadiusQueryState radiusQuery,
                    inout SparseRecordState recording, CurveSamplingState curveState)
 {
+    if (SurfaceHit) return vec3(0.0);
+    float ra = o.Side * 100.0;
+    float rb = SurfaceEnd(ra, o.Side * Boundary, o, radiusQuery.Queries);
     const vec4 Nodes = vec4(-0.8611363115940526, -0.3399810435848563, 0.3399810435848563, 0.8611363115940526);
     const vec4 Weights = vec4(0.3478548451374539, 0.6521451548625461, 0.6521451548625461, 0.3478548451374539);
     bool rooted = o.HasRoot && o.Side * o.Root > 95.0;
     int count = int(ceil((rooted ? 4.0 : 8.0) * max(iQuality, 1.0)));
     float start = rooted ? FarRootParameter(100.0, o) : 0.01;
-    float finish = rooted ? FarRootParameter(Boundary, o) : 1.0 / Boundary;
+    float finish = rooted ? FarRootParameter(abs(rb), o) : 1.0 / abs(rb);
     float h = (finish - start) / float(count);
     vec3 integral = vec3(0.0);
     float sparseTime = 0.0;
@@ -3555,7 +3564,7 @@ vec3 SeparatedTail(NearRayOrbit o, float Boundary, RayPlanningState planning, in
     else
         recording.CurrentLeg = -1;
     vec2 angularCut;
-    StreamWindow streamWindow = StreamBegin(o.Side * 100.0, o.Side * Boundary, start, h, count,
+    StreamWindow streamWindow = StreamBegin(ra, rb, start, h, count,
                                             true, rooted, o, radiusQuery, angularCut);
     for (int i = 0; i < count; i++)
     {
@@ -3571,14 +3580,14 @@ vec3 SeparatedTail(NearRayOrbit o, float Boundary, RayPlanningState planning, in
             if (sparsePanel)
                 radiusStorage.Values[j] = vec3(value.xy, recording.TailTime);
         }
-        StreamRecord(streamWindow, i, count, o.Side * 100.0, o.Side * Boundary, start, h,
+        StreamRecord(streamWindow, i, count, ra, rb, start, h,
                      vec3(integral.xy, sparseTime), 1.0, o, true, rooted, radiusQuery, recording);
         if (sparsePanel)
             SparseReadPanel(100.0, Boundary, h, i, count, sparsePrefix, vec3(integral.xy, sparseTime), 1.0, o, true, 4,
                             planning, radiusQuery, recording, curveState);
     }
     if (SingleFullEvent)
-        radiusQuery.Prefix = RadiusReadPoint(o.Side * 100.0, o.Side * Boundary,
+        radiusQuery.Prefix = RadiusReadPoint(ra, rb,
             -0.5 * abs(h) * vec3(integral.xy, sparseTime), 1.0, o.Side, true, false,
             o, radiusQuery, recording);
     return -0.5 * abs(h) * integral;
@@ -3607,6 +3616,8 @@ vec2 FarLegParameters(float ra, float rb, float direction, NearRayOrbit o)
 vec2 FarRaySegment(float ra, float rb, float direction, NearRayOrbit o, float Boundary, RayPlanningState planning,
                    inout RadiusQueryState radiusQuery, inout SparseRecordState recording, CurveSamplingState curveState)
 {
+    if (SurfaceHit) return vec2(0.0);
+    rb = SurfaceEnd(ra, rb, o, radiusQuery.Queries);
     if (ra == rb && o.FarExitDistance < 0.0)
         return vec2(0.0);
     const float nodes[8] = float[8](-0.9602898564975362, -0.7966664774136267, -0.5255324099163290, -0.1834346424956498,
@@ -3616,6 +3627,7 @@ vec2 FarRaySegment(float ra, float rb, float direction, NearRayOrbit o, float Bo
     bool rooted = o.HasRoot && sign(ra + rb) == sign(o.Root) && abs(o.Root) > 0.5 * min(abs(ra), abs(rb));
     float side = sign(ra + rb);
     vec2 limits = rooted ? FarLegParameters(ra, rb, direction, o) : 1.0 / abs(vec2(ra, rb));
+    if (rooted && SurfaceHit) limits.y = FarRootParameter(abs(rb), o);
     float start = limits.x, finish = limits.y;
     int panels = int(ceil(2.0 * max(iQuality, 1.0)));
     float h = (finish - start) / float(panels);
@@ -3787,6 +3799,7 @@ void SharedBoundedBegin(NearRayOrbit o, float r, float direction, vec2 bounds, v
         float boundary = TransportBoundary();
         gamma += far ? FarRaySegment(r, end, sign(end - r), o, boundary, planning, radiusQuery, recording, curveState).x
                      : NearRaySegment(r, end, o, radialPlan.Steps, planning, radiusQuery, recording, curveState).x;
+        if (SurfaceHit) break;
         // r=0 等折返点未必有网格面，终止与回区仍须独立记录。
         bool terminalTurn = hasTermination && direction < 0.0 && end <= termination;
         bool returnedAtTurn = radialPlan.RegionReturn && o.a == 0.0 && o.Q2 == 0.0 && end == radialPlan.ReturnR &&
@@ -4159,9 +4172,7 @@ int SeparatedFullEndpoint(inout RayEndpoint endpoint, float a, float Q2, float E
     // 追光方向若朝向允许区间的根，先到根，再沿另一径向支离开。
     bool turn = o.HasRoot && direction != o.Side;
     bool FarOnly = abs(r0) >= 100.0 && sign(r0) == o.Side && (!turn || abs(o.Root) >= 100.0);
-    if (FarOnly)
-        radiusQuery.Queries = false;
-    // 网格使用交点查询或流式读出，不记录体积材质锚点。
+    // 球壳都在近区，纯远区的光线只会有盘或星面交点。
     recording.Recording = false;
     recording.Inside = r0 < KerrHorizonRadii(a, Q2).y;
     vec2 entry = vec2(0.0);
@@ -4173,7 +4184,9 @@ int SeparatedFullEndpoint(inout RayEndpoint endpoint, float a, float Q2, float E
     float exitR = o.Side * (FarOnly ? Boundary : 100.0);
     float minimumR = turn ? min(r0, min(o.Root, exitR)) : min(r0, exitR);
     float maximumR = turn ? max(r0, max(o.Root, exitR)) : max(r0, exitR);
-    if (planning.Request && !SharedSampleDetails(min(minimumR, o.EntryR), max(maximumR, o.EntryR)))
+    float readoutStart = SurfaceRadius < -100.0 && o.Side < 0.0 ? -Boundary : minimumR;
+    float readoutEnd = MediaEnabled && o.Side > 0.0 ? Boundary : maximumR;
+    if (planning.Request && !SharedSampleDetails(min(readoutStart, o.EntryR), max(readoutEnd, o.EntryR)))
         planning.Request = false;
     if (!planning.Request)
         recording.Recording = false;
@@ -4298,8 +4311,7 @@ int SeparatedFullEndpoint(inout RayEndpoint endpoint, float a, float Q2, float E
     }
     exitR = o.Side * Boundary;
     radialP = E * (exitR * exitR + a * a) - a * J.y;
-    if (deferredTermination)
-        phase = 0.0;
+    if (deferredTermination || SurfaceHit) phase = 0.0;
     if (isnan(gamma) || isinf(gamma) || isnan(phase) || isinf(phase))
         return -2;
 
@@ -4854,16 +4866,12 @@ void CompactUnproject(vec2 coordinate, vec2 slope, out vec3 N, out vec3 W)
          2.0 * dot(coordinate, slope) * (bakedCurve.Pole + N)) / denominator;
 }
 
-void SparseBuildCurveNodes(int leg, int nodes, RayObservation rayObservation, RayPlanningState planning,
-                           inout RadiusQueryState radiusQuery, inout CurveSamplingState curveState,
-                           inout SparseGridState sparseGrid)
+void SparseBuildCurveNodes(int leg, int nodes, RayPlanningState planning, inout CurveSamplingState curveState)
 {
     NearRayOrbit o = radialPlan.Orbit;
     [[dont_unroll]] for (int j = 0; j < nodes; j++)
     {
         SparseRadialNode radial = LoadSparseAnchor(recordStorage.Offsets[leg] + j);
-        if (radiusQuery.QueriesReady)
-            SparsePrepareGrid(radial.Gamma, leg, rayObservation, radiusQuery, sparseGrid);
         float r, dr, dg;
         SparseRadius(curveState.ActiveMap, SparseCountedNode(j, nodes), o, r, dr, dg, planning, curveState);
         if (j == 0)
@@ -5054,18 +5062,13 @@ float PhaseWrap(float angle)
     return angle-2.0*3.14159265358979323846*round(angle/(2.0*3.14159265358979323846));
 }
 
-void PhasePrepareEndpoints(int leg, RayObservation rayObservation, inout RadiusQueryState radiusQuery,
-                           inout CurveSamplingState curveState, inout SparseGridState sparseGrid)
+void PhasePrepareEndpoints(int leg, inout CurveSamplingState curveState)
 {
     int offset = recordStorage.Offsets[leg], last = recordStorage.Counts[leg]-1;
     curveState.Gamma0 = LoadSparseAnchor(offset).Gamma;
     curveState.Gamma1 = LoadSparseAnchor(offset+last).Gamma;
-    if (radiusQuery.QueriesReady)
-        SparsePrepareGrid(curveState.Gamma0,leg,rayObservation,radiusQuery,sparseGrid);
     float polar0,polar1;
     SharedAngularSample(observation.Angular,curveState.Gamma0,curveState.N0,curveState.W0,polar0);
-    if (radiusQuery.QueriesReady)
-        SparsePrepareGrid(curveState.Gamma1,leg,rayObservation,radiusQuery,sparseGrid);
     vec3 N1;
     SharedAngularSample(observation.Angular,curveState.Gamma1,N1,curveState.W1,polar1);
     if (observation.Angular.AE2 == 0.0) return;
@@ -5111,9 +5114,8 @@ float PhaseCubicDerivative(vec4 coefficient, float t)
 
 
 // 周期模型仅在建段时存在；采样阶段只读取覆盖原方向缓存的相位曲线。
-bool BakedBuildCurve(int leg, RayObservation rayObservation, RayPlanningState planning,
-                     inout RadiusQueryState radiusQuery, inout SparseRecordState recording,
-                     inout CurveSamplingState curveState, inout SparseGridState sparseGrid)
+bool BakedBuildCurve(int leg, RayPlanningState planning, inout SparseRecordState recording,
+                     inout CurveSamplingState curveState)
 {
     bakedCurve.Mode = 0;
     if (!PhaseInitialize()) return false;
@@ -5128,7 +5130,7 @@ bool BakedBuildCurve(int leg, RayObservation rayObservation, RayPlanningState pl
     if (curveState.NativeChart) nodes = 3;
     curveState.Outgoing = curveState.NativeChart && LoadSparseRange(leg).Chart > 0.5;
     recording.CurrentCount = nodes;
-    PhasePrepareEndpoints(leg,rayObservation,radiusQuery,curveState,sparseGrid);
+    PhasePrepareEndpoints(leg, curveState);
 
     NearRayOrbit o = radialPlan.Orbit;
     bool spherical = observation.Angular.AE2 == 0.0;
@@ -5225,20 +5227,19 @@ bool BakedBuildCurve(int leg, RayObservation rayObservation, RayPlanningState pl
     return true;
 }
 
-void SparseBuildCurve(int leg, RayObservation rayObservation, RayPlanningState planning, inout RadiusQueryState radiusQuery,
-                      inout SparseRecordState recording, inout CurveSamplingState curveState,
-                      inout SparseGridState sparseGrid)
+void SparseBuildCurve(int leg, RayPlanningState planning, inout SparseRecordState recording,
+                      inout CurveSamplingState curveState)
 {
-    if (BakedBuildCurve(leg,rayObservation,planning,radiusQuery,recording,curveState,sparseGrid)) return;
+    if (BakedBuildCurve(leg, planning, recording, curveState)) return;
 
     curveState.ActiveMap = LoadSparseMap(leg);
     curveState.NativeChart = curveState.ActiveMap.Kind >= 4.0 && curveState.ActiveMap.Kind != 8.0;
     curveState.Outgoing = curveState.NativeChart && LoadSparseRange(leg).Chart > 0.5;
     recording.CurrentCount = recordStorage.Counts[leg];
     if (recording.CurrentCount == 3)
-        SparseBuildCurveNodes(leg, 3, rayObservation, planning, radiusQuery, curveState, sparseGrid);
+        SparseBuildCurveNodes(leg, 3, planning, curveState);
     else
-        SparseBuildCurveNodes(leg, SparseNodes, rayObservation, planning, radiusQuery, curveState, sparseGrid);
+        SparseBuildCurveNodes(leg, SparseNodes, planning, curveState);
 }
 
 void SparsePolynomial(float x, int nodes, out vec4 value, out vec4 derivative)
@@ -5438,10 +5439,8 @@ RaySample ReadGridRay(float x, out vec3 dx, RayPlanningState planning, SparseRec
 
 
 // 恒定 r 使用 Mino 时间作曲线参数；直接写现有记录槽，不另设积分器或缓存。
-bool StationaryStreamNext(RayObservation rayObservation, RayPlanningState planning,
-                           inout RadiusQueryState radiusQuery, inout SparseRecordState recording,
-                           inout CurveSamplingState curveState, inout SparseGridState sparseGrid,
-                           inout SparseStreamState sparseStream)
+bool StationaryStreamNext(RayPlanningState planning, inout SparseRecordState recording,
+                          inout CurveSamplingState curveState, inout SparseStreamState sparseStream)
 {
     if (!sparseStream.Started)
     {
@@ -5468,17 +5467,18 @@ bool StationaryStreamNext(RayObservation rayObservation, RayPlanningState planni
         SparseNativeRadialState(float(j) - 1.0, gamma, phase, time, planning, curveState);
         StoreSparseAnchor(j, SparseRadialNode(gamma, phase, time));
     }
-    SparseBuildCurve(0, rayObservation, planning, radiusQuery, recording, curveState, sparseGrid);
+    SparseBuildCurve(0, planning, recording, curveState);
     sparseStream.Position = end;
     return true;
 }
 
-bool SparseStreamNext(RayObservation rayObservation, RayPlanningState planning, inout RadiusQueryState radiusQuery,
-                      inout SparseRecordState recording, inout CurveSamplingState curveState,
-                      inout SparseGridState sparseGrid, inout SparseStreamState sparseStream)
+bool ImagePanelEmpty(float r0, float r1, float gamma0, float gamma1);
+
+bool SparseStreamNext(RayPlanningState planning, inout SparseRecordState recording,
+                      inout CurveSamplingState curveState, SparseGridState sparseGrid, inout SparseStreamState sparseStream)
 {
     if (radialPlan.Stationary)
-        return StationaryStreamNext(rayObservation, planning, radiusQuery, recording, curveState, sparseGrid, sparseStream);
+        return StationaryStreamNext(planning, recording, curveState, sparseStream);
 
     if (!sparseStream.Started)
     {
@@ -5507,7 +5507,8 @@ bool SparseStreamNext(RayObservation rayObservation, RayPlanningState planning, 
         NearRayOrbit o = radialPlan.Orbit;
         // 空区间只推进游标；可见区间才构造曲线。
         SharedRaySample finish = SparseStreamPoint(1.0, planning);
-        if (!radialCursor.Dense)
+        if (!radialCursor.Dense || ImagePanelEmpty(radialCursor.ReadR, radialCursor.PanelEndR,
+                                                   observation.Last.Orbit.Gamma, finish.Orbit.Gamma))
         {
             SparseStreamAdvance(finish);
             continue;
@@ -5580,7 +5581,7 @@ bool SparseStreamNext(RayObservation rayObservation, RayPlanningState planning, 
             StoreSparseAnchor(j, SparseRadialNode(point.Orbit.Gamma, point.Readout.Phase, point.Readout.Time));
         }
         sparseStream.Position = next;
-        SparseBuildCurve(0, rayObservation, planning, radiusQuery, recording, curveState, sparseGrid);
+        SparseBuildCurve(0, planning, recording, curveState);
         SharedRaySample endpoint = SparseStreamPoint(next, planning);
         if (1.0 - 4.0 * (o.a * o.a + o.Q2) >= 0.0)
         {
@@ -5632,9 +5633,37 @@ float StreamDifference(float a, float b, float c, float d)
     return value;
 }
 
-// 共享原固定步 RKN 端点。体积只在已完成步与下一端点之间读取局部展开。
+// 输入采样时刻和当前一步的起点，输出盘和喷流在步内的球面位置、切向量和极向积分。
+void StreamAngularOffset(float gamma, inout vec3 N, inout vec3 W, inout float polarIntegral)
+{
+    // 局部展开只改变本次采样的返回值，不能写回积分游标。
+    float dt = gamma - float(observation.Angular.Index) * observation.Angular.H;
+    float aE2 = observation.Angular.AE2;
+    float normal = observation.Angular.Norm + 2.0 * aE2 * N.y * N.y;
+    vec3 force = vec3(0.0, aE2 * N.y, 0.0) - normal * N;
+    vec3 jerk = vec3(0.0, aE2 * W.y, 0.0) - normal * W - 4.0 * aE2 * N.y * W.y * N;
+    polarIntegral += dt * (N.y * N.y + dt * (N.y * W.y + (dt / 3.0) * (W.y * W.y + N.y * force.y)));
+    N += dt * (W + dt * (0.5 * force + (dt / 6.0) * jerk));
+    W += dt * (force + (0.5 * dt) * jerk);
+}
+
 void StreamAdvanceAngular(float gamma, out vec3 N, out vec3 W, out float polarIntegral)
 {
+    if (iGrid == 2)
+    {
+        // 网格还要读这一步的末端，盘内采样仍从同一个起点展开。
+        if (gamma == observation.Angular.Gamma || observation.Angular.AE2 == 0.0)
+            SharedAngularSample(observation.Angular, gamma, N, W, polarIntegral);
+        else
+        {
+            SharedAngularLocate(observation.Angular, gamma);
+            N = observation.Angular.N;
+            W = observation.Angular.W;
+            polarIntegral = observation.Angular.PolarIntegral;
+            StreamAngularOffset(gamma, N, W, polarIntegral);
+        }
+        return;
+    }
     N = observation.Angular.N;
     W = observation.Angular.W;
     float a = radialPlan.Orbit.a;
@@ -5692,15 +5721,7 @@ void StreamAdvanceAngular(float gamma, out vec3 N, out vec3 W, out float polarIn
     if (finalPoint)
         return;
 
-    // 局部展开只改变本次采样的返回值，不能写回积分游标。
-    float dt = gamma - float(angularSteps) * observation.Angular.H;
-    float aE2 = observation.Angular.AE2;
-    float normal = observation.Angular.Norm + 2.0 * aE2 * N.y * N.y;
-    vec3 force = vec3(0.0, aE2 * N.y, 0.0) - normal * N;
-    vec3 jerk = vec3(0.0, aE2 * W.y, 0.0) - normal * W - 4.0 * aE2 * N.y * W.y * N;
-    polarIntegral += dt * (N.y * N.y + dt * (N.y * W.y + (dt / 3.0) * (W.y * W.y + N.y * force.y)));
-    N += dt * (W + dt * (0.5 * force + (dt / 6.0) * jerk));
-    W += dt * (force + (0.5 * dt) * jerk);
+    StreamAngularOffset(gamma, N, W, polarIntegral);
 }
 
 void FinishStreamEndpoint(inout RayEndpoint endpoint, RayPlanningState planning)
@@ -6063,14 +6084,6 @@ vec4 DrawGridRadiusRange(vec4 result, NearRayOrbit o, bool hasTermination, float
             break;
     }
     return result;
-}
-
-vec4 DrawGridRadiusQueries(vec4 result, NearRayOrbit o, bool hasTermination, float termination, inout float side,
-                           RayObservation rayObservation, RadiusQueryState radiusQuery)
-{
-    bool stopped;
-    return DrawGridRadiusRange(result, o, hasTermination, termination, side, 0, radiusQuery.HitCount, stopped,
-                               rayObservation);
 }
 
 // 沿端点 Hermite 曲线求视界网格交点。
@@ -6855,63 +6868,28 @@ float GetShadowHalfAngleRN(float r, float M, float Q2, int ObserverMode)
 #undef NPGS_BH_SEPARATED_MEDIA
 #include "SeparatedReadout.glsl"
 
-// 网格事件共用球面推进；读完后原交点槽改存预乘颜色与剩余透射率。
-void SparsePrepareGrid(float gamma, int leg, RayObservation rayObservation, inout RadiusQueryState radiusQuery,
-                       inout SparseGridState sparseGrid)
+// 输入面板的半径和 Mino 时刻。图片盘只在赤道上，整段到不了赤道时仍保留球壳和星面。
+bool ImagePanelEmpty(float r0, float r1, float gamma0, float gamma1)
 {
-    NearRayOrbit o = radialPlan.Orbit;
-    while (sparseGrid.Prepared < radiusQuery.HitCount && radiusStorage.Hits[sparseGrid.Prepared].x >= gamma)
-    {
-        int index = sparseGrid.Prepared++;
-        vec4 hit = radiusStorage.Hits[index];
-        float position = -1.0, side = 1.0;
-        if (leg >= 0 && hit.x < LoadSparseAnchor(recordStorage.Offsets[leg]).Gamma)
-        {
-            SparseRadialMap map = LoadSparseMap(leg);
-            float r = radiusStorage.Targets[int(hit.w) & 7];
-            float parameter = SparseParameter(r, map.Kind, o);
-            position = clamp(2.0 * ((parameter - map.Start) / (map.End - map.Start)) - 1.0, -1.0, 1.0);
-        }
-        bool stop;
-        float savedTransmission = MaterialTransmission;
-        MaterialTransmission = 1.0;
-        radiusStorage.Hits[index] = DrawGridRadiusRange(vec4(0.0), o, sparseGrid.Termination, sparseGrid.TerminationR,
-                                                        side, index, index + 1, stop, rayObservation);
-        radiusStorage.Hits[index].a = MaterialTransmission;
-        MaterialTransmission = savedTransmission;
-        StoreSparseEvent(index, SparseGridEvent(position, side));
-#ifdef GRID_PHASE_WRITE
-        gridStorage.PhaseCounts[index] = GridPhaseCount;
-#endif
-        if (stop)
-            radiusQuery.HitCount = sparseGrid.Prepared;
-    }
+    if (iGrid != 2 || !media.Image || media.Disk || media.Jet || radialPlan.Bounded)
+        return false;
+    if (min(r0, r1) <= SurfaceRadius && max(r0, r1) >= SurfaceRadius)
+        return false;
+    if (GridSegmentIntersects(r0, r1, radialPlan.Orbit.a, radialPlan.Orbit.Q2))
+        return false;
+    return !AngularSupport(vec4(r0, gamma0, 0.0, 0.0), vec4(r1, gamma1, 0.0, 0.0));
 }
 
-vec4 SparseCompositeGrid(vec4 result, float position, inout float side, inout SparseGridState sparseGrid)
-{
-    while (sparseGrid.Drawn < sparseGrid.Prepared && LoadSparseEvent(sparseGrid.Drawn).Position <= position &&
-           !MaterialIsOpaque())
-    {
-        side = LoadSparseEvent(sparseGrid.Drawn).Side;
-#ifdef GRID_PHASE_WRITE
-        sparseGrid.VisiblePhaseCount = gridStorage.PhaseCounts[sparseGrid.Drawn];
-#endif
-        vec4 hit = radiusStorage.Hits[sparseGrid.Drawn++];
-        result.rgb += hit.rgb * MaterialTransmission;
-        MaterialTransmission *= hit.a;
-        result.a = 1.0 - MaterialTransmission;
-    }
-    return result;
-}
-
+// 参考网格沿曲线读出。球壳超出定半径查询的范围时也从这里求交。
 vec4 DrawSparseGrid(vec4 result, inout float side, RayObservation rayObservation, RayPlanningState planning,
-                    inout RadiusQueryState radiusQuery, inout SparseRecordState recording,
-                    inout CurveSamplingState curveState, inout SparseGridState sparseGrid,
+                    RadiusQueryState radiusQuery, inout SparseRecordState recording,
+                    inout CurveSamplingState curveState, SparseGridState sparseGrid,
                     inout SparseStreamState sparseStream)
 {
     NearRayOrbit o = radialPlan.Orbit;
 
+    if (iGrid == 2 && media.Image)
+        StreamAngularInit();
     int recordedLeg = 0;
     while (!MaterialIsOpaque())
     {
@@ -6921,16 +6899,14 @@ vec4 DrawSparseGrid(vec4 result, inout float side, RayObservation rayObservation
             if (recordedLeg >= recording.LegCount)
                 break;
             leg = recordedLeg++;
-            SparseBuildCurve(leg, rayObservation, planning, radiusQuery, recording, curveState, sparseGrid);
+            SparseBuildCurve(leg, planning, recording, curveState);
         }
         else
         {
-            if (!SparseStreamNext(rayObservation, planning, radiusQuery, recording, curveState, sparseGrid, sparseStream))
+            if (!SparseStreamNext(planning, recording, curveState, sparseGrid, sparseStream))
                 break;
             leg = 0;
         }
-        if (radiusQuery.QueriesReady)
-            result = SparseCompositeGrid(result, -1.0, side, sparseGrid);
         float x = -1.0, r0;
         vec4 X0, P0;
         vec3 derivative;
@@ -6938,15 +6914,28 @@ vec4 DrawSparseGrid(vec4 result, inout float side, RayObservation rayObservation
         X0                    = startSample.Readout.Position;
         P0                    = startSample.Readout.Covector;
         r0                    = startSample.Orbit.R;
+        SparseRadialRange range = LoadSparseRange(leg);
+        int crossings = int(range.Crossings) + StreamCrossings;
+        float surfaceX = 2.0;
+        if (CrossesSurface(range.StartR, range.EndR, o, crossings))
+        {
+            SparseRadialMap map = curveState.ActiveMap;
+            float parameter = SparseParameter(SurfaceRadius, map.Kind, o);
+            surfaceX = clamp(2.0 * (parameter - map.Start) / (map.End - map.Start) - 1.0, -1.0, 1.0);
+        }
 
         for (int chunk = 0; chunk < 2048 && x < 1.0 && !MaterialIsOpaque(); chunk++)
         {
             float step = min(0.125, 0.06 * max(abs(r0), 0.01) / max(length(derivative), 1e-8));
+            // 球壳与星面都用各自的半径求交，只有图片所在的一段还需按曲率读出。
+            if (iGrid == 2 && (media.Image || SurfaceRadius != 0.0) && !media.Disk && !media.Jet)
+            {
+                bool visible = max(r0, range.EndR) >= MediaRange.x && min(r0, range.EndR) <= MediaRange.y;
+                step = visible ? 4.0 * step : 2.0;
+            }
             float next = min(1.0, x + max(step, 1e-5));
-            if (radiusQuery.QueriesReady && sparseGrid.Drawn < sparseGrid.Prepared)
-                next = min(next, LoadSparseEvent(sparseGrid.Drawn).Position);
             int gridId = -1;
-            if (iGrid == 2 && !radiusQuery.QueriesReady)
+            if (iGrid == 2)
             {
                 for (int id = 0; id < radiusQuery.TargetCount; id++)
                 {
@@ -6964,6 +6953,8 @@ vec4 DrawSparseGrid(vec4 result, inout float side, RayObservation rayObservation
                     }
                 }
             }
+            next = min(next, surfaceX);
+            SurfaceHit = next == surfaceX;
             vec4 X1, P1;
             vec3 nextDerivative;
             float r1;
@@ -6971,6 +6962,13 @@ vec4 DrawSparseGrid(vec4 result, inout float side, RayObservation rayObservation
             X1                  = endSample.Readout.Position;
             P1                  = endSample.Readout.Covector;
             r1                  = endSample.Orbit.R;
+            if (SurfaceHit)
+            {
+                r1 = SurfaceRadius;
+                float rho = sqrt(r1 * r1 + o.a * o.a);
+                X1.xyz = vec3(rho, r1, rho) * curveState.SampleN;
+                endSample.Readout.Position = X1;
+            }
 
             curveState.SampleStart = x;
             curveState.SampleEnd = next;
@@ -6984,10 +6982,14 @@ vec4 DrawSparseGrid(vec4 result, inout float side, RayObservation rayObservation
             // 与网格共用单调读出。球壳交点已把段截短，先着色交点之前的介质。
             if (MediaEnabled && max(r0, r1) >= MediaRange.x && min(r0, r1) <= MediaRange.y)
             {
-                int crossings = int(LoadSparseRange(leg).Crossings) + StreamCrossings;
                 float affine = ChordAffine(startSample.Readout, endSample.Readout);
                 ShadeMediaSegment(result, startSample.Readout, endSample.Readout, r0, r1, affine, 1.0,
                                   curveState.Outgoing, crossings);
+            }
+            if (SurfaceHit)
+            {
+                side = sign(SurfaceRadius);
+                return DenseSurfaceAt(result, X1, curveState.Outgoing, o);
             }
             if (iGrid == 1)
                 result = GridColor(result, segment, o.a, o.Q2, rayObservation);
@@ -7016,24 +7018,12 @@ vec4 DrawSparseGrid(vec4 result, inout float side, RayObservation rayObservation
             P0 = P1;
             derivative = nextDerivative;
             r0 = r1;
-            if (radiusQuery.QueriesReady)
-                result = SparseCompositeGrid(result, x, side, sparseGrid);
         }
         if (x < 1.0 && !MaterialIsOpaque())
             recording.Overflow += 1.0;
         if (MaterialIsOpaque())
             break;
     }
-    if (radiusQuery.QueriesReady && !MaterialIsOpaque())
-    {
-        SparsePrepareGrid(observation.Angular.Gamma, -1, rayObservation, radiusQuery, sparseGrid);
-        result = SparseCompositeGrid(result, 1.0, side, sparseGrid);
-    }
-#ifdef GRID_PHASE_WRITE
-    if (radiusQuery.QueriesReady)
-        GridPhaseCount = sparseGrid.VisiblePhaseCount;
-#endif
-
     return result;
 }
 
@@ -7041,7 +7031,6 @@ vec4 DrawSparseGrid(vec4 result, inout float side, RayObservation rayObservation
 // 偏振常数、采样相位及延拓分支属于光线；此处不读取像素、镜头或相机模式。
 SingleTraceResult TraceBlackHoleRay(BlackHoleRay ray)
 {
-    BeginMedia(ray);
     MaterialTransmission = 1.0 - clamp(ray.AccumColor.a, 0.0, 1.0);
     RayObservation rayObservation = ray.Observation;
     TransportObservation = ray.Observation;
@@ -7084,9 +7073,6 @@ SingleTraceResult TraceBlackHoleRay(BlackHoleRay ray)
     curveState.Side = 1.0;
 
     SparseGridState sparseGrid;
-    sparseGrid.VisiblePhaseCount = 0;
-    sparseGrid.Prepared = 0;
-    sparseGrid.Drawn = 0;
     sparseGrid.Termination = false;
     sparseGrid.TerminationR = 0.0;
 
@@ -7106,6 +7092,7 @@ SingleTraceResult TraceBlackHoleRay(BlackHoleRay ray)
     float EventHorizonR = HorizonRadii.x;
     float InnerHorizonR = HorizonRadii.y;
     bool bIsNakedSingularity = HorizonDiscrim < 0.0;
+    BeginMedia(ray, bIsNakedSingularity, EventHorizonR);
 
     // 包围球
     // 分离变量在r=B处读出状态，余下到包围球的一小段沿直线走。
@@ -7248,14 +7235,14 @@ SingleTraceResult TraceBlackHoleRay(BlackHoleRay ray)
         if (planning.PlanReady)
         {
             observation.Boundary = RaymarchingBoundary;
-            if (iGrid == 0)
+            if (iGrid == 0 || radiusQuery.QueriesReady)
             {
-                ReadMedia(Result);
-            }
-            else if (radiusQuery.QueriesReady && !MediaEnabled)
-            {
-                Result = DrawGridRadiusQueries(Result, radialPlan.Orbit, HasTerminationR, TerminationR,
-                                               CurrentUniverseSign, rayObservation, radiusQuery);
+                ReadMedia(Result, CurrentUniverseSign, HasTerminationR, TerminationR, rayObservation, radiusQuery);
+                if (SurfaceHit && !MaterialIsOpaque())
+                {
+                    Result = ReadDenseSurface(Result, radiusQuery.Prefix, radiusQuery.Outgoing);
+                    CurrentUniverseSign = sign(SurfaceRadius);
+                }
             }
             else
             {

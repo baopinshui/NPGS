@@ -486,6 +486,33 @@ void WorldEvaluateExitPatch(uint cell,vec2 f,inout WorldOpticalState value)
     value.PathTurn=w.x*value.PathTurn+w.y*ExitPatch[slot+12u]+w.z*ExitPatch[slot+13u]+w.w*ExitPatch[slot+14u];
 }
 
+// 粗格共用同一组权重。动量先线性插值，是否需要修正方向由出口类型决定。
+vec4 WorldCoarseWeights(vec2 f)
+{
+    return vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y),
+                (1.0 - f.x) * f.y, f.x * f.y);
+}
+
+void WorldBlendExit(inout WorldOpticalState a, WorldOpticalState b, WorldOpticalState c,
+                    WorldOpticalState d, vec4 weights)
+{
+    a.Momentum = weights.x * a.Momentum + weights.y * b.Momentum
+        + weights.z * c.Momentum + weights.w * d.Momentum;
+    a.Radiance = weights.x * a.Radiance + weights.y * b.Radiance
+        + weights.z * c.Radiance + weights.w * d.Radiance;
+    a.Transmittance = weights.x * a.Transmittance + weights.y * b.Transmittance
+        + weights.z * c.Transmittance + weights.w * d.Transmittance;
+}
+
+// 出口处已恢复平直世界四动量，混合后按光子能量还原空间分量。
+bool WorldNormalizeExit(inout WorldOpticalState value)
+{
+    if (value.Status != 1) return true;
+    if (!(WorldVectorScale(value.Momentum.xyz) > 0.0) || value.Momentum.w == 0.0) return false;
+    value.Momentum.xyz = abs(value.Momentum.w) * WorldDirection(value.Momentum.xyz);
+    return true;
+}
+
 bool ReconstructWorldRay(uint index, WorldRay incoming, int domain, uvec2 pixel, uint stride)
 {
     uvec2 base = pixel / stride;
@@ -525,54 +552,44 @@ bool ReconstructWorldRay(uint index, WorldRay incoming, int domain, uvec2 pixel,
             return true;
         }
         vec2 fraction = vec2(offset) / float(stride);
-        vec4 weights = vec4((1.0 - fraction.x) * (1.0 - fraction.y),
-            fraction.x * (1.0 - fraction.y), (1.0 - fraction.x) * fraction.y, fraction.x * fraction.y);
+        vec4 weights = WorldCoarseWeights(fraction);
         vec4 displacement = weights.y * WorldDifference(b.Optical.Event, b.Optical.EventLow, coarse.Optical.Event, coarse.Optical.EventLow)
             + weights.z * WorldDifference(c.Optical.Event, c.Optical.EventLow, coarse.Optical.Event, coarse.Optical.EventLow)
             + weights.w * WorldDifference(d.Optical.Event, d.Optical.EventLow, coarse.Optical.Event, coarse.Optical.EventLow);
         WorldAddOffset(coarse.Optical.Event, coarse.Optical.EventLow, displacement);
-        vec4 momentum=weights.x*coarse.Optical.Momentum+weights.y*b.Optical.Momentum
-            +weights.z*c.Optical.Momentum+weights.w*d.Optical.Momentum;
-        if(pencil)
+        // 曲率需要原始角点的动量，算完四条边后再插值。
+        vec3 curvedDirection;
+        if (pencil)
         {
             vec3 endX=WorldDirection(b.Optical.Momentum.xyz),endY=WorldDirection(c.Optical.Momentum.xyz);
             vec3 corner=WorldDirection(d.Optical.Momentum.xyz);
-            momentum.xyz=weights.x*centerDirection+weights.y*endX+weights.z*endY+weights.w*corner;
+            curvedDirection = weights.x * centerDirection + weights.y * endX + weights.z * endY + weights.w * corner;
             // Each shared edge has one quadratic through three traced directions.
             // Blending the four edge corrections reproduces pure and mixed
             // quadratics and gives adjacent cells the same boundary direction.
             const uvec2 x=uvec2(1,0),y=uvec2(0,1);
             vec2 correction=0.5*fraction*(1.0-fraction);
             if(correction.x>0.0)
-                momentum.xyz-=correction.x*mix(WorldEdgeCurvature(base,x,stride,coarse,endX),
+                curvedDirection -= correction.x * mix(WorldEdgeCurvature(base,x,stride,coarse,endX),
                     WorldEdgeCurvature(base+y,x,stride,c,corner),fraction.y);
             if(correction.y>0.0)
-                momentum.xyz-=correction.y*mix(WorldEdgeCurvature(base,y,stride,coarse,endY),
+                curvedDirection -= correction.y * mix(WorldEdgeCurvature(base,y,stride,coarse,endY),
                     WorldEdgeCurvature(base+x,y,stride,b,corner),fraction.x);
         }
-        coarse.Optical.Momentum=momentum;
+        WorldBlendExit(coarse.Optical, b.Optical, c.Optical, d.Optical, weights);
+        if (pencil) coarse.Optical.Momentum.xyz = curvedDirection;
         if (aligned)
         {
             vec4 tangent = vec4(sign(coarse.Optical.Momentum.w) * WorldDirection(coarse.Optical.Momentum.xyz), 1.0);
             WorldAddOffset(coarse.Optical.Event, coarse.Optical.EventLow, dot(planeShifts, weights) * tangent);
         }
-        coarse.Optical.Radiance = weights.x * coarse.Optical.Radiance + weights.y * b.Optical.Radiance
-            + weights.z * c.Optical.Radiance + weights.w * d.Optical.Radiance;
-        coarse.Optical.Transmittance = weights.x * coarse.Optical.Transmittance + weights.y * b.Optical.Transmittance
-            + weights.z * c.Optical.Transmittance + weights.w * d.Optical.Transmittance;
         coarse.Optical.PathTurn = weights.x * coarse.Optical.PathTurn + weights.y * b.Optical.PathTurn
             + weights.z * c.Optical.PathTurn + weights.w * d.Optical.PathTurn;
         coarse.Optical.ObserverEnergy = weights.x * coarse.Optical.ObserverEnergy + weights.y * b.Optical.ObserverEnergy
             + weights.z * c.Optical.ObserverEnergy + weights.w * d.Optical.ObserverEnergy;
 
     }
-    if (coarse.Optical.Status == 1)
-    {
-        float scale = WorldVectorScale(coarse.Optical.Momentum.xyz);
-        if (!(scale > 0.0) || coarse.Optical.Momentum.w == 0.0) return false;
-        // 出口处已恢复平直世界四动量；线性混合后重新满足类光条件。
-        coarse.Optical.Momentum.xyz = abs(coarse.Optical.Momentum.w) * WorldDirection(coarse.Optical.Momentum.xyz);
-    }
+    if (!WorldNormalizeExit(coarse.Optical)) return false;
     coarse.Optical.Radiance = incoming.Radiance + incoming.Transmittance * coarse.Optical.Radiance;
     coarse.Optical.Transmittance *= incoming.Transmittance;
     coarse.Optical.ObserverEnergy = incoming.ObserverEnergy;
@@ -586,6 +603,51 @@ bool ReconstructWorldRay(uint index, WorldRay incoming, int domain, uvec2 pixel,
 }
 #endif
 
+#ifdef NPGS_WORLD_CAMERA_CELL
+#include "WorldScene_camera_sky.glsl"
+
+// 单洞出射后直接采天空盒。一个片元处理一个 2×2 单元，四个像素共用一次出口相容性检查。
+void main()
+{
+    uvec2 base = Tile.CoarseOrigin + uvec2(gl_FragCoord.xy) - Tile.TileOrigin;
+    uvec2 corner = base * 2u;
+    uvec2 limit = LocalRegion.xy + LocalRegion.zw;
+    if (any(greaterThanEqual(corner, limit)) || gl_HelperInvocation) return;
+
+    WorldCoarseSample a = ReadCoarseSample(base, 2u), b, c, d;
+    bool anchor = WorldCoarseRouteEligible(a, Scene.CameraDomain);
+    bool aligned, pencil;
+    vec4 shifts;
+    bool cell = anchor && WorldCoarseCellCorners(base, 2u, 0u, a, b, c, d, aligned, pencil, shifts);
+    bool solve = false;
+    for (uint i = 0u; i < 4u; ++i)
+    {
+        uvec2 offset = uvec2(i & 1u, i >> 1u);
+        uvec2 pixel = corner + offset;
+        if (any(lessThan(pixel, Tile.TileOrigin)) || any(greaterThanEqual(pixel, limit))) continue;
+        uvec2 local = pixel - Tile.TileOrigin;
+        uint index = local.y * Tile.TileWidth + local.x;
+        bool useSample = i == 0u ? anchor : cell;
+        if (useSample)
+        {
+            WorldRay camera = WorldCameraRay(vec2(pixel) + 0.5);
+            WorldOpticalState value = a.Optical;
+            if (i != 0u)
+                WorldBlendExit(value, b.Optical, c.Optical, d.Optical, WorldCoarseWeights(0.5 * vec2(offset)));
+            useSample = camera.Status == 1 && WorldNormalizeExit(value);
+            if (useSample)
+            {
+                value.ObserverEnergy = camera.ObserverEnergy;
+                StoreWorldBackground(index, value);
+            }
+        }
+        Continuation[index].Kind = useSample ? -1 : 3;
+        solve = solve || !useSample;
+    }
+    // 单元与 8×8 调度块都从偶像素开始，同一个单元的补算只需登记一次。
+    if (solve) WorldQueueLocal(3, corner);
+}
+#else
 void main()
 {
 #if NPGS_WORLD_PASS == 0
@@ -870,3 +932,4 @@ void main()
 #endif
 #endif
 }
+#endif

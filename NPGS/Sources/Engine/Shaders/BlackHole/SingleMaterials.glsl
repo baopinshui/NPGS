@@ -297,9 +297,9 @@ vec4 DiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
 #else
             //子采样的插值是线性的
             vec4 Sample_X = vec4(SamplePos, CurrentRayTimeLag);
-#endif
             if (DensePath.Hit)
                 Sample_X = DensePathPoint(TimeInterpolant * DensePath.Limit);
+#endif
             // The two Kerr-Schild charts differ by an azimuthal rotation and a
             // time shift. Radius, axial height and cylindrical radius are invariant.
             SamplePos = Sample_X.xyz;
@@ -749,8 +749,6 @@ vec4 JetColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
             // 两个 Kerr–Schild 坐标片的轴高和柱半径相同，先判定喷流壳，
             // 再为壳内的事件恢复协变动量并换到入射图。
             vec4 Sample_X = StreamMaterialPoint(vec4(OrigSamplePos, CurrentRayTimeLag), TimeInterpolant);
-            if (DensePath.Hit)
-                Sample_X = DensePathPoint(TimeInterpolant * DensePath.Limit);
             float PosY = Sample_X.y;
             float RhoSq = dot(Sample_X.xz, Sample_X.xz);
             float Rho = sqrt(RhoSq);
@@ -5629,6 +5627,38 @@ vec3 SingleHazeDeflection(vec3 position, vec3 direction, float time, float a, fl
     return (force - dot(force, direction) * direction) * (2.5 * strength);
 }
 
+// 输入ingoing系下的赤道交点，返回旋转后图片的颜色和不透明度。
+// 外径是正方形的对角线，内孔用柱半径。
+vec4 ImageDiskTexel(vec4 point, float inner, float outer)
+{
+    if (length(point.xz) < inner || outer <= 0.0) return vec4(0.0);
+    float angle = iImageRotationSpeed * SingleMaterialTime(point.w);
+    float c = cos(angle), s = sin(angle);
+    vec2 xz = mat2(c, s, -s, c) * point.xz;
+    float width = outer * 0.70710678;
+    float halfWidth = 0.5 * width;
+    if (any(greaterThan(abs(xz), vec2(halfWidth)))) return vec4(0.0);
+
+    vec2 uv = (xz + halfWidth) / width;
+    return textureLod(iImageTexture, uv, 0.0) * vec4(vec3(iBrightmut), iDarkmut);
+}
+
+// 输入图片颜色、发射能量和频移指数，返回预乘后的辐亮度及不透明度。
+vec4 ImageDiskLayer(vec4 texel, float energy, float colorExponent, float intensityExponent)
+{
+    float shift = abs(MaterialObserverEnergy()) / max(1e-6, abs(energy));
+    vec3 color = BackgroundShift(texel.rgb, pow(shift, colorExponent));
+    color *= pow(shift, intensityExponent);
+    if (energy * MaterialObserverEnergy() < 0.0)
+    {
+        if (iWhitehole == 0) return vec4(0.0);
+        float high = max(color.r, max(color.g, color.b));
+        float low = min(color.r, min(color.g, color.b));
+        color = vec3(high + low) - color;
+    }
+    return vec4(kThermalRadianceScale * color * texel.a, texel.a);
+}
+
 vec4 ImageDiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos, vec4 P_cov, vec4 LastP_cov, float PhysicalSpinA,
                     float PhysicalQ2, bool isoutgoing, float EndStepSign, float dlambda, float InterRadius,
                     float OuterRadius, float RedShiftColorExponent, float RedShiftIntensityExponent)
@@ -5704,7 +5734,6 @@ vec4 ImageDiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos, vec4 P_cov, ve
     }
 
     // --- 将坐标映射回统一的 Ingoing 参考系 ---
-    // --- 将坐标映射回统一的 Ingoing 参考系 ---
     float HitTime_disk = DiskHitX.w;
     vec3 PatternPosDisk = DiskHitPos;
     if (isoutgoing)
@@ -5717,40 +5746,9 @@ vec4 ImageDiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos, vec4 P_cov, ve
         HitTime_disk = tempX.w; // 顺手补上时间的更新，保证光线时间滞后计算精确
     }
 
-    // --- 几何与纹理映射逻辑 ---
-    float r_xz = length(PatternPosDisk.xz);
-    // 挖去内部孔洞
-    if (r_xz < InterRadius)
-        return CurrentResult;
 
-    // 【新增：计算旋转角并对坐标进行矩阵旋转】
-    float EmissionTime = SingleMaterialTime(HitTime_disk);  // 提取光线命中该位置时的物理世界时间
-    float rotAngle = iImageRotationSpeed * EmissionTime; // <- 注意：请确保名字与你传入的 uniform 变量名一致
-    float cosA = cos(rotAngle);
-    float sinA = sin(rotAngle);
-
-    // 对坐标进行反向矩阵旋转（等效于图片本身正向旋转）
-    vec2 RotatedXZ = mat2(cosA, sinA, -sinA, cosA) * PatternPosDisk.xz;
-
-    // 根据对角线为 OuterRadius 计算正方形边长
-    // 对角线 D = OuterRadius，正方形边长 S = D / sqrt(2)
-    float ImageWidth = OuterRadius * 0.70710678;
-    float HalfWidth = ImageWidth * 0.5;
-
-    // 剔除正方形边界之外的区域 (改用旋转后的 RotatedXZ)
-    if (abs(RotatedXZ.x) > HalfWidth || abs(RotatedXZ.y) > HalfWidth)
-        return CurrentResult;
-
-    // 映射到 [0, 1] 的 UV 坐标 (改用旋转后的 RotatedXZ)
-    float U = (RotatedXZ.x + HalfWidth) / ImageWidth;
-    float V = (RotatedXZ.y + HalfWidth) / ImageWidth;
-
-    // 使用 textureLod 避免由于控制流分支导致计算 mipmap 梯度报错
-    vec4 TexColor = textureLod(iImageTexture, vec2(U, V), 0.0);
-    TexColor.xyz *= iBrightmut;
-    TexColor.a *= iDarkmut;
-    if (TexColor.a < 0.01)
-        return CurrentResult; // 纯透明部分跳过
+    vec4 texel = ImageDiskTexel(vec4(PatternPosDisk, HitTime_disk), InterRadius, OuterRadius);
+    if (texel.a < 0.01) return CurrentResult;
 
     // --- 提取四维动量用于频移计算 ---
     vec4 HitP_cov = mix(LastP_cov, P_cov, t_cross);
@@ -5775,32 +5773,9 @@ vec4 ImageDiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos, vec4 P_cov, ve
 
     // 发射能量 = - P_mu * U^mu
     float E_emit = -dot(HitP_cov, U_orbit);
-    float Shift = abs(MaterialObserverEnergy()) / max(1e-6, abs(E_emit));
-
-    // --- 非黑体天空盒风格频移逻辑 ---
-    float EffectiveColorShift = pow(Shift, RedShiftColorExponent);
-
-    vec3 Scolor = BackgroundShift(TexColor.rgb, EffectiveColorShift);
-
-    // 亮度频移乘数
-    Scolor *= pow(Shift, RedShiftIntensityExponent);
-
-    if (E_emit * MaterialObserverEnergy() < 0.0)
-    {
-        float cMax = max(max(Scolor.r, Scolor.g), Scolor.b);
-        float cMin = min(min(Scolor.r, Scolor.g), Scolor.b);
-        Scolor.rgb = vec3(cMax + cMin) - Scolor.rgb;
-        if (iWhitehole == 0)
-        {
-            Scolor.rgb = vec3(0.0);
-            TexColor.a = 0.0;
-        }
-    }
-
-    // 混合到当前累计颜色
-    CurrentResult.rgb += kThermalRadianceScale * Scolor * TexColor.a * (MaterialTransmission);
-    ApplyMaterialOpacity(CurrentResult, TexColor.a);
-
+    vec4 layer = ImageDiskLayer(texel, E_emit, RedShiftColorExponent, RedShiftIntensityExponent);
+    CurrentResult.rgb += layer.rgb * MaterialTransmission;
+    ApplyMaterialOpacity(CurrentResult, layer.a);
     return CurrentResult;
 }
 
@@ -5819,10 +5794,48 @@ float Fbm_Standalone(vec3 x)
     return sum.x;
 }
 
+// 输入ingoing系下的星面事件、角速度和共动系能量，按发射时刻取表面温度。
+vec4 ShadeDenseSurface(vec4 color, vec4 point, float omega, float energy)
+{
+    float time = SingleMaterialTime(point.w);
+    float rotation = omega * time;
+    float factor = DenseStarTemperatureFactor(point.xyz, time, rotation, iNoiseLut);
+#ifdef NPGS_DENSE_SURFACE_TEMPERATURE
+    float temperature = NPGS_DENSE_SURFACE_TEMPERATURE * factor;
+#else
+    float temperature = 6000.0 * factor;
+#endif
+    float g = abs(MaterialObserverEnergy()) / max(1e-9, abs(energy));
+    vec3 radiance = ThermalSurfaceRadiance(temperature, g,
+        iDensestarBlackbodyIntensityExponent, iDensestarRedShiftColorExponent,
+        iDensestarRedShiftIntensityExponent, iDensestarBrightmut);
+
+    if (iDEBUG == 5)
+    {
+        vec3 n = normalize(DenseStarTexturePosition(point.xyz, rotation));
+        vec3 octant = step(0.0, n) * 0.8 + 0.2;
+        float phi = n.x == 0.0 && n.z == 0.0 ? 0.0 : atan(n.z, n.x);
+        float theta = asin(clamp(n.y, -1.0, 1.0));
+        float checker = mod(floor(6.0 * phi) + floor(6.0 * theta), 2.0);
+        radiance = kThermalRadianceScale * iDensestarBrightmut * octant
+            * (checker * 0.7 + 0.3) * pow(g, iDensestarRedShiftIntensityExponent);
+    }
+
+    if (energy * MaterialObserverEnergy() < 0.0)
+    {
+        if (iWhitehole == 0) return color;
+        float high = max(radiance.r, max(radiance.g, radiance.b));
+        float low = min(radiance.r, min(radiance.g, radiance.b));
+        radiance = vec3(high + low) - radiance;
+    }
+    color.rgb += radiance * MaterialTransmission;
+    ApplyMaterialOpacity(color, 1.0);
+    return color;
+}
+
 vec4 DensestarColor(vec4 BaseColor, vec4 HitX, vec4 HitP_cov, float PhysicalSpinA,
     float PhysicalQ2, bool isoutgoing, float HitPointSign)
 {
-    vec4 CurrentResult = BaseColor;
     vec3 HitPos = HitX.xyz;
     float HitTime = HitX.w;
     float TargetSignedR = iDensestarsurfaceR;
@@ -5837,30 +5850,9 @@ vec4 DensestarColor(vec4 BaseColor, vec4 HitX, vec4 HitP_cov, float PhysicalSpin
         PatternPos = tempX.xyz;
         PatternTime = tempX.w;
     }
-
-    // --- 【核心修改：刚体角速度与四维速度】 ---
     float R2 = TargetSignedR * TargetSignedR;
     float a2 = PhysicalSpinA * PhysicalSpinA;
     float Omega_star = PhysicalSpinA / (R2 + a2);
-
-    float EmissionTime = SingleMaterialTime(PatternTime);
-
-    float tempMod = DenseStarTemperatureFactor(PatternPos, EmissionTime,
-        Omega_star * EmissionTime, iNoiseLut);
-    vec3 pos_tex = DenseStarTexturePosition(PatternPos, Omega_star * EmissionTime);
-
-    // 7. 映射到发光体的物理静止系温度 (基准温度乘以调制系数)
-    // 你可以把 6000.0 替换为你的恒星基础温度变量（如果外部有传如 iDensestarTemp 等）
-#ifdef NPGS_DENSE_SURFACE_TEMPERATURE
-    float BaseTemp_Kelvin = NPGS_DENSE_SURFACE_TEMPERATURE * tempMod;
-#else
-    float BaseTemp_Kelvin = 6000.0 * tempMod;
-#endif
-
-    // =================================================================
-
-    // --- 【核心修改：频移系数 g 计算】 ---
-    // 星体刚体旋转的局部四维速度 U_star
     vec3 VelSpatial = Omega_star * vec3(HitPos.z, 0.0, -HitPos.x);
     vec4 U_star_unnorm = vec4(VelSpatial, 1.0);
 
@@ -5872,58 +5864,7 @@ vec4 DensestarColor(vec4 BaseColor, vec4 HitX, vec4 HitP_cov, float PhysicalSpin
 
     // 发射能量与无穷远观测能量 (P_cov 的 w 分量为 -E_obs 守恒量)
     float E_emit_raw = -dot(HitP_cov, U_star);
-    float g = abs(MaterialObserverEnergy()) / max(1e-9, abs(E_emit_raw));
-
-    vec3 SurfaceRadiance = ThermalSurfaceRadiance(BaseTemp_Kelvin, g,
-        iDensestarBlackbodyIntensityExponent, iDensestarRedShiftColorExponent,
-        iDensestarRedShiftIntensityExponent, iDensestarBrightmut);
-    // =================================================================
-    // ↓↓↓ 测试/调试功能：八卦限颜色与经纬网棋盘格 (取消外部块注释即可生效) ↓↓↓
-    if (iDEBUG == 5)
-    {
-        // 获取归一化的随动局部坐标（因为上文 pos_tex 被 *= 4.0 放大过，需还原方向）
-        vec3 unit_pos = normalize(pos_tex);
-
-        // 1. 八卦限颜色：利用 step 判断 x, y, z 的正负号映射到 RGB
-        vec3 octantColor = step(0.0, unit_pos);
-        // 为了避免纯黑(0,0,0)卦限看不见，将其映射到 0.2 ~ 1.0 范围
-        octantColor = octantColor * 0.8 + 0.2;
-
-        // 2. 获取球坐标经纬度
-        // 2. 获取球坐标经纬度（包含针对 atan(0,0) 和 asin(>1) 的防 NaN 保护）
-        float phi = atan(unit_pos.z, abs(unit_pos.x) < 1e-9 && abs(unit_pos.z) < 1e-9 ? 1e-9 : unit_pos.x);
-        float theta = asin(clamp(unit_pos.y, -1.0, 1.0));
-
-        // 3. 计算棋盘格网格 (调节 6.0 这个系数可改变网格密度)
-        float u = phi * 6.0;
-        float v = theta * 6.0;
-        float checker = mod(floor(u) + floor(v), 2.0); // 结果为 0.0 或 1.0
-
-        // 4. 将棋盘格映射为亮度调节系数（例如暗格亮度 0.3，亮格亮度 1.0）
-        float checkerIntensity = clamp(checker * 0.7 + 0.3, 0.0, 1.0);
-
-        // 5. 覆写原物理计算结果 (保留了相对论红蓝移造成的 RedshiftIntensity，方便观察引力透镜和多普勒效应)
-        SurfaceRadiance = kThermalRadianceScale * iDensestarBrightmut * octantColor
-            * checkerIntensity * pow(g, iDensestarRedShiftIntensityExponent);
-    }
-
-    // ↑↑↑ 测试/调试功能结束 ↑↑↑
-    // =================================================================
-    vec4 StarCol = vec4(SurfaceRadiance, 1.0);
-
-    // 处理负能量光线 / 反宇宙反色
-    if (E_emit_raw * MaterialObserverEnergy() < 0.0)
-    {
-        float cMax = max(max(StarCol.r, StarCol.g), StarCol.b);
-        float cMin = min(min(StarCol.r, StarCol.g), StarCol.b);
-        StarCol.rgb = vec3(cMax + cMin) - StarCol.rgb;
-        if (iWhitehole == 0)
-            StarCol.rgba = vec4(0.0);
-    }
-
-    CurrentResult.rgb += StarCol.rgb * StarCol.a * MaterialTransmission;
-    ApplyMaterialOpacity(CurrentResult, StarCol.a);
-    return CurrentResult;
+    return ShadeDenseSurface(BaseColor, vec4(PatternPos, PatternTime), Omega_star, E_emit_raw);
 }
 
 

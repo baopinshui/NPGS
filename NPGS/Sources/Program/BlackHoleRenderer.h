@@ -187,7 +187,7 @@ private:
     vk::RenderingAttachmentInfo SceneColorAttachmentInfo;
     Runtime::Asset::FShader* PrepassShader = nullptr;
     Runtime::Asset::FShader* CompositeShader = nullptr;
-    static constexpr std::size_t WorldTransportStageCount=25;
+    static constexpr std::size_t WorldTransportStageCount = 28;
     std::array<Runtime::Asset::FShader*, WorldTransportStageCount> WorldTransportShaders{};
     Runtime::Asset::FShader* WorldFlatShader = nullptr;
     Runtime::Asset::FShader* WorldSurfaceShader = nullptr;

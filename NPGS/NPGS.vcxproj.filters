@@ -702,6 +702,7 @@
     <None Include="Sources\Engine\Shaders\WorldStarDepth.frag.glsl" />
     <None Include="Sources\Engine\Shaders\WorldScene_binary.glsl" />
     <None Include="Sources\Engine\Shaders\WorldScene_camera.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldScene_camera_sky.glsl" />
     <None Include="Sources\Engine\Shaders\WorldScene_lens.glsl" />
     <None Include="Sources\Engine\Shaders\WorldScene_flat.frag.glsl" />
     <None Include="Sources\Engine\Shaders\WorldScene_motion.glsl" />

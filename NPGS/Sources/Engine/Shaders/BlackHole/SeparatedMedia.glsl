@@ -18,9 +18,8 @@ vec4 StreamMaterialPoint(vec4 linear, float u)
     return linear + weight * mix(streamCurve.Left, streamCurve.Right, u);
 }
 
-// 仅在实际进入发射体后按局部曲线切向恢复协变动量，保持守恒的 −E。
-// d[u(1−u) / D²]/du = [1−u(2+Δr/r₀)]/D³。
-vec4 StreamMaterialCovector(vec4 X, vec4 chord, float u, float pt, float r, float a, float q2, bool outgoing)
+// 输入两端之差及插值参数u，返回dX/dλ。
+vec4 StreamMaterialTangent(vec4 chord, float u)
 {
     float inv = 1.0 / (1.0 + u * streamCurve.RelativeRadius);
     float drift = 1.0 - u * (2.0 + streamCurve.RelativeRadius);
@@ -28,14 +27,20 @@ vec4 StreamMaterialCovector(vec4 X, vec4 chord, float u, float pt, float r, floa
     vec4 dc = streamCurve.Right - streamCurve.Left;
     vec4 d = chord + inv * inv * (drift * inv * c + u * (1.0 - u) * dc);
 
+    return d * streamCurve.InverseStep;
+}
+
+// 仅在实际进入发射体后按局部曲线切向恢复协变动量，保持守恒的 −E。
+// d[u(1−u) / D²]/du = [1−u(2+Δr/r₀)]/D³。
+vec4 StreamMaterialCovector(vec4 X, vec4 chord, float u, float pt, float r, float a, float q2, bool outgoing)
+{
+    vec4 d = StreamMaterialTangent(chord, u);
     KerrGeometry geometry;
     vec2 fade = TransportFade(r);
     d.xyz = RadialFrameVector(d.xyz, X.xyz, a, r, fade.y);
     ComputeGeometryAtRadius(X.xyz, r, a, q2, fade.x, outgoing, geometry);
-    return vec4(LowerIndex(d * streamCurve.InverseStep, geometry).xyz, pt);
+    return vec4(LowerIndex(d, geometry).xyz, pt);
 }
-
-float CameraObserverEnergy;
 
 void transformKerrSchild_YSpin(inout vec4 x, float side, inout vec4 p,
                               float mass, float a, float q2, bool outgoing)
@@ -57,6 +62,7 @@ struct MediaState
     float ShellAngle;
     bool Disk;
     bool Jet;
+    bool Image;
     vec2 PolarizationX;
     vec2 PolarizationY;
     vec2 Stokes;
@@ -81,11 +87,21 @@ vec2 MediaBounds()
     // 盘和喷流都只在正半径发射。光子环的驻留角还需要盘内缘之内的弧段。
     if (media.Disk && (iPhotonRingBoost > 0.0 || iPhotonRingColorTempBoost > 0.0))
         bounds.x = 0.0;
+    if (!media.Disk && !media.Jet)
+        bounds = vec2(1e30, -1e30);
+    if (media.Image)
+    {
+        // 赤道面上ρ²=r²+a²，图片四角的柱半径是对角线的一半。
+        float a = 0.5 * iSpin;
+        vec2 rho = vec2(max(iInterRadiusRs, 0.0), 0.5 * iOuterRadiusRs);
+        vec2 r = sqrt(max(vec2(0.0), rho * rho - a * a));
+        bounds = vec2(min(bounds.x, r.x), max(bounds.y, r.y));
+    }
     bounds.x = max(0.0, bounds.x);
     return bounds;
 }
 
-void BeginMedia(BlackHoleRay ray)
+void BeginMedia(BlackHoleRay ray, bool naked, float horizon)
 {
     CameraObserverEnergy = ray.Observation.Energy;
     DensePath.Active = false;
@@ -101,15 +117,23 @@ void BeginMedia(BlackHoleRay ray)
     media.Stokes = vec2(0.0);
     media.DiskArgument = ThermalDiskArgument(iBlackHoleMassSol, iSpin, iMu, iAccretionRate);
     media.PeakTemperature = pow(media.DiskArgument * 0.05665278, 0.25);
-    MediaEnabled = ray.Materials && iBlackHoleMassSol > 0.0 && (media.Disk || media.Jet);
-    MediaRange = MediaBounds();
+#ifdef NPGS_BH_NO_IMAGE_DISK
+    media.Image = false;
+#else
+    media.Image = iUseImageDisk != 0 && iDarkmut > 0.0
+               && 0.5 * iOuterRadiusRs > max(iInterRadiusRs, abs(0.5 * iSpin));
+#endif
+    SurfaceHit = false;
+    SurfaceRadius = iDensestarsurfaceR;
+    if (!naked && SurfaceRadius <= horizon) SurfaceRadius = 0.0;
+    bool emitters = ray.Materials && iBlackHoleMassSol > 0.0 && (media.Disk || media.Jet || media.Image);
+    MediaEnabled = emitters || SurfaceRadius != 0.0;
+    MediaRange = emitters ? MediaBounds() : vec2(1e30, -1e30);
 }
 
 void ShadeMedia(inout vec4 color, vec4 x0, vec4 p0, vec4 x1, vec4 p1,
-                float r0, float r1, bool outgoing, int crossings)
+                float r0, float r1, bool outgoing)
 {
-    if (max(r0, r1) <= 0.0 || !MediaUniverse(crossings) || MaterialIsOpaque())
-        return;
     float a = iSpin * CONST_M;
     float q2 = iQ2 * CONST_M * CONST_M;
     if (media.Disk)
