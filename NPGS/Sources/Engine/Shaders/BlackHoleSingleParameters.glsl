@@ -109,7 +109,8 @@ int SingleExtension;
 int SingleUniverse;
 int SingleGrid;
 int SingleDebug;
-#ifdef NPGS_BH_DISPLAY_ONLY
+// 分离变量的沿途材质与出口共用坐标时积分，独立显示也需要它。
+#if defined(NPGS_BH_DISPLAY_ONLY) && !defined(NPGS_BH_SEPARATED)
 const bool SingleFullEvent = false;
 #else
 const bool SingleFullEvent = true;

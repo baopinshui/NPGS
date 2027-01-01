@@ -35,6 +35,20 @@ def check_layout(shader, method):
         offset += sizes[kind]
 
 
+def optimize_separated(shader, work):
+    # Keep the order of floating-point operations in the disk noise lattice.
+    config = (COMPILER / 'OptimizeShaders.cfg').read_text(encoding='utf-8-sig')
+    steps = [line.strip() for line in config.splitlines()
+             if line.startswith('--') and line.strip() != '--redundancy-elimination']
+    optimizer = ['spirv-opt', '--target-env=vulkan1.2', '--max-id-bound=16777215',
+                 '--preserve-interface', '--preserve-bindings']
+    intermediate = work / shader.name
+    subprocess.run([*optimizer, *steps, shader, '-o', intermediate], check=True)
+    subprocess.run([*optimizer, '--compact-ids', '--ssa-rewrite', '--compact-ids',
+                    *steps, '--compact-ids', intermediate, '-o', shader], check=True)
+    subprocess.run(['spirv-val', '--target-env', 'vulkan1.2', shader], check=True)
+
+
 def build_shaders(work):
     result = work / 'compiled'
     result.mkdir()
@@ -50,6 +64,8 @@ def build_shaders(work):
         for stage in ['prepass', 'composite']:
             name = f'BlackHole_{method}_{stage}.frag.spv'
             compile_fragment(folder / f'BlackHole_{stage}.frag.glsl', name, '-DNPGS_BH_' + method.upper())
+            if method == 'separated':
+                optimize_separated(result / name, work)
             check_layout(result / name, method)
 
     compile_fragment(SHADERS / 'ColorBlend.frag.glsl', 'ColorBlend.frag.spv', '-DNPGS_SINGLE_FILE_DEMO')

@@ -25,6 +25,10 @@ FKerrPoint KerrPoint(const glm::dvec3& X, double A, double Sheet, bool Outgoing)
 bool BuildKerrRayFrame(const glm::dvec3& Position, double A, double Q2, double Sheet, bool Outgoing,
                        const glm::dmat4& Frame, glm::mat4& AngularEnergy, glm::vec4& Radial);
 
+// 输入相机在本洞 KS 图中的位置、度规参数 (l, f) 和光学标架，返回六个 Walker-Penrose 分量。
+glm::mat3x4 BuildKerrPolarizationFrame(const glm::dvec3& Position, double A, const glm::dvec4& Kerr,
+                                        const glm::dmat4& Frame, double OpticalScale);
+
 class FGeodesicCamera
 {
     friend struct Npgs::FSceneSnapshotAccess;

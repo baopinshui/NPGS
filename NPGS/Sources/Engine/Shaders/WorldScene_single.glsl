@@ -40,6 +40,22 @@ SingleRayPoint SingleRaySample(RayState state, Kinematics motion)
     return point;
 }
 
+// 域内入射时先将坐标切线的径向分量换成ds，再按单洞核心的KS标架降指标。
+// 径向轴和主方向在同一惯性系中，n·n=Σ/(r²+a²)。
+vec4 SingleFrameCovector(vec4 momentum, KerrData data)
+{
+    vec4 field = data.FieldVector;
+    if (data.RadialFactor != 0.0)
+    {
+        vec4 n = data.RadialVector;
+        float projection = dot(FlatLower(n), momentum) / dot(FlatLower(n), n);
+        momentum += (1.0 / data.InverseScale - 1.0) * projection * n;
+        field += (1.0 - data.InverseScale) * n;
+    }
+    vec4 l = FlatLower(field);
+    return FlatLower(momentum) + data.f * dot(l, momentum) * l;
+}
+
 SingleRayPoint SingleIncidentPoint(WorldRay ray, Kinematics motion, mat3 orientation, out bool outgoing)
 {
     outgoing = true;
@@ -61,73 +77,27 @@ SingleRayPoint SingleIncidentPoint(WorldRay ray, Kinematics motion, mat3 orienta
     else
     {
         BinaryGeometry geometry;
-        ComputeMotionGeometry(ray.Event, motion, vec2(1.0), true, geometry);
-        ComputeMotionGeometry(ray.Event, motion, GeometryFade(geometry), true, geometry);
-        state.P = LowerIndexBinary(ray.Momentum, geometry);
+        ComputeMotionGeometry(ray.Event, motion, geometry);
+        state.P = SingleFrameCovector(ray.Momentum, motion.M1 > 0.0 ? geometry.First : geometry.Second);
     }
     return SingleRaySample(state, motion);
 }
 
-int WorldSinglePolarization()
-{
-    return Scene.CausalSign < 0 && Scene.CameraEnergyScale > 0.0
-        ? iPolarization : 0;
-}
+#include "WorldScene_single_optics.glsl"
 
-// 相机标架与光线共用一次物体换系。热扰动先改变光线，偏振参考轴再投影到新波面。
 void PrepareSingleOptics(inout BlackHoleRay ray, mat3 orientation, float chargeSquared, int crossings, vec2 pixel)
 {
     if (!SingleHoleOptics) return;
     ray.Debug = WorldSingleDebug();
-    ray.Observation.Polarization = WorldSinglePolarization();
     bool camera = WorldSingleCamera(TransportDomain) && crossings == 0;
-    bool haze = camera && iEnableHeatHaze == 1
-        && Scene.CameraTopology.z == 0 && ray.Side > 0.0;
-    if (!haze && ray.Observation.Polarization == 0) return;
+    bool haze;
+    if (!SelectSingleOptics(ray, camera, haze)) return;
 
-    float a = 0.5 * SingleSpin;
-    float q2 = 0.25 * chargeSquared;
     mat4 frame = mat4(transpose(orientation)) * TransportToLocal * Scene.CameraFrame;
-    bool space = Scene.CausalSign > 0;
-    vec4 timeAxis = space ? frame[3] : frame[0];
-    vec4 back = space ? frame[0] : frame[3];
-    vec4 right = frame[1], up = frame[2];
-    // 直接取窗口系数，避免在近类光标架上用大分量之差恢复屏幕方向。
     vec3 view = WorldLensDirection(pixel, Scene.Resolution, Scene.FovRadians, Scene.CausalSign);
-    vec4 sight = view.x * right + view.y * up + view.z * back;
-    if (haze)
-    {
-        SetSingleParameters(SingleSpin, chargeSquared, SingleMassSol, Scene.Quality, 0,
-                            ray.Extension, ray.Grid, ray.Debug, ray.FadeRadius);
-#if !NPGS_BH_LEGACY_MATERIALS
-        InitializeAccretionPhysics();
-#endif
-        vec3 diagnostic;
-        vec3 delta = SingleHazeDeflection(ray.Event.xyz, normalize((sight - timeAxis).xyz),
-                                          SingleAnimationTime, a, q2, iHeatHaze, ray.Debug == 1, diagnostic);
-        ray.AccumColor.rgb += WorldSingleOverlayScale() * diagnostic;
-        if (any(notEqual(delta, vec3(0.0))))
-        {
-            // 在正交标架中重建零光线。类空镜头固定 U 分量，保留分片及观测投影。
-            vec3 d = view + vec3(dot(delta, right.xyz), dot(delta, up.xyz),
-                                  space ? 0.0 : dot(delta, back.xyz)) / Scene.CameraEnergyScale;
-            float scale = space ? length(d) : 1.0;
-            view = normalize(d);
-            sight = view.x * right + view.y * up + view.z * back;
-            ray.Covector = WorldSingleCameraCovector(scale * (timeAxis - sight));
-        }
-    }
-    if (ray.Observation.Polarization == 0) return;
-
-    // 两个 KS 图中共用相同的 Walker-Penrose 缩并，换图的径向项在反对称积中抵消。
-    // 直接在当前图计算，避免为参考轴额外跨越视界换系。
-    vec4 fx = (right - view.x * sight) / (Scene.CameraEnergyScale * length(view.yz));
-    vec4 fy = (up - view.y * sight) / (Scene.CameraEnergyScale * length(view.xz));
-    vec4 fxDown = camera ? WorldSingleCameraCovector(fx) : vec4(fx.xyz, -fx.w);
-    vec4 fyDown = camera ? WorldSingleCameraCovector(fy) : vec4(fy.xyz, -fy.w);
-    float r = KerrSchildRadius(ray.Event.xyz, a, ray.Side);
-    ray.PolarizationX = GetWalkerPenrose(ray.Event, ray.Covector, fxDown, a, q2, r);
-    ray.PolarizationY = GetWalkerPenrose(ray.Event, ray.Covector, fyDown, a, q2, r);
+    if (haze) RefractSingleCamera(ray, frame, chargeSquared, view);
+    if (ray.Observation.Polarization != 0)
+        SetSinglePolarization(ray, frame, chargeSquared, view, camera);
 }
 
 void TraceStationaryBlackHole(inout WorldRay ray)

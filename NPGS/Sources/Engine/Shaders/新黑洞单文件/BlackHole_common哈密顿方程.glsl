@@ -441,11 +441,243 @@ vec2 IntersectKerrEllipsoid(vec3 O, vec3 D, float r, float a) {
     return vec2(t1, t2);
 }
 
+// 从100Rs开始衰减，μ=(2Mr-Q²)w。径向用ds=dr+dw/2，抵消弱场偏折中质量梯度的一阶项。
+// 输入|r|和衰减终止半径，返回(w, dw/d|r|)。两端的一、二阶导数均为0。
+vec2 RadialFade(float radius, float boundary)
+{
+    if (radius <= 100.0)
+        return vec2(1.0, 0.0);
+    if (radius >= boundary)
+        return vec2(0.0);
+
+    float width = boundary - 100.0;
+    float u = (radius - 100.0) / width;
+    float v = (boundary - radius) / width;
+    float v2 = v * v;
+    float weight = v2 * v2 * (1.0 + u * (4.0 + 10.0 * u));
+    float slope = -60.0 * u * u * v2 * v / width;
+    return vec2(weight, slope);
+}
+
+// 返回衰减终止处的BL半径，单位Rs。大盘时取到盘外缘以外1Rs。
+float TransportBoundary()
+{
+    return max(max(iOuterRadiusRs + 1.0, 501.0), iSpin * 2.0);
+}
+
+// 输入有符号的BL半径r，返回(w, dw/dr)。
+vec2 TransportFade(float r)
+{
+    vec2 fade = RadialFade(abs(r), TransportBoundary());
+    return vec2(fade.x, sign(r) * fade.y);
+}
+
+// 把坐标切向量v的径向分量由dr换成ds。n=∂X/∂r，∇r=n/(n·n)。
+// 输入KS位置x、自旋平方、有符号r及dw/dr，返回变换后的空间分量。
+vec3 RadialFrameVector(vec3 v, vec3 x, float a2, float r, float slope)
+{
+    if (slope == 0.0)
+        return v;
+
+    float planar = r / (r * r + a2);
+    vec3 n = vec3(planar * x.x, x.y / r, planar * x.z);
+    return v + (0.5 * slope * dot(n, v) / dot(n, n)) * n;
+}
+
+const float EPS = 1e-16;
+
+// Outgoing转Ingoing时，时间和绕Y轴的方位角之差。
+struct ChartShift
+{
+    float Time;
+    float Phase;
+};
+
+// 标准KN的换系原函数。输入有符号r、M、a和Q²，返回时间和方位角两项。
+ChartShift KerrChartShift(float r, float M, float a, float Q2)
+{
+    float a2 = a * a;
+    float M2 = M * M;
+    precise float Delta = r * r - 2.0 * M * r + a2 + Q2;
+    float delta_disc = M2 - (a2 + Q2);
+    float F_r = 0.0;
+    float g_r = 0.0;
+    float abs_Delta_safe = max(abs(Delta), EPS);
+
+    if (delta_disc > EPS)
+    {
+        // [情形 A: 非极端黑洞]
+        float K = sqrt(delta_disc);
+        float r_plus = M + K;
+        float r_minus = (a2 + Q2) / r_plus;
+
+        float x = r - M;
+        float integral;
+        if (abs(x) > 10.0 * K)
+        {
+            // K很小或|r|很大时，log里的比值趋近于1。展开atanh(K/(r-M))/K。
+            float u = K / x;
+            float u2 = u * u;
+            integral = -2.0 * (1.0 + u2 * (1.0 / 3.0 + u2 * (0.2 + u2 / 7.0))) / x;
+        }
+        else
+        {
+            float frac = abs(r - r_plus) / max(abs(r - r_minus), EPS);
+            integral = log(max(frac, EPS)) / K;
+        }
+        F_r = 2.0 * M * log(abs_Delta_safe) + (2.0 * M2 - Q2) * integral;
+        g_r = a * integral;
+    }
+    else if (delta_disc < -EPS)
+    {
+        // [情形 B: 裸奇点 (无视界)]
+        float K = sqrt(-delta_disc);
+        float integral = -atan(K, r - M) / K;
+        F_r = 2.0 * M * log(abs_Delta_safe) + 2.0 * (2.0 * M2 - Q2) * integral;
+        g_r = 2.0 * a * integral;
+    }
+    else
+    {
+        // [情形 C: 极端黑洞]
+        float rM = r - M;
+        float safe_rM = sign(rM) * max(abs(rM), EPS);
+        if (safe_rM == 0.0)
+            safe_rM = EPS;
+        float ln_rM = log(max(abs(rM), EPS));
+
+        F_r = 4.0 * M * ln_rM - 2.0 * (2.0 * M2 - Q2) / safe_rM;
+        g_r = -2.0 * a / safe_rM;
+    }
+
+    g_r += r == 0.0 ? sign(a) * kPi : 2.0 * atan(a, r);
+    return ChartShift(F_r, g_r);
+}
+
+// 沿|r|从first积到end。side为r的符号，boundary为衰减终止半径。
+// dT/ds=2μ/Δ，dφ/ds=a(dT/ds)/(r²+a²)，返回时间差和绕Y轴的转角。
+vec2 SingleFarShift(float first, float end, float side,
+                    float M, float a, float Q2, float boundary)
+{
+    // 令x=√|r|，dr=2·side·x dx。每段用6点Gauss求积，100到501Rs只需一段。
+    vec2 shift = vec2(0.0);
+    do
+    {
+        float last = min(6.0 * first, end);
+        float left = sqrt(first);
+        float h = 0.5 * (sqrt(last) - left);
+        vec2 integral = vec2(0.0);
+        for (int i = 0; i < 6; ++i)
+        {
+            float node = i < 2 ? 0.238619186083197 : i < 4 ? 0.661209386466265 : 0.932469514203152;
+            float weight = i < 2 ? 0.467913934572691 : i < 4 ? 0.360761573048139 : 0.171324492379170;
+            float x = left + h + ((i & 1) == 0 ? -h : h) * node;
+            float r = side * x * x;
+            vec2 fade = RadialFade(x * x, boundary);
+            float mass = (2.0 * M * r - Q2) * fade.x;
+            float rr = r * r + a * a;
+            float time = weight * x * (1.0 + 0.5 * side * fade.y) * mass / (rr - mass);
+            integral += vec2(time, time / rr);
+        }
+        shift += 4.0 * side * h * vec2(integral.x, a * integral.y);
+        first = last;
+    } while (first < end);
+    return shift;
+}
+
+// 把100Rs处的KN原函数接到衰减层，返回正r外边界处的积分常数。
+ChartShift ChartOrigin(float M, float a, float Q2)
+{
+    ChartShift ref = KerrChartShift(100.0, M, a, Q2);
+    float boundary = TransportBoundary();
+    vec2 tail = SingleFarShift(100.0, boundary, 1.0, M, a, Q2, boundary);
+    return ChartShift(ref.Time + tail.x, ref.Phase + tail.y);
+}
+
+// 测地相机按完整KN给出Outgoing坐标。返回它与光线所用Outgoing坐标的时差和转角。
+ChartShift CameraChartOrigin(float a, float Q2)
+{
+    ChartShift origin = ChartOrigin(CONST_M, a, Q2);
+    float d = CONST_M * CONST_M - (a * a + Q2);
+    // 裸奇点的时间原函数，相机用atan((r-M)/√(-d))，与上式相差π/2。
+    if (d < 0.0)
+        origin.Time += (2.0 * CONST_M * CONST_M - Q2) * kPi / sqrt(-d);
+    return origin;
+}
+
+// Outgoing转Ingoing。在正r外边界令两系的时钟和方位角相同。
+// 输入有符号的r。穿过r=0后，原函数仍用同一积分常数。
+ChartShift RadialChartShift(float r, float M, float a, float Q2)
+{
+    float boundary = TransportBoundary();
+    if (r >= boundary)
+        return ChartShift(0.0, 0.0);
+
+    if (r >= 100.0)
+    {
+        vec2 tail = SingleFarShift(r, boundary, 1.0, M, a, Q2, boundary);
+        return ChartShift(-tail.x, -tail.y);
+    }
+
+    ChartShift origin = ChartOrigin(M, a, Q2);
+    ChartShift shift = KerrChartShift(max(r, -100.0), M, a, Q2);
+    shift.Time -= origin.Time;
+    shift.Phase -= origin.Phase;
+    if (r < -100.0)
+    {
+        vec2 extra = SingleFarShift(100.0, min(-r, boundary), -1.0, M, a, Q2, boundary);
+        shift.Time += extra.x;
+        shift.Phase += extra.y;
+    }
+    return shift;
+}
+
+// 单洞核心中，动量和标架的径向分量都按ds表示。位置仍用r。
+// 输入有符号r，返回(dT/ds,dφ/ds)。
+vec2 ChartSlopes(float r, float M, float a, float Q2)
+{
+    float rr = r * r + a * a;
+    float mass = (2.0 * M * r - Q2) * TransportFade(r).x;
+    float delta = rr - mass;
+    float safeDelta = delta < 0.0 ? -max(abs(delta), EPS) : max(abs(delta), EPS);
+    float time = 2.0 * mass / safeDelta;
+    return vec2(time, time * a / rr);
+}
+
+// 绕自旋轴(+Y)旋转phase弧度。
+vec3 RotateChartDirection(vec3 direction, float phase)
+{
+    float cs = cos(phase);
+    float sn = sin(phase);
+    return vec3(cs * direction.x + sn * direction.z, direction.y, cs * direction.z - sn * direction.x);
+}
+
+// 笛卡尔Kerr-Schild坐标换系，Y轴为自旋轴。
+// 输入空间侧符号Side、M、a、Q²。OutToIn为true时由Outgoing转Ingoing。
+// X为事件(x,y,z,T)，P为协变四动量，二者都在原地更新。
+void transformKerrSchild_YSpin(inout vec4 X, float Side, inout vec4 P, float M, float a, float Q2, bool OutToIn)
+{
+    float mu, sigma;
+    float r = KerrSchildCoordinates(X.xyz, a * a, Side, mu, sigma);
+    vec3 gradient = KerrRadialGradient(X.xyz, r, a * a, mu, 1.0 / sigma);
+
+    ChartShift shift = RadialChartShift(r, M, a, Q2);
+    vec2 slope = ChartSlopes(r, M, a, Q2);
+    float direction = OutToIn ? 1.0 : -1.0;
+
+    // P_T和L_y不变，径向动量的修正沿∇r。
+    float Ly = X.z * P.x - X.x * P.z;
+    P.xyz -= direction * (P.w * slope.x + Ly * slope.y) * gradient;
+    X.xyz = RotateChartDirection(X.xyz, direction * shift.Phase);
+    X.w += direction * shift.Time;
+    P.xyz = RotateChartDirection(P.xyz, direction * shift.Phase);
+}
+
 struct KerrGeometry {
     float r;
     float r2;
     float a2;
-    float f;              
+    float f;
+    vec2  Fade;           // w和dw/dr，各RK节点按自己的r计算
     vec3  grad_r;         
     vec3  grad_f;         
     vec4  l_up;           // l^u = (lx, ly, lz, -1)
@@ -455,9 +687,10 @@ struct KerrGeometry {
     float inv_sigma;      // 1 / (r² + a²μ²)
 };
 
-//fade用于在接近包围盒边界时强行过渡为平直时空。直接乘在f上。下文中gravityfade同。
-
-void ComputeGeometryScalars(vec3 X, float PhysicalSpinA, float PhysicalQ2, float fade, float r_sign, bool isOutgoing, out KerrGeometry geo) {
+// 计算Kerr-Schild度规。输入位置X、a、Q²、质量项的权重fade、r的符号和坐标系。
+// 输出geo中的半径、度规系数和主零方向，梯度另算。
+void ComputeGeometryScalars(vec3 X, float PhysicalSpinA, float PhysicalQ2, float fade,
+                            float r_sign, bool isOutgoing, out KerrGeometry geo) {
     geo.a2 = PhysicalSpinA * PhysicalSpinA;
     
     // 决定流入还是流出
@@ -486,7 +719,7 @@ void ComputeGeometryScalars(vec3 X, float PhysicalSpinA, float PhysicalQ2, float
     geo.inv_sigma = 1.0 / Sigma;
     geo.inv_r2_a2 = 1.0 / (geo.r2 + geo.a2);
     
-    // 修改处：向外/向内仅反转径向成分，保留自旋成分
+    // Outgoing与Ingoing的径向分量反号，自旋项同号。
     float lx = (dirSign * geo.r * X.x - PhysicalSpinA * X.z) * geo.inv_r2_a2;
     float ly = dirSign * geo.mu;
     float lz = (dirSign * geo.r * X.z + PhysicalSpinA * X.x) * geo.inv_r2_a2;
@@ -498,22 +731,33 @@ void ComputeGeometryScalars(vec3 X, float PhysicalSpinA, float PhysicalQ2, float
     geo.f = (2.0 * CONST_M * geo.r - PhysicalQ2) * geo.inv_sigma * fade;
 }
 
+// 计算光线所在处的度规，同时记录淡出函数及其导数。
+// 输入KS空间坐标、黑洞参数、空间侧和坐标系，输出geo。
+void ComputeRayGeometry(vec3 X, float a, float Q2, float side, bool outgoing, out KerrGeometry geo)
+{
+    ComputeGeometryScalars(X, a, Q2, 1.0, side, outgoing, geo);
+    geo.Fade = TransportFade(geo.r);
+    geo.f *= geo.Fade.x;
+}
 
-// 对 y = rμ 和 Σ = r² + a²μ² 求导。沿用本步的 fade，不对淡出系数求导。
-void ComputeGeometryGradients(vec3 X, float PhysicalQ2, float fade, inout KerrGeometry geo, out vec3 grad_mu) {
+// 对y=rμ和Σ=r²+a²μ²求导，f=(2Mr-Q²)w/Σ。
+// 输入KS位置X、Q²和该点的geo，填入grad_r、grad_f，输出grad_mu。
+void ComputeGeometryGradients(vec3 X, float PhysicalQ2, inout KerrGeometry geo, out vec3 grad_mu) {
+    float fade = geo.Fade.x;
+    float slope = (2.0 * CONST_M * geo.r - PhysicalQ2) * geo.Fade.y;
     grad_mu = vec3(-geo.mu * X.x, geo.r * (1.0 - geo.mu * geo.mu), -geo.mu * X.z) * geo.inv_sigma;
 
     if (geo.a2 == 0.0) {
         float inv_r = 1.0 / geo.r;
         geo.grad_r = X * inv_r;
-        float df_dr = (-2.0 * CONST_M + 2.0 * PhysicalQ2 * inv_r) * geo.inv_sigma * fade;
+        float df_dr = ((-2.0 * CONST_M + 2.0 * PhysicalQ2 * inv_r) * fade + slope) * geo.inv_sigma;
         geo.grad_f = df_dr * geo.grad_r;
         return;
     }
 
     geo.grad_r = KerrRadialGradient(X, geo.r, geo.a2, geo.mu, geo.inv_sigma);
     vec3 grad_sigma = 2.0 * (geo.r * geo.grad_r + geo.a2 * geo.mu * grad_mu);
-    geo.grad_f = (2.0 * CONST_M * fade * geo.grad_r - geo.f * grad_sigma) * geo.inv_sigma;
+    geo.grad_f = ((2.0 * CONST_M * fade + slope) * geo.grad_r - geo.f * grad_sigma) * geo.inv_sigma;
 }
 
 //ks系的形式使得度规与矢量的乘法可以优化
@@ -540,116 +784,6 @@ vec4 LowerIndex(vec4 P_contra, KerrGeometry geo) {
     return P_flat + geo.f * L_dot_P * geo.l_down;
 }
 
-//inout换系
-
-// 物理常量与数值容差定义
-const float EPS = 1e-16; // 防止除0和对数域爆炸的安全容差
-
-//
-// 笛卡尔 Kerr-Schild 坐标系 Ingoing/Outgoing 相互变换 (Y轴自旋版)
-// 
-// @param X          inout: 四坐标 (x, y, z, T)  (注：y为自旋轴)
-// @param r_sign     in:    径向符号 (+1.0 或 -1.0)
-// @param P          inout: 协变四动量 (p_x, p_y, p_z, p_T)
-// @param M, a, Q    in:    黑洞三毛参数
-// @param out_to_in  in:    false: In->Out;  true: Out->In
-//
-void transformKerrSchild_YSpin(inout vec4 X, in float r_sign, inout vec4 P, 
-                               in float M, in float a, in float Q2, in bool out_to_in) 
-{
-    // 1. 提取变量
-    float x = X.x, y = X.y, z = X.z, t = X.w;
-    float px = P.x, py = P.y, pz = P.z, pt = P.w;
-    
-    float a2 = a * a;
-    float M2 = M * M;
-
-    // 2. 恢复与相机、光线步进相同的有符号 r 和极角
-    float mu, Sigma;
-    float r = KerrSchildCoordinates(X.xyz, a2, r_sign, mu, Sigma);
-
-    // 3. 计算视界函数 Delta
-    float Delta = r*r - 2.0*M*r + a2 + Q2;
-    float safe_Delta = sign(Delta) * max(abs(Delta), EPS);
-    if (safe_Delta == 0.0) safe_Delta = EPS;
-
-    // 4. 换系时协变动量的修正沿 ∂r/∂xᵢ
-    vec3 grad_r = KerrRadialGradient(X.xyz, r, a2, mu, 1.0 / Sigma);
-
-    // 5. 分析黑洞类型并计算积分函数 F(r) 和 g(r)
-    float delta_disc = M2 - (a2 + Q2); 
-    float F_r = 0.0;
-    float g_r = 0.0;
-    float abs_Delta_safe = max(abs(Delta), EPS);
-
-    if (delta_disc > EPS) {
-        // [情形 A: 非极端黑洞]
-        float K = sqrt(delta_disc);
-        float r_plus = M + K;
-        float r_minus = (a2 + Q2) / r_plus;
-        
-        float frac = abs(r - r_plus) / max(abs(r - r_minus), EPS);
-        float ln_arg = log(max(frac, EPS));
-        float ln_Delta = log(abs_Delta_safe);
-
-        F_r = 2.0 * M * ln_Delta + ((2.0 * M2 - Q2) / K) * ln_arg;
-        g_r = (a / K) * ln_arg;
-        
-    } else if (delta_disc < -EPS) {
-        // [情形 B: 裸奇点 (无视界)]
-        float K = sqrt(-delta_disc);
-        float ln_Delta = log(abs_Delta_safe);
-        float atan_arg = atan((r - M) / K);
-
-        F_r = 2.0 * M * ln_Delta + (2.0 * (2.0 * M2 - Q2) / K) * atan_arg;
-        g_r = (2.0 * a / K) * atan_arg;
-        
-    } else {
-        // [情形 C: 极端黑洞]
-        float rM = r - M;
-        float safe_rM = sign(rM) * max(abs(rM), EPS);
-        if (safe_rM == 0.0) safe_rM = EPS;
-        float ln_rM = log(max(abs(rM), EPS));
-
-        F_r = 4.0 * M * ln_rM - 2.0 * (2.0 * M2 - Q2) / safe_rM;
-        g_r = -2.0 * a / safe_rM;
-    }
-
-    g_r += r == 0.0 ? sign(a) * kPi : 2.0 * atan(a, r);
-    // 6. 计算导数与动量标量 K_p
-    float F_prime = 2.0 * (2.0 * M * r - Q2) / safe_Delta;
-    
-    float g_prime = 2.0 * a / safe_Delta - 2.0 * a / (r * r + a * a);
-
-    // 角动量 Ly (自旋轴为 y，对应的轨道角动量守恒量)
-    float Ly = z * px - x * pz; 
-    float K_p = F_prime * pt + g_prime * Ly;
-
-    // 7. 处理换系方向逻辑
-    float dir = out_to_in ? -1.0 : 1.0; 
-    
-    // 旋转角与时间延迟
-    float angle      = -dir * g_r;
-    float time_shift = -dir * F_r;
-    
-    // 8. 修正空间动量 (利用新的径向梯度)
-    vec3 P_tilde = vec3(px, py, pz) + dir * grad_r * K_p;
-
-    // 9. 旋转矩阵 (作用于 Z-X 平面，绕 Y 轴)
-    float cos_a = cos(angle);
-    float sin_a = sin(angle);
-
-    // 10. 赋值回原变量 (应用 Z-X 平面的旋转和时间偏移)
-    X.x = x * cos_a + z * sin_a; // 原公式的 y'
-    X.y = y;                     // Y 坐标(自旋轴)不变
-    X.z = z * cos_a - x * sin_a; // 原公式的 x'
-    X.w = t + time_shift;
-
-    P.x =   P_tilde.z * sin_a + P_tilde.x * cos_a;
-    P.y =   P_tilde.y;             // P_y(自旋方向动量)不变
-    P.z = - P_tilde.x * sin_a + P_tilde.z * cos_a;
-    P.w = pt;                    // 能量 Pt 不变
-}
 // E=1、L_y=0、Carter Q=0 的中性自由落体观者四速
 vec4 GetFreeFallVelocity(vec3 X, KerrGeometry geo, bool isOutgoing)
 {
@@ -740,7 +874,7 @@ struct ObserverLens {
 // KS 零矢量正交化
 // 三维模式的前三列对应局部 X、Y、Z 轴，最后一列是类时轴。
 // 类时观者沿最后一列，类空观者沿前三列的 N 方向，最后一列为与观者正交的 H。
-// 四维模式直接使用传入的标架，保持原有列序和尺度。
+// 四维模式把传入的KN标架换到光线所用的度规，列序和尺度不变。
 // =============================================================================
 bool GetKSObserverFrame(vec3 X, KerrGeometry geo, int ObserverMode, bool isOutgoing,
                         out mat4 Frame_up, out ObserverLens Lens, out bool CameraSpacelike)
@@ -751,7 +885,13 @@ bool GetKSObserverFrame(vec3 X, KerrGeometry geo, int ObserverMode, bool isOutgo
     // 四维模式沿用外传标架。类空时前两列是横向空间轴，后两列依次为 H、U。
     if (ObserverMode == -1) {
         Frame_up = mat4(ie1_up, ie2_up, ie3_up, iU_up);
-        CameraSpacelike = dot(iU_up, LowerIndex(iU_up, geo)) > 0.0;
+        // l是两套度规共用的零矢量。沿l修正四根轴，保持各轴之间的内积。
+        if (geo.Fade.x != 1.0) {
+            float PhysicalF = (geo.r - iQ2 * CONST_M * CONST_M) * geo.inv_sigma;
+            for (int i = 0; i < 4; ++i)
+                Frame_up[i] += 0.5 * (PhysicalF - geo.f) * dot(geo.l_down, Frame_up[i]) * geo.l_up;
+        }
+        CameraSpacelike = dot(Frame_up[3], LowerIndex(Frame_up[3], geo)) > 0.0;
         return true;
     }
 
@@ -791,8 +931,9 @@ bool GetKSObserverFrame(vec3 X, KerrGeometry geo, int ObserverMode, bool isOutgo
         return true;
     }
 
-    // 3. 指定坐标三速。先在原坐标系中求 V²，再到辅助标架读出纵轴和时间分量。
+    // 3. 输入KS坐标三速dX/dt。把径向分量换成ds/dt，再求四速的模方。
     vec3 Velocity = (ObserverMode == 3) ? -iCameraVelocity.xyz : iCameraVelocity.xyz;
+    Velocity = RadialFrameVector(Velocity, X, geo.a2, geo.r, geo.Fade.y);
     vec4 V_up = vec4(Velocity, 1.0);
     float Projection = dot(geo.l_down, V_up);
     float V_sq = ObserverNormSq(Velocity, geo.f, Projection);
@@ -1130,12 +1271,15 @@ void ApplyHamiltonianCorrection(inout vec4 P, float E, KerrGeometry geo) {
         }
     }
 }
-//哈密顿量时空导数
-State GetDerivativesAnalytic(State S, float PhysicalSpinA, float PhysicalQ2, float fade, bool isOutgoing, inout KerrGeometry geo) {
+
+// 哈密顿方程。输入事件和协变动量S、a、Q²、坐标系和该点的geo。
+// 返回dX/dλ、dP/dλ，同时补齐geo中的梯度。
+State GetDerivativesAnalytic(State S, float PhysicalSpinA, float PhysicalQ2,
+                             bool isOutgoing, inout KerrGeometry geo) {
     State deriv;
     
     vec3 grad_mu;
-    ComputeGeometryGradients(S.X.xyz, PhysicalQ2, fade, geo, grad_mu);
+    ComputeGeometryGradients(S.X.xyz, PhysicalQ2, geo, grad_mu);
     
     float l_dot_P = dot(geo.l_up.xyz, S.P.xyz) + geo.l_up.w * S.P.w;
     
@@ -1166,6 +1310,21 @@ State GetDerivativesAnalytic(State S, float PhysicalSpinA, float PhysicalQ2, flo
     
     vec3 Force = 0.5 * ( (l_dot_P * l_dot_P) * geo.grad_f + (2.0 * geo.f * l_dot_P) * P_dot_grad_l );
     
+    // 设n=∂X/∂r，q=∇r，q·n=1。Kerr-Schild动量p对应的坐标动量为p+(w'/2)(n·p)q。
+    // 将哈密顿方程写回p，w''项抵消。对n求导时，平行于q的项在反对称积里也抵消。
+    if (geo.Fade.y != 0.0)
+    {
+        float h = -geo.Fade.y / (2.0 + geo.Fade.y);
+        float planar = geo.r * geo.inv_r2_a2;
+        vec3 scale = vec3(planar, 1.0 / geo.r, planar);
+        vec3 n = scale * S.X.xyz;
+        vec3 d = scale * S.P.xyz;
+        float radialSpeed = dot(geo.grad_r, deriv.X.xyz);
+        float work = dot(n, Force) + dot(d, deriv.X.xyz);
+        Force += h * (geo.grad_r * work - radialSpeed * d);
+        deriv.X.xyz += (h * radialSpeed) * n;
+    }
+
     deriv.P = vec4(Force, 0.0); 
     
     return deriv;
@@ -1184,45 +1343,46 @@ float GetIntermediateSign(vec4 StartX, vec4 CurrentX, float CurrentSign, float P
     return CurrentSign;
 }
 
-//Rk4，第一步复用外部结果
+// RK4复用本步的k1。各节点按自己的r计算w和dw/dr，过盘时一并更新r的符号。
+// 原地更新X、P、r_sign，输出终点的finalGeo，返回k4。
 State StepGeodesicRK4_Optimized(
     inout vec4 X, inout vec4 P, 
     float E, float dt, 
-    float PhysicalSpinA, float PhysicalQ2, float fade, inout float r_sign,
+    float PhysicalSpinA, float PhysicalQ2, inout float r_sign,
     bool isOutgoing,     
     out KerrGeometry finalGeo, 
     State k1
 ) {
-    State s0; s0.X = X; s0.P = P;
+    State s0 = State(X, P);
     // k2 Step
     State s1; 
     s1.X = s0.X + 0.5 * dt * k1.X; 
     s1.P = s0.P + 0.5 * dt * k1.P;
     float sign1 = GetIntermediateSign(s0.X, s1.X, r_sign, PhysicalSpinA);
     KerrGeometry geo1;
-    ComputeGeometryScalars(s1.X.xyz, PhysicalSpinA, PhysicalQ2, fade, sign1, isOutgoing, geo1);
-    State k2 = GetDerivativesAnalytic(s1, PhysicalSpinA, PhysicalQ2, fade, isOutgoing, geo1);
+    ComputeRayGeometry(s1.X.xyz, PhysicalSpinA, PhysicalQ2, sign1, isOutgoing, geo1);
+    State k2 = GetDerivativesAnalytic(s1, PhysicalSpinA, PhysicalQ2, isOutgoing, geo1);
     // k3 Step
     State s2; 
     s2.X = s0.X + 0.5 * dt * k2.X; 
     s2.P = s0.P + 0.5 * dt * k2.P;
     float sign2 = GetIntermediateSign(s0.X, s2.X, r_sign, PhysicalSpinA);
     KerrGeometry geo2;
-    ComputeGeometryScalars(s2.X.xyz, PhysicalSpinA, PhysicalQ2, fade, sign2, isOutgoing, geo2);
-    State k3 = GetDerivativesAnalytic(s2, PhysicalSpinA, PhysicalQ2, fade, isOutgoing, geo2);
+    ComputeRayGeometry(s2.X.xyz, PhysicalSpinA, PhysicalQ2, sign2, isOutgoing, geo2);
+    State k3 = GetDerivativesAnalytic(s2, PhysicalSpinA, PhysicalQ2, isOutgoing, geo2);
     // k4 Step
     State s3; 
     s3.X = s0.X + dt * k3.X; 
     s3.P = s0.P + dt * k3.P;
     float sign3 = GetIntermediateSign(s0.X, s3.X, r_sign, PhysicalSpinA);
     KerrGeometry geo3;
-    ComputeGeometryScalars(s3.X.xyz, PhysicalSpinA, PhysicalQ2, fade, sign3, isOutgoing, geo3);
-    State k4 = GetDerivativesAnalytic(s3, PhysicalSpinA, PhysicalQ2, fade, isOutgoing, geo3);
+    ComputeRayGeometry(s3.X.xyz, PhysicalSpinA, PhysicalQ2, sign3, isOutgoing, geo3);
+    State k4 = GetDerivativesAnalytic(s3, PhysicalSpinA, PhysicalQ2, isOutgoing, geo3);
     vec4 finalX = s0.X + (dt / 6.0) * (k1.X + 2.0 * k2.X + 2.0 * k3.X + k4.X);
     vec4 finalP = s0.P + (dt / 6.0) * (k1.P + 2.0 * k2.P + 2.0 * k3.P + k4.P);
     
     r_sign = GetIntermediateSign(s0.X, finalX, r_sign, PhysicalSpinA);
-    ComputeGeometryScalars(finalX.xyz, PhysicalSpinA, PhysicalQ2, fade, r_sign, isOutgoing, finalGeo);
+    ComputeRayGeometry(finalX.xyz, PhysicalSpinA, PhysicalQ2, r_sign, isOutgoing, finalGeo);
     ApplyHamiltonianCorrection(finalP, E, finalGeo);
     X = finalX;
     P = finalP;
@@ -1232,14 +1392,14 @@ State StepGeodesicRK4_Optimized(
 // RK4 的端点导数同时用于三阶嵌入误差和下一步 k1，不增加每步求导次数。
 void StepGeodesicAdaptive(
     inout vec4 X, inout vec4 P, float E, float dt, inout float NextStep,
-    float a, float Q2, float fade, inout float r_sign, bool isOutgoing,
+    float a, float Q2, inout float r_sign, bool isOutgoing,
     float DistRing, float Tolerance, inout State k1, out KerrGeometry finalGeo
 ) {
     float PositionScaleSq = max(DistRing * DistRing, 1e-20);
     float MomentumScaleSq = max(dot(P, P), 1e-20);
-    State k4 = StepGeodesicRK4_Optimized(X, P, E, dt, a, Q2, fade, r_sign, isOutgoing, finalGeo, k1);
-    State Endpoint; Endpoint.X = X; Endpoint.P = P;
-    State k5 = GetDerivativesAnalytic(Endpoint, a, Q2, fade, isOutgoing, finalGeo);
+    State k4 = StepGeodesicRK4_Optimized(X, P, E, dt, a, Q2, r_sign, isOutgoing, finalGeo, k1);
+    State Endpoint = State(X, P);
+    State k5 = GetDerivativesAnalytic(Endpoint, a, Q2, isOutgoing, finalGeo);
     vec4 ErrorX = (dt / 6.0) * (k4.X - k5.X);
     vec4 ErrorP = (dt / 6.0) * (k4.P - k5.P);
     float Error = sqrt(max(dot(ErrorX, ErrorX) / PositionScaleSq, dot(ErrorP, ErrorP) / MomentumScaleSq));
@@ -5077,8 +5237,8 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
     float InnerHorizonR = HorizonRadii.y;
     bool  bIsNakedSingularity = HorizonDiscrim < 0.0;
 
-    // 包围球
-    float RaymarchingBoundary = max(max(iOuterRadiusRs + 1.0, 501.0),iSpin*2.0);
+    // BL半径等值面是扁球面，取赤道半径作包围球半径。
+    float RaymarchingBoundary = length(vec2(TransportBoundary(), PhysicalSpinA));
     float BackgroundShiftMax = 2.0;
     float ShiftMax = 1.0; //吸积盘亮度最大值
     float CurrentUniverseSign = iUniverseSign;
@@ -5119,13 +5279,10 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
     }
 
     float DistanceToBlackHole = length(RayPosLocal);
-    float GravityFade = CubicInterpolate(clamp(1.0 - (DistanceToBlackHole - 100.0)
-                                              / (RaymarchingBoundary - 100.0), 0.0, 1.0));
 
     // 先在相机事件处判定 U 的因果类型，再选取针孔或双曲视场。
     KerrGeometry CameraGeo;
-    ComputeGeometryScalars(RayPosLocal, PhysicalSpinA, PhysicalQ2, GravityFade,
-                           CurrentUniverseSign, isoutgoing, CameraGeo);
+    ComputeRayGeometry(RayPosLocal, PhysicalSpinA, PhysicalQ2, CurrentUniverseSign, isoutgoing, CameraGeo);
 
     // 在相机处构造标架。沿途计算频移和偏振只需传递接收端的量。
     mat4 CameraFrame_up;
@@ -5167,10 +5324,9 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
         float Speed = length(Tangent.xyz);
         RayDir = -Tangent.xyz / Speed;
 
-        float Radius = RaymarchingBoundary - 1.0;
         float b = dot(RayPosLocal, RayDir);
         vec3 Closest = RayPosLocal - b * RayDir;
-        float Delta = Radius * Radius - dot(Closest, Closest);
+        float Delta = RaymarchingBoundary * RaymarchingBoundary - dot(Closest, Closest);
         if (Delta < 0.0 || b >= 0.0) {
             bShouldContinueMarchRay = false;
             bWaitCalBack = true;
@@ -5178,7 +5334,6 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
             float HalfChord = sqrt(Delta);
             RayPosLocal = Closest - HalfChord * RayDir;
             X = vec4(RayPosLocal, (b + HalfChord) * Tangent.w / Speed);
-            GravityFade = CubicInterpolate(clamp(1.0 - (Radius - 100.0) / (RaymarchingBoundary - 100.0), 0.0, 1.0));
         }
     }
 
@@ -5395,6 +5550,14 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
         res.CurrentSign = CurrentUniverseSign;
         res.AccumColor.a = 1.0;
         return res;
+    }
+    if (isoutgoing && iObserverMode == -1)
+    {
+        // 以正r外边界为零点。时间平移，方位角连同动量一起旋转。
+        ChartShift origin = CameraChartOrigin(PhysicalSpinA, PhysicalQ2);
+        X.w += origin.Time;
+        X.xyz = RotateChartDirection(X.xyz, origin.Phase);
+        P_cov.xyz = RotateChartDirection(P_cov.xyz, origin.Phase);
     }
     float E_conserved = -P_cov.w;
 
@@ -5719,15 +5882,16 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
     vec4 LastP_cov_ingoing = P_cov_ingoing;
     // ----------------------------------------
     KerrGeometry geo;
-    ComputeGeometryScalars(X.xyz, PhysicalSpinA, PhysicalQ2, GravityFade, CurrentUniverseSign, isoutgoing, geo);
+    ComputeRayGeometry(X.xyz, PhysicalSpinA, PhysicalQ2, CurrentUniverseSign, isoutgoing, geo);
     State InitialState; InitialState.X = X; InitialState.P = P_cov;
-    State k1 = GetDerivativesAnalytic(InitialState, PhysicalSpinA, PhysicalQ2, GravityFade, isoutgoing, geo);
+    State k1 = GetDerivativesAnalytic(InitialState, PhysicalSpinA, PhysicalQ2, isoutgoing, geo);
     float NextStep = 0.1 * length(vec2(length(X.xz) - abs(PhysicalSpinA), X.y)) / max(length(k1.X) * iQuality, 1e-9);
     float IntegrationTolerance = max(1e-5 / pow(max(iQuality, 1.0), 4.0), 2e-8);//这里我有疑问rk4单步误差不是步长五次方而不是四次方吗？解释一下怎么回事
     while (bShouldContinueMarchRay)
     {
         DistanceToBlackHole = length(X.xyz);
-        if (DistanceToBlackHole > RaymarchingBoundary)
+        bool enteringBoundary = Count == 0 && dot(X.xyz, k1.X.xyz) > 0.0;
+        if (DistanceToBlackHole > RaymarchingBoundary && !enteringBoundary)
         { 
             bShouldContinueMarchRay = false; 
             bWaitCalBack = true; 
@@ -5759,7 +5923,9 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
         if (Count > 0 && CurrentDr * LastDr < 0.0) RadialTurningCounts++;
         if (Count==0) lastR = geo.r;
 
-        //if ((iWhitehole == 1|| (CameraStartR>(EventHorizonR+0.1)&& iGrid==0)|| bIsNakedSingularity||iMu>2.0)&&(geo.r>0.3*InnerHorizonR || bIsNakedSingularity))
+        // 两系间四矢量的1范数之比至多为√2+2(1+√2)|f|/(1-|f|)。
+        // |f|≤0.1时达不到下面的两倍换系条件。
+        if (abs(geo.f) > 0.1)
         {
             vec4 P_contra = RaiseIndex(P_cov, geo);
             float current_Sum = dot(abs(P_contra), vec4(1.0));
@@ -5769,7 +5935,7 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
             transformKerrSchild_YSpin(test_X, CurrentUniverseSign, test_P, CONST_M, PhysicalSpinA, PhysicalQ2, isoutgoing);
             
             KerrGeometry test_geo;
-            ComputeGeometryScalars(test_X.xyz, PhysicalSpinA, PhysicalQ2, GravityFade, CurrentUniverseSign, !isoutgoing, test_geo);
+            ComputeRayGeometry(test_X.xyz, PhysicalSpinA, PhysicalQ2, CurrentUniverseSign, !isoutgoing, test_geo);
             
             vec4 test_P_contra = RaiseIndex(test_P, test_geo);
             float test_Sum = dot(abs(test_P_contra), vec4(1.0));
@@ -5782,7 +5948,7 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
                 geo = test_geo;
                 s0.X = X; 
                 s0.P = P_cov;
-                k1 = GetDerivativesAnalytic(s0, PhysicalSpinA, PhysicalQ2, GravityFade, isoutgoing, geo);
+                k1 = GetDerivativesAnalytic(s0, PhysicalSpinA, PhysicalQ2, isoutgoing, geo);
                 CurrentDr = dot(geo.grad_r, k1.X.xyz);
                 shiftinout = true;
 
@@ -5856,7 +6022,6 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
         LastP_cov_ingoing = P_cov_ingoing; // [新增] 缓存步进前的协变四动量
         // --------------------------------------------------
 
-        GravityFade = CubicInterpolate(max(min(1.0 - ( DistanceToBlackHole - 100.0) / (RaymarchingBoundary - 100.0), 1.0), 0.0));
         
         vec4 P_contra_step = RaiseIndex(P_cov, geo);
         float Pdangerous=10000.0*max(1.0,pow(0.5/max(abs(iSpin),1e-6),3.0));
@@ -5869,7 +6034,9 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
         }
 
         KerrGeometry finalGeo;
-        StepGeodesicAdaptive(X, P_cov, E_conserved, -dLambda / iQuality, NextStep, PhysicalSpinA, PhysicalQ2, GravityFade, CurrentUniverseSign, isoutgoing, DistRing, IntegrationTolerance, k1, finalGeo);
+        StepGeodesicAdaptive(X, P_cov, E_conserved, -dLambda / iQuality, NextStep,
+                             PhysicalSpinA, PhysicalQ2, CurrentUniverseSign, isoutgoing,
+                             DistRing, IntegrationTolerance, k1, finalGeo);
 
 
         // 大概在这里分界，上面的内容基本上对 inout 不敏感，比如半径。
@@ -6014,7 +6181,7 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
     vec3 Direction = vec3(0.0);
     if (bWaitCalBack && Result.Transmission > 0.0) {
         KerrGeometry geo_sky;
-        ComputeGeometryScalars(X_ingoing.xyz, PhysicalSpinA, PhysicalQ2, GravityFade, CurrentUniverseSign, false, geo_sky); // 假定已经足够远，GravityFade取1即可，f会自然趋于0
+        ComputeRayGeometry(X_ingoing.xyz, PhysicalSpinA, PhysicalQ2, CurrentUniverseSign, false, geo_sky);
         vec4 P_up_sky = RaiseIndex(P_cov_ingoing, geo_sky);
         
         // 天空盒方向使用Ingoing系局部动量方向

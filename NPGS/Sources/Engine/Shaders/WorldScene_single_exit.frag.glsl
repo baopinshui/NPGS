@@ -36,6 +36,7 @@ void main()
                 mat3 orientation = SingleRayOrientation(TransportSpin);
                 vec4 event = work.Event;
                 vec4 covector = work.Covector;
+                SingleFadeRadius = WorldFadeRadiusRs();
                 if (work.End.y == 0)
                     transformKerrSchild_YSpin(event, work.Radiance.w, covector, 0.5,
                         0.5 * work.Parameters.x, 0.25 * work.Parameters.y, false);

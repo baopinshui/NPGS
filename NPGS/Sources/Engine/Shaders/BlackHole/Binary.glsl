@@ -16,8 +16,13 @@ bool BinaryCaptured(BinaryGeometry geometry)
 // 用 k^t 区分光锥两支要求 D = -det(g^μν) > 0 且 g^tt < 0。带电时 f 可以为负。
 bool BinaryTimeSliceValid(BinaryGeometry geometry)
 {
-    float t1 = geometry.First.NullVector.w;
-    float t2 = geometry.Second.NullVector.w;
+    if (HasRadialScale(geometry))
+    {
+        mat4 metric = BinaryInverseMetric(geometry);
+        return metric[3][3] < 0.0 && determinant(metric) < 0.0;
+    }
+    float t1 = geometry.First.FieldVector.w;
+    float t2 = geometry.Second.FieldVector.w;
     float inverseTT = -1.0 - geometry.First.f * t1 * t1 - geometry.Second.f * t2 * t2;
     float determinant = GetBinaryMetricFactors(geometry).Determinant;
     return inverseTT < 0.0 && determinant > 0.0;
@@ -45,8 +50,7 @@ void TraceBinaryBlackHole(inout BinaryRayState ray, bool covariantInput, int max
     RayState state;
     state.X = ray.Event;
     BinaryGeometry geometry;
-    ComputeBinaryGeometry(state.X, vec2(1.0), geometry);
-    RefreshGeometryFade(BinaryGeometryFade(geometry), geometry);
+    ComputeBinaryGeometry(state.X, geometry);
     SYS.m = geometry.Motion.M1 + geometry.Motion.M2;
     if (geometry.First.f != 0.0 || geometry.Second.f != 0.0)
     {
@@ -83,7 +87,6 @@ void TraceBinaryBlackHole(inout BinaryRayState ray, bool covariantInput, int max
         }
 
         vec4 previousEvent = state.X;
-        vec4 previousCovector = state.P;
 #ifdef NPGS_WORLD_RAY
         vec3 previousDirection = derivative.X.xyz;
 #endif
@@ -105,8 +108,8 @@ void TraceBinaryBlackHole(inout BinaryRayState ray, bool covariantInput, int max
         {
             // 平直外壳中按两端已有运动学插值球心/半径，一次解析求出离开根。
             float fraction = BlackHoleBoundaryFraction(previousBoundary, boundary);
-            vec4 exitCovector = mix(previousCovector, state.P, fraction);
-            localMomentum = ray.FlatValid ? ray.FlatMomentum : LocalFlatMomentum(exitCovector, geometry);
+            // 出界后的动量已在平直外壳中，沿用末端值。
+            localMomentum = ray.FlatValid ? ray.FlatMomentum : LocalFlatMomentum(state.P, geometry);
             // 一步跨入平直外壳时，交点动量不会再经过循环入口。
             if (entrySign * localMomentum.w < 0.0)
             {
@@ -122,6 +125,8 @@ void TraceBinaryBlackHole(inout BinaryRayState ray, bool covariantInput, int max
 #endif
             geometry.First.f = 0.0;
             geometry.Second.f = 0.0;
+            geometry.First.RadialFactor = 0.0;
+            geometry.Second.RadialFactor = 0.0;
             if (!ray.FlatValid)
             {
                 setExitFlatOrigin = true;
@@ -132,22 +137,22 @@ void TraceBinaryBlackHole(inout BinaryRayState ray, bool covariantInput, int max
             break;
         }
 
-        bool currentFlat = all(equal(BinaryGeometryFade(geometry), vec2(0.0)));
+        bool currentFlat = geometry.First.Fade == 0.0 && geometry.Second.Fade == 0.0;
         if (!currentFlat)
         {
             ray.FlatValid = false;
         }
         else
         {
-            // 成员淡出外缘已经越过；不因本步旧 f 再走一轮带残余引力的 RK4。
+            // 两项均已退为平直，记录直线段的起点和动量。
             localMomentum = ray.FlatValid ? ray.FlatMomentum : LocalFlatMomentum(state.P, geometry);
             state.P = FlatLower(localMomentum);
             derivative.X = localMomentum;
             derivative.P = vec4(0.0);
             geometry.First.f = 0.0;
             geometry.Second.f = 0.0;
-            geometry.First.GradF = vec3(0.0);
-            geometry.Second.GradF = vec3(0.0);
+            geometry.First.RadialFactor = 0.0;
+            geometry.Second.RadialFactor = 0.0;
             geometry.LowerFirst = 0.0;
             geometry.LowerSecond = 0.0;
             geometry.LowerCross = 0.0;

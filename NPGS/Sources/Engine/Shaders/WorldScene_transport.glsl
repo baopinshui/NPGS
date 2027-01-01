@@ -7,102 +7,7 @@
 #include "WorldScene_footprint.glsl"
 #include "WorldScene_volume.glsl"
 #include "WorldScene_motion.glsl"
-#include "BlackHoleSingleParameters.glsl"
-
-WorldSingleMaterial CurrentWorldMaterial;
-WorldDenseSurface CurrentDenseSurface;
-vec3 SingleSurfaceAxis;
-bool SingleHoleOptics;
-
-
-void SetWorldMaterial(int domain)
-{
-    WorldDomain object = WorldReadDomain(domain);
-    CurrentWorldMaterial = object.Material;
-    SingleHoleOptics = object.Motion != WorldBinaryMemberMotion;
-    CurrentDenseSurface = WorldDenseSurface(iDensestarsurfaceR, 6000.0, 0.0, 0.0);
-    SingleSurfaceAxis = vec3(0.0, 1.0, 0.0);
-    uint source = WorldDomainCatalogSource(domain);
-    if (source != 0xffffffffu)
-    {
-        CatalogStar star = CatalogRepresentCompact(WorldSkyRootStar(source));
-        SingleHoleOptics = SingleHoleOptics && int(star.Properties.x) != 3;
-        CurrentDenseSurface = CatalogMaterials[WorldCatalogMaterialIndex(star)].Surface;
-        SingleSurfaceAxis = star.SpinAxis.xyz;
-    }
-    if (CurrentWorldMaterial.Enabled != 0.0) return;
-    CurrentWorldMaterial.InnerRadius = iInterRadiusRs;
-    CurrentWorldMaterial.OuterRadius = iOuterRadiusRs;
-    CurrentWorldMaterial.Thickness = iThinRs;
-    CurrentWorldMaterial.Flare = iHopper;
-    CurrentWorldMaterial.AccretionRate = iAccretionRate;
-    CurrentWorldMaterial.DiskBrightness = iBrightmut;
-    CurrentWorldMaterial.DiskOpacity = iDarkmut;
-    CurrentWorldMaterial.DiskSaturation = iSaturation;
-    CurrentWorldMaterial.JetBrightness = iJetBrightmut;
-    CurrentWorldMaterial.JetSaturation = iJetSaturation;
-    CurrentWorldMaterial.MaterialCharge = iMu;
-    CurrentWorldMaterial.PhotonRingBoost = iPhotonRingBoost;
-    CurrentWorldMaterial.Reddening = iReddening;
-    CurrentWorldMaterial.RedshiftColor = iRedShiftColorExponent;
-    CurrentWorldMaterial.RedshiftIntensity = iRedShiftIntensityExponent;
-}
-
-#define iDensestarsurfaceR CurrentDenseSurface.Radius
-#define NPGS_DENSE_SURFACE_TEMPERATURE CurrentDenseSurface.Temperature
-#define iInterRadiusRs CurrentWorldMaterial.InnerRadius
-#define iOuterRadiusRs CurrentWorldMaterial.OuterRadius
-#define iThinRs CurrentWorldMaterial.Thickness
-#define iHopper CurrentWorldMaterial.Flare
-#define iAccretionRate CurrentWorldMaterial.AccretionRate
-#define iBrightmut CurrentWorldMaterial.DiskBrightness
-#define iDarkmut CurrentWorldMaterial.DiskOpacity
-#define iSaturation CurrentWorldMaterial.DiskSaturation
-#define iJetBrightmut CurrentWorldMaterial.JetBrightness
-#define iJetSaturation CurrentWorldMaterial.JetSaturation
-#define iMu CurrentWorldMaterial.MaterialCharge
-#define iPhotonRingBoost CurrentWorldMaterial.PhotonRingBoost
-#define iReddening CurrentWorldMaterial.Reddening
-#define iRedShiftColorExponent CurrentWorldMaterial.RedshiftColor
-#define iRedShiftIntensityExponent CurrentWorldMaterial.RedshiftIntensity
-#define NPGS_BH_WORLD_RAY
-#define CubicInterpolate SingleMaterialCubicInterpolate
-#define WavelengthToRgb SingleMaterialWavelengthToRgb
-// 演示的网格与诊断按旧显示值给出，写入 HDR 场景前抵消 DemoDisplay 的曝光。
-#define NPGS_BH_OVERLAY_SCALE WorldSingleOverlayScale()
-#define NPGS_SIGNED_CAMERA (Scene.CameraTopology.x != 0 || SingleExtension != 0)
-#include "BlackHole/SingleHamilton.glsl"
-#undef NPGS_SIGNED_CAMERA
-#undef NPGS_BH_OVERLAY_SCALE
-#undef WavelengthToRgb
-#undef CubicInterpolate
-#undef NPGS_BH_WORLD_RAY
-#undef iDensestarsurfaceR
-#undef NPGS_DENSE_SURFACE_TEMPERATURE
-#undef iInterRadiusRs
-#undef iOuterRadiusRs
-#undef iThinRs
-#undef iHopper
-#undef iAccretionRate
-#undef iBrightmut
-#undef iDarkmut
-#undef iSaturation
-#undef iJetBrightmut
-#undef iJetSaturation
-#undef iMu
-#undef iPhotonRingBoost
-#undef iReddening
-#undef iRedShiftColorExponent
-#undef iRedShiftIntensityExponent
-#undef iGrid
-#undef iInWhichUniverse
-#undef iSpin
-#undef iBlackHoleMassSol
-#undef iQ2
-#undef iQuality
-#undef iDEBUG
-#undef iWhitehole
-#undef iEnableShadowCulling
+#include "WorldScene_single_core.glsl"
 #define iQuality Scene.Quality
 #include "BlackHole/Geometry.glsl"
 #include "BlackHole/HamiltonRK4.glsl"
@@ -123,7 +28,7 @@ BlackHoleBoundary DomainBoundary(vec4 event, Kinematics motion)
     float mass = first ? motion.InteractionMass.x : motion.InteractionMass.y;
     // 单洞判定与共动笛卡尔淡出球一致，世界等 t 面为 Lorentz 收缩椭球。
     vec3 local = WorldBoost(vec4(event.xyz - center, 0.0), velocity).xyz;
-    return BlackHoleBoundary(local, WorldSingleBoundary(mass, first ? motion.a1_up : motion.a2_up, TransportDomain));
+    return BlackHoleBoundary(local, WorldSingleBoundary(mass, first ? motion.a1_up : motion.a2_up));
 }
 
 float DomainClearance(vec4 event, Kinematics motion)
@@ -143,7 +48,7 @@ BlackHoleBoundary WorldQueryBoundary(vec4 event, vec4 eventLow, Kinematics motio
     vec3 velocity = first ? motion.V1_up : motion.V2_up;
     float mass = first ? motion.InteractionMass.x : motion.InteractionMass.y;
     return BlackHoleBoundary(WorldBoost(vec4(relative, 0.0), velocity).xyz,
-        WorldSingleBoundary(mass, first ? motion.a1_up : motion.a2_up, TransportDomain));
+        WorldSingleBoundary(mass, first ? motion.a1_up : motion.a2_up));
 }
 
 float WorldCenterPixelWidth(vec3 center, vec3 centerLow)
@@ -326,8 +231,7 @@ bool WorldDomainEntry(vec4 event, vec4 eventLow, vec4 momentum, int domain, bool
             {
                 localDirection = WorldBoost(direction, motion.V1_up).xyz;
                 if (!(dot(localDirection, localDirection) > 0.0)) return false;
-                // 入射点留在外边界内 1 Rs；小源材质支持域与其他单洞一致。
-                radius = WorldSingleBoundary(motion.M1, motion.a1_up, domain) - 2.0 * motion.M1;
+                radius = WorldSingleBoundary(motion.M1, motion.a1_up);
                 float width = 2.0 * WorldCenterPixelWidth(motion.X1_up, centerLow);
                 filtered = radius < width && (WorldSingleContent(domain) & 1) != 0;
                 if (filtered) radius += width;
@@ -337,7 +241,9 @@ bool WorldDomainEntry(vec4 event, vec4 eventLow, vec4 momentum, int domain, bool
         }
         if (stage == 1 || stage == 4)
         {
-            if (length(boundary.Offset) - boundary.Radius < -0.001)
+            // 球面上的入射光线从当前事件开始，出射光线留给外部传播。
+            float gap = length(boundary.Offset) - boundary.Radius;
+            if (gap < -0.001 || (inertial && gap <= 0.0 && dot(boundary.Offset, localDirection) < 0.0))
             {
                 distance = distanceLow = 0.0;
                 return true;
@@ -388,6 +294,8 @@ bool WorldDomainEntry(vec4 event, vec4 eventLow, vec4 momentum, int domain, bool
                 continue;
             }
         }
+        if (inertial && !filtered && allowInside && dot(originalOffset, localDirection) < 0.0)
+            return distance >= 0.0;
         // 扩大的材质支持域可包含起点；实际引力边界没有扩大。
         if (distance <= 0.001 && (inertial ? filtered && dot(originalOffset, localDirection) < 0.0
             : padding > 0.0 && anchorDistance > 0.0))
@@ -555,7 +463,7 @@ void SetWorldBlackHoleChart(int domain, vec4 event, vec4 eventLow)
     TransportMass = first ? motion.M1 : motion.M2;
     TransportChargeSquared = WorldSingleChargeSquared(motion);
     TransportSpin = first ? motion.a1_up : motion.a2_up;
-    TransportBoundaryRadius = WorldSingleBoundary(TransportMass, TransportSpin, domain);
+    TransportBoundaryRadius = WorldSingleBoundary(TransportMass, TransportSpin);
     if (object.Motion == WorldBinaryMotion)
     {
         TransportBoundaryRadius *= 1.5;
@@ -702,23 +610,7 @@ bool PrepareWorldCompactSource(int domain, WorldRay ray, out WorldCompactSourceS
 #endif
 }
 
-void WorldBindDomainRay(int domain, inout WorldRay ray)
-{
-    uint system = WorldDomainSystem(domain);
-    WorldObservationSystem = ray.ObservationSystem;
-    if (system != 0u && system == ray.ObservationSystem) return;
-    vec4 origin = ray.FlatLine.Valid ? ray.FlatLine.Origin : ray.Event;
-    vec4 originLow = ray.FlatLine.Valid ? ray.FlatLine.OriginLow : ray.EventLow;
-    vec4 previous = ray.Event, previousLow = ray.EventLow;
-    WorldObservationBinding binding = WorldPrepareObservationBinding(domain, WorldReadDomain(domain));
-    WorldBindObservationEvent(binding, origin, originLow, ray.Momentum, ray.Event, ray.EventLow);
-    // 仅平移时间标签；空间路径和四动量不变，平直锚点仍描述同一入射光线。
-    WorldAddOffset(ray.FlatLine.Origin, ray.FlatLine.OriginLow, vec4(0.0, 0.0, 0.0, -previous.w));
-    WorldAddOffset(ray.FlatLine.Origin, ray.FlatLine.OriginLow, vec4(0.0, 0.0, 0.0, -previousLow.w));
-    WorldAddOffset(ray.FlatLine.Origin, ray.FlatLine.OriginLow, vec4(0.0, 0.0, 0.0, ray.Event.w));
-    WorldAddOffset(ray.FlatLine.Origin, ray.FlatLine.OriginLow, vec4(0.0, 0.0, 0.0, ray.EventLow.w));
-    ray.ObservationSystem = WorldObservationSystem = system;
-}
+#include "WorldScene_domain_ray.glsl"
 
 void TraceWorldDomain(int domain, inout WorldRay ray)
 {

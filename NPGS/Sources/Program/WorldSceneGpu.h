@@ -143,6 +143,7 @@ struct alignas(sizeof(Scalar) * 4) TWorldSceneParameters
     glm::vec<3, Scalar> CameraSinglePosition{0.0};
     Scalar BackgroundShiftMax = 100.0;
     glm::vec<4, Scalar> CameraKerr{0.0};
+    glm::mat<3, 4, Scalar> CameraPenrose{0.0}; // 相机标架中 (0i, jk) 的实部和虚部。
 
     bool OtherUniverse() const { return CameraTopology.y < 0 || CameraTopology.z != 0; }
 };
@@ -179,6 +180,7 @@ TWorldSceneParameters<Scalar> SceneParameterCast(const TWorldSceneParameters<Oth
     Result.CameraSinglePosition = Source.CameraSinglePosition;
     Result.BackgroundShiftMax = Scalar(Source.BackgroundShiftMax);
     Result.CameraKerr = Source.CameraKerr;
+    Result.CameraPenrose = Source.CameraPenrose;
     Result.MaterialSecondsHigh = Scalar(Source.MaterialSecondsHigh);
     Result.MaterialSecondsLow = Scalar(Source.MaterialSecondsLow);
     Result.CatalogSources = Source.CatalogSources;
@@ -211,7 +213,8 @@ static_assert(offsetof(FWorldSceneGpu, CameraTopology) == 2176);
 static_assert(offsetof(FWorldSceneGpu, CameraSinglePosition) == 2192);
 static_assert(offsetof(FWorldSceneGpu, BackgroundShiftMax) == 2204);
 static_assert(offsetof(FWorldSceneGpu, CameraKerr) == 2208);
-static_assert(sizeof(FWorldSceneGpu) == 2224);
+static_assert(offsetof(FWorldSceneGpu, CameraPenrose) == 2224);
+static_assert(sizeof(FWorldSceneGpu) == 2272);
 
 void SetMaterialTime(FWorldSceneGpu& Parameters, double Seconds);
 

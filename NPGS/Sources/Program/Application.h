@@ -108,7 +108,8 @@ private:
         bool Separated = false;
         bool Extended = false;
 
-        double OpticalFactor(const FKerrPoint& Point, const glm::dvec3& Position) const;
+        double OpticalFactor(const FKerrPoint& Point) const;
+        void ChangeOutgoingOrigin(glm::dvec4& Event, glm::dmat4& Frame, bool ToOptical) const;
     };
 #ifdef NPGS_SINGLE_FILE_DEMO
     void UploadDemoFrame(const FSingleCameraFrame& Single, const World::FWorldObserver& Observer,
@@ -116,7 +117,7 @@ private:
 #endif
     std::optional<FSingleCameraFrame> SingleCameraFrame() const;
     std::optional<FSingleCameraFrame> ReadSingleDemoDebug() const;
-    World::FWorldObserver ReadCameraGeodesic(const FSingleCameraFrame* Single) const;
+    World::FWorldObserver ReadCameraGeodesic(const FSingleCameraFrame* Single, glm::dvec4* OpticalEvent = nullptr) const;
     void AdvanceSingleUniverse(int Offset);
     void UpdateSingleCameraDomain(const World::FWorldSceneCpu& Parameters);
     void ResetSingleBranch();

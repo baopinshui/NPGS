@@ -36,7 +36,7 @@ private:
     }
 
     World::FWorldScene& _Scene;
-    int _Method = 0;
+    int _Method = World::SeparatedMethod;
 };
 
 class FDemoObjectControls : public UI::VBox

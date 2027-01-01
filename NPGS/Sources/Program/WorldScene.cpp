@@ -210,7 +210,7 @@ void FWorldScene::UpdateCameraDomain(const FWorldEvent& Camera)
         {
             double Distance = glm::length(Object.Motion.PositionMeters - Camera.PositionMeters);
             double Radius = Object.QueryRadiusMeters;
-            if (Object.Kind == EObjectKind::SingleBlackHole && Object.Method == 1)
+            if (Object.Kind == EObjectKind::SingleBlackHole)
                 Radius = std::hypot(Radius, glm::length(Object.Spin) * Object.CoordinateUnitMeters);
             // 这里仅决定驻留；共同的 LocateWorldDomain 再作真实运动域判定。
             if (Distance <= Radius && Distance / Radius < Nearest)

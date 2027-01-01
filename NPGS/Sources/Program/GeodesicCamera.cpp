@@ -2031,6 +2031,37 @@ bool BuildKerrRayFrame(const glm::dvec3& Position, double A, double Q2, double S
     return true;
 }
 
+glm::mat3x4 BuildKerrPolarizationFrame(const glm::dvec3& Position, double A, const glm::dvec4& Kerr,
+                                        const glm::dmat4& Frame, double OpticalScale)
+{
+    glm::dvec4 L(glm::dvec3(Kerr), 1.0);
+    glm::dmat4 P;
+    for (int Axis = 0; Axis < 4; ++Axis)
+    {
+        const auto& K = Frame[Axis];
+        P[Axis] = glm::dvec4(glm::dvec3(K), -K.w) + Kerr.w * glm::dot(L, K) * L;
+    }
+
+    // 与 GetWalkerPenrose 同一反对称积。高速时两轴的大分量近乎平行，先在 double 中相消。
+    auto Contract = [&](int I, int J)
+    {
+        glm::dvec3 U(P[I]), V(P[J]);
+        auto E = P[J].w * U - P[I].w * V;
+        auto B = glm::cross(U, V);
+        return glm::dvec2(A * E.y - glm::dot(Position, B), -glm::dot(Position, E) - A * B.y);
+    };
+
+    // 每列依次为 (0i, jk) 两个复数，ijk 按右、上、后循环。偏振轴除去光学尺度。
+    glm::mat3x4 Forms;
+    for (int I = 1; I <= 3; ++I)
+    {
+        auto Electric = Contract(0, I);
+        auto Magnetic = Contract(I % 3 + 1, (I + 1) % 3 + 1);
+        Forms[I - 1] = glm::vec4(glm::dvec4(Electric, Magnetic) / OpticalScale);
+    }
+    return Forms;
+}
+
 bool FGeodesicCamera::CameraRayData(double a, double Q, glm::mat4& AngularEnergy, glm::vec4& Radial)
 {
     return BuildKerrRayFrame({State[0], State[1], State[2]}, a, ChargeSquared(Q), UniverseSign, IsOutgoing,

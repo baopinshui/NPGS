@@ -193,7 +193,8 @@ struct FSceneSnapshotAccess
         Field(J, "Separation", V.Separation, Read);
         Field(J, "Conic", V.Conic, Read);
         Field(J, "Members", V.Members, Read);
-        Field(J, "Methods", V.Methods, Read);
+        if (Read) V.Methods = decltype(V.Methods)(World::SeparatedMethod);
+        else Field(J, "Methods", V.Methods, false);
         Field(J, "Contents", V.Contents, Read);
     }
     static void Fields(Json& J, World::FWorldObject& V, bool Read)
@@ -240,6 +241,8 @@ struct FSceneSnapshotAccess
         Field(J, "Object", V.Object, Read);
         Field(J, "Motion", V.Motion, Read);
         Field(J, "LengthUnitMeters", V.LengthUnitMeters, Read);
+        if (Read && V.Motion != World::EObjectMotion::Catalog)
+            V.Object.Method = World::SeparatedMethod;
     }
     static void Fields(Json& J, World::FWorldScene& V, bool Read)
     {
@@ -327,7 +330,8 @@ struct FSceneSnapshotAccess
         Field(J, "EnableSurfaceTest", V.EnableSurfaceTest, Read);
         Field(J, "SingleOnly", V.SingleOnly, Read);
         Field(J, "SingleSurface", V.SingleSurface, Read);
-        Field(J, "SingleMethods", V.SingleMethods, Read);
+        if (Read) V.SingleMethods = glm::ivec4(World::SeparatedMethod);
+        else Field(J, "SingleMethods", V.SingleMethods, false);
         Field(J, "SingleContent", V.SingleContent, Read);
     }
     static void Fields(Json& J, World::FAnimationClock& V, bool Read)
@@ -415,7 +419,8 @@ struct FSceneSnapshotAccess
         Field(J, "Epoch", V.Epoch, Read);
         Field(J, "Orientation", V.Orientation, Read);
         Field(J, "Conic", V.Conic, Read);
-        Field(J, "Methods", V.Methods, Read);
+        if (Read) V.Methods = decltype(V.Methods)(World::SeparatedMethod);
+        else Field(J, "Methods", V.Methods, false);
         Field(J, "Contents", V.Contents, Read);
     }
     static void Fields(Json& J, World::FStarSurfaceGpu& V, bool Read)
@@ -738,6 +743,9 @@ struct FSceneSnapshotAccess
             Field(J, "BackgroundShiftMax", V.BackgroundShiftMax, Read);
             Field(J, "CameraKerr", V.CameraKerr, Read);
         }
+        if (!Read || J.contains("CameraPenrose"))
+            Field(J, "CameraPenrose", V.CameraPenrose, Read);
+        else V.CameraPenrose = glm::mat3x4(0.0f);
     }
     static void Fields(Json& J, World::FWorldSurfaceGpu& V, bool Read)
     {
@@ -1111,7 +1119,7 @@ struct FSceneSnapshotAccess
     }
 
     static std::unique_ptr<World::FStellarCatalog> RestoreCatalog(Json& J,
-        const World::FDenseSurfaceRadiometry& DenseSettings)
+        const World::FDenseSurfaceRadiometry& DenseSettings, bool SingleDemo)
     {
         if (J.is_null()) return {};
         bool LegacyPlanet = J.at("Generation") != "StellarSystems-20261020/PlanetSystems-20261227";
@@ -1245,7 +1253,9 @@ struct FSceneSnapshotAccess
             if (Item.contains("CompactPolicy") && !C->JointOrbit(Star.Id))
             {
                 auto Policy = Decode<glm::ivec2>(Item.at("CompactPolicy"));
-                C->SetCompactPolicy(Star.Id, Policy.x, Policy.y);
+                // 仅单洞演示恢复滑条位置。游戏沿用当前算法，保留盘、喷流及最大延拓。
+                int Method = SingleDemo ? Policy.x : World::CompactMethod(Star.Appearance);
+                C->SetCompactPolicy(Star.Id, Method, Policy.y);
             }
             // 同步气候依赖已恢复的平均轨道方向，在轨道链就绪之后再派生材质。
             if (Item.contains("PlanetPhysical"))
@@ -1303,7 +1313,7 @@ struct FSceneSnapshotAccess
                 && Object.Id == Scene.value("_ActiveBlackHole", 0u)
                 && Catalog.Find(Object.Id))
             {
-                Catalog.SetCompactPolicy(Object.Id, Object.Method, Object.Content);
+                Catalog.SetCompactPolicy(Object.Id, Catalog.CompactPolicy(Object.Id).x, Object.Content);
                 Scene["_Objects"] = nullptr;
             }
         }

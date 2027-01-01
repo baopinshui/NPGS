@@ -22,6 +22,7 @@ void main()
     vec2 FragUv = (2.0 * floor(gl_FragCoord.xy) + 0.5) / FullResolution;
     
 #ifndef NPGS_BH_HAMILTON
+    InitializeSingleParameters();
     ivec2 PhaseSize = max(ivec2(iResolution), ivec2(1));
     ivec2 PhasePixel = ivec2(gl_FragCoord.xy);
     GridPhasePixel = uint(PhasePixel.y * PhaseSize.x + PhasePixel.x);

@@ -4,6 +4,7 @@
 #include "BlackHoleRenderer.h"
 #include "Engine/Core/Math/NumericConstants.h"
 #include "Engine/Shaders/BlackHole/MaterialConfig.h"
+#include "Engine/Shaders/BlackHole/SingleChart.h"
 #include "Engine/Shaders/BlackHole/SingleRadialFade.h"
 #include "Engine/Shaders/Common/Radiometry.h"
 
@@ -494,9 +495,6 @@ void FApplication::SynchronizeWorldMaterials()
 
 double FApplication::WorldMaterialBoundary() const
 {
-    if (_BlackHoleDemo && !_DemoBinary && _World.Catalog
-        && _World.Catalog->CompactPolicy(_World.Scene.ActiveBlackHole()).x == 1)
-        return 501.0; // 无体积内容，淡出边界不随盘外径、喷流长度变化。
     double Radius = SingleMaterialBoundary(_Settings.BlackHoleArgs);
     for (World::FObjectId Id = World::FlybyId; Id <= World::PairId; ++Id)
         Radius = std::max(Radius, SingleMaterialBoundary(WorldMaterialArguments(Id)));
@@ -638,7 +636,7 @@ std::optional<FApplication::FSingleCameraFrame> FApplication::SingleCameraFrame(
     View.A = glm::dot(Hole->Spin, Up) / (2.0 * std::abs(Hole->Mass));
     View.Q2 = Hole->ChargeSquared() / (4.0 * Hole->Mass * Hole->Mass);
     View.Sheet = _Geodesic.UniverseSign;
-    View.Separated = Hole->Method == 1;
+    View.Separated = Hole->Method == World::SeparatedMethod;
     View.FadeRadius = std::max(501.0, _World.Scene.GetParameters().FadeRadiusRs);
     View.Extended = _BlackHoleDemo ? _Settings.BlackHoleArgs.Whitehole != 0 : (Hole->Content & 2) != 0;
     auto Beta = View.Chart.VelocityMetersPerSecond / World::SpeedOfLight;
@@ -648,21 +646,48 @@ std::optional<FApplication::FSingleCameraFrame> FApplication::SingleCameraFrame(
     return View;
 }
 
-double FApplication::FSingleCameraFrame::OpticalFactor(const FKerrPoint& Point, const glm::dvec3& Position) const
+double FApplication::FSingleCameraFrame::OpticalFactor(const FKerrPoint& Point) const
 {
     double F = (Point.R - Q2) / Point.Sigma;
-    if (Separated) return F * World::SingleRadialFade(std::abs(Point.R), FadeRadius).x;
-    double T = std::clamp((FadeRadius - glm::length(Position)) / (FadeRadius - 100.0), 0.0, 1.0);
-    return F * (T * T * (3.0 - 2.0 * T));
+    return F * World::SingleRadialFade(std::abs(Point.R), FadeRadius).x;
 }
 
-World::FWorldObserver FApplication::ReadCameraGeodesic(const FSingleCameraFrame* Single) const
+// 测地相机使用完整KN，光线用正r外边界作两张KS图的公共零点。
+// Outgoing图的积分常数相差KN原函数在100Rs的值和外层的积分。只平移时间、旋转方位角。
+// 输入测地相机事件和四根标架轴，ToOptical为false时作逆变换。
+void FApplication::FSingleCameraFrame::ChangeOutgoingOrigin(glm::dvec4& Event, glm::dmat4& Frame, bool ToOptical) const
+{
+    const double X = 100.0 - 0.5;
+    double D = 0.25 - A * A - Q2;
+    double H = std::sqrt(std::abs(D));
+    double Integral = -1.0 / X;
+    if (D > 0.0)
+        Integral = std::log(std::abs((X - H) / (X + H))) / (2.0 * H);
+    else if (D < 0.0)
+        Integral = NakedKerrPhaseIntegral(X, H);
+
+    // 裸奇点相机的时间原函数用atan((r-M)/H)，方位角原函数在正无穷处为零。
+    double TimeIntegral = D < 0.0 ? std::atan(X / H) / H : Integral;
+    glm::dvec2 Shift = World::SingleFarShift(100.0, FadeRadius, 1.0, 0.5, A, Q2, FadeRadius);
+    Shift.x += std::log(std::abs(X * X - D)) + (1.0 - 2.0 * Q2) * TimeIntegral;
+    Shift.y += 2.0 * (A * Integral + std::atan2(A, 100.0));
+    if (!ToOptical) Shift = -Shift;
+
+    auto Rotation = glm::angleAxis(Shift.y, glm::dvec3(0.0, 1.0, 0.0));
+    Event = glm::dvec4(Rotation * glm::dvec3(Event), Event.w + Shift.x);
+    Frame = glm::mat4_cast(Rotation) * Frame;
+}
+
+World::FWorldObserver FApplication::ReadCameraGeodesic(const FSingleCameraFrame* Single, glm::dvec4* OpticalEvent) const
 {
     if (!Single) return World::ReadWorldGeodesic(_Geodesic, _World.Scene);
     World::FLocalObserver Local;
     Local.Event = glm::dvec4(_Geodesic.State[0], _Geodesic.State[1], _Geodesic.State[2],
-                            _Geodesic.State[3] - Single->TimeOffset);
+                            _Geodesic.State[3]);
     Local.Carrier = _Geodesic.KerrCameraBaseFrame(Single->A, Single->Q2);
+    if (_Geodesic.IsOutgoing) Single->ChangeOutgoingOrigin(Local.Event, Local.Carrier, true);
+    if (OpticalEvent) *OpticalEvent = Local.Event;
+    Local.Event.w -= Single->TimeOffset;
     Local.Frame = _Geodesic.OpticalFrame(Local.Carrier);
     Local.OpticalScale = _Geodesic.OpticalScale();
     Local.CausalSign = _Geodesic.UsesSpacelikeView() ? 1 : -1;
@@ -737,6 +762,7 @@ void FApplication::UpdateSingleCameraDomain(const World::FWorldSceneCpu& Paramet
                                     _Geodesic.State[3] - Previous->TimeOffset);
             auto Point = KerrPoint(glm::dvec3(Rest.Event), Previous->A, _Geodesic.UniverseSign, _Geodesic.IsOutgoing);
             Rest.Frame = Point.ChangeFactor((Point.R - Previous->Q2) / Point.Sigma) * Frame;
+            if (_Geodesic.IsOutgoing) Previous->ChangeOutgoingOrigin(Rest.Event, Rest.Frame, true);
             Base = World::ToWorldObserver(Previous->Chart, Rest);
             _Geodesic.UnadvancedTime *= Previous->Chart.LengthUnitMeters / _World.Scene.GetParameters().HoleRadiusMeters;
         }
@@ -762,8 +788,9 @@ void FApplication::UpdateSingleCameraDomain(const World::FWorldSceneCpu& Paramet
         X.w += Next->TimeOffset;
         _Geodesic.IsOutgoing = true; // 世界度规使用 outgoing KS。
         auto Point = KerrPoint(glm::dvec3(X), Next->A, 1.0, true);
-        double Difference = Next->OpticalFactor(Point, glm::dvec3(X)) - (Point.R - Next->Q2) / Point.Sigma;
+        double Difference = Next->OpticalFactor(Point) - (Point.R - Next->Q2) / Point.Sigma;
         Frame = Point.ChangeFactor(Difference) * Rest.Frame;
+        Next->ChangeOutgoingOrigin(X, Frame, false);
         _Geodesic.UnadvancedTime *= P.HoleRadiusMeters / Next->Chart.LengthUnitMeters;
     }
     for (int I = 0; I < 4; ++I)
@@ -800,15 +827,21 @@ void FApplication::InitializeDemoScene()
     _World.Catalog->SetDefaultMaterial(CatalogMaterial(_Settings.BlackHoleArgs),
         _Settings.BlackHoleArgs.BlackbodyIntensityExponent, DenseSurfaceSettings(_Settings.BlackHoleArgs));
     _World.Scene.SetCatalog(_World.Catalog.get(), {}, Target);
+    if (!_DemoBinary)
+    {
+        // 单洞演示可指定初始算法，运行中仍可用滑条切换。
+#ifdef NPGS_SINGLE_FILE_DEMO
+        const char* Method = std::getenv("NPGS_SINGLE_METHOD");
+#else
+        const char* Method = std::getenv("NPGS_WORLD_SINGLE_METHOD");
+#endif
+        if (Method && std::string_view(Method) == "hamilton")
+            _World.Scene.SetSinglePolicy(Target, World::HamiltonMethod, _World.Catalog->CompactPolicy(Target).y);
+        if (const char* Grid = std::getenv("NPGS_WORLD_GRID"))
+            _Settings.BlackHoleArgs.Grid = std::clamp(std::atoi(Grid), 0, 1);
+    }
     _World.Scene.SetMaterialBoundary(WorldMaterialBoundary());
     _World.SelectedObject = Target;
-#ifdef NPGS_SINGLE_FILE_DEMO
-    if (const char* Method = std::getenv("NPGS_SINGLE_METHOD"))
-    {
-        int Content = _World.Catalog->CompactPolicy(Target).y;
-        _World.Scene.SetSinglePolicy(Target, std::string_view(Method) == "separated" ? 1 : 0, Content);
-    }
-#endif
     _World.PlaybackRate = 20.0 * _World.Scene.TimeUnitSeconds();
     _World.Paused = std::getenv("NPGS_WORLD_SMOKE") != nullptr;
     UpdateWorldObservation();
@@ -858,7 +891,8 @@ void FApplication::InitializeWorldScene()
     FlybyDisk->RedShiftIntensityExponent = 4.0f;
     _Settings.BlackHoleArgs = *FlybyDisk;
     _Settings.BlackHoleArgs.BlackbodyIntensityExponent = 1.0f;
-    if (std::getenv("NPGS_WORLD_PROFILE") && std::getenv("NPGS_WORLD_PROFILE_VOLUME"))
+    const bool ProfileVolume = std::getenv("NPGS_WORLD_PROFILE") && std::getenv("NPGS_WORLD_PROFILE_VOLUME");
+    if (ProfileVolume)
     {
         // 性能场景显式启用完整盘/喷流；日常测试页面默认参数不变。
         InitializeBlackHoleParameters(1.0f);
@@ -869,13 +903,14 @@ void FApplication::InitializeWorldScene()
     }
     _World.Scene.SetMaterialBoundary(WorldMaterialBoundary());
     _World.Scene.SetSurfaceTestEnabled(std::getenv("NPGS_WORLD_SURFACES") != nullptr);
-    // 可复现的无内容单洞预设；常规使用在世界窗口逐对象选择。
+    // 沿用分离变量回归场景的材质和延拓开关。
     if (const char* Method = std::getenv("NPGS_WORLD_SINGLE_METHOD");
         Method && std::string_view(Method) == "separated")
     {
         int Content = std::getenv("NPGS_WORLD_SINGLE_EXTENSION") ? 2 : 0;
-        _World.Scene.SetSinglePolicy(World::FlybyId, 1, Content);
-        _World.Scene.SetSinglePolicy(World::PairId, 1, Content);
+        if (ProfileVolume) Content |= 1;
+        _World.Scene.SetSinglePolicy(World::FlybyId, World::SeparatedMethod, Content);
+        _World.Scene.SetSinglePolicy(World::PairId, World::SeparatedMethod, Content);
     }
     if (const char* Grid = std::getenv("NPGS_WORLD_GRID"))
         _Settings.BlackHoleArgs.Grid = std::clamp(std::atoi(Grid), 0, 1);
@@ -1179,6 +1214,7 @@ void FApplication::UpdateWorldParameters()
     glm::dvec4 LocalDirection(0.0, 0.0, 0.0, 1.0);
 #endif
     glm::dvec3 SinglePosition(0.0);
+    glm::dvec4 OpticalEvent(0.0);
     glm::dvec4 SingleKerr(0.0);
     if (!_bGeodesicMode)
     {
@@ -1209,12 +1245,23 @@ void FApplication::UpdateWorldParameters()
             LocalDirection = Single->Chart.ToLocalMomentum(Direction);
 #endif
             auto Point = KerrPoint(SinglePosition, Single->A, _Geodesic.UniverseSign, _Geodesic.IsOutgoing);
-            double F = Single->OpticalFactor(Point, SinglePosition);
+            auto Fade = World::SingleRadialFade(std::abs(Point.R), Single->FadeRadius);
+            double F = (Point.R - Single->Q2) * Fade.x / Point.Sigma;
             SingleKerr = glm::dvec4(Point.Null, F);
             World::FInertialTransform Boost;
             Boost.VelocityMetersPerSecond = Single->Chart.VelocityMetersPerSecond;
+
+            // 导航速度是坐标切线。投到单洞标架时，把径向分量由dr换成ds。
+            glm::dvec4 Rest = Boost.ToLocalMomentum(Direction);
+            if (Fade.y != 0.0)
+            {
+                auto Gradient = Single->Chart.WorldFromLocal * Point.Gradient;
+                double Dr = glm::dot(Gradient, glm::dvec3(Rest));
+                double DsMinusDr = 0.5 * glm::sign(Point.R) * Fade.y * Dr;
+                Rest += glm::dvec4((DsMinusDr / glm::dot(Gradient, Gradient)) * Gradient, 0.0);
+            }
             _World.ObserverValid = Point.Sigma > 0.0 && _World.FreeFrame.SetKerrObserver(
-                Observer.Event, Boost.ToLocalMomentum(Direction), Single->Chart.WorldFromLocal * Point.Null, F);
+                Observer.Event, Rest, Single->Chart.WorldFromLocal * Point.Null, F);
             if (_World.ObserverValid)
             {
                 auto& Body = _World.FreeFrame.Observer;
@@ -1266,13 +1313,13 @@ void FApplication::UpdateWorldParameters()
             Observer = World::ReadWorldGeodesic(_Geodesic, _World.Scene);
             World::ConfigureWorldGeometry(_Geodesic, World::MakeCpuScene(_World.Scene, Observer, _World.TimeSeconds), true);
         }
-        Observer = ReadCameraGeodesic(Single ? &*Single : nullptr);
+        Observer = ReadCameraGeodesic(Single ? &*Single : nullptr, &OpticalEvent);
         _World.Observer = Observer;
         if (Single)
         {
-            SinglePosition = glm::dvec3(_Geodesic.State[0], _Geodesic.State[1], _Geodesic.State[2]);
+            SinglePosition = glm::dvec3(OpticalEvent);
             auto Point = KerrPoint(SinglePosition, Single->A, _Geodesic.UniverseSign, _Geodesic.IsOutgoing);
-            double F = Single->OpticalFactor(Point, SinglePosition);
+            double F = Single->OpticalFactor(Point);
             SingleKerr = glm::dvec4(Point.Null, F);
             // 实际测地线保留完整 KN 度规，只有出射光学标架随渲染边界过渡到平直空间。
             double Difference = (Point.R - Single->Q2) / Point.Sigma - F;
@@ -1329,7 +1376,7 @@ void FApplication::UpdateWorldParameters()
         _World.Gpu.BackgroundBrightness = _Settings.BlackHoleArgs.BackgroundBrightmut * std::exp2(_DemoSkyExposure);
     if (_World.Catalog)
         World::SetMaterialTime(_World.Gpu, Single && _bGeodesicMode
-            ? _Geodesic.State[3] * Single->Chart.LengthUnitMeters / World::SpeedOfLight
+            ? OpticalEvent.w * Single->Chart.LengthUnitMeters / World::SpeedOfLight
             : (_World.Clock - _World.MaterialEpoch).ToDouble());
     _World.Gpu.Resolution = glm::vec2(_WindowSize.width, _WindowSize.height);
     _World.Gpu.FovRadians = glm::radians(_World.Fov);
@@ -1365,12 +1412,18 @@ void FApplication::UpdateWorldParameters()
 #else
     auto MaterialArgs = _Settings.BlackHoleArgs;
     MaterialArgs.CameraProjection.w = 0.0f;
-    if (Single && Single->Separated && _World.ObserverValid)
+    bool Polarized = MaterialArgs.Polarization != 0 && Observer.CausalSign < 0 && Observer.OpticalScale > 0.0;
+    if (Single && _World.ObserverValid && (Single->Separated || Polarized))
     {
         // 此时已完成镜头旋转和桥接 boost。按光线入口的列序在黑洞共动系降指标。
         auto Local = World::ToLocalObserver(Single->Chart, Observer);
-        if (BuildKerrRayFrame(SinglePosition, Single->A, Single->Q2, _Geodesic.UniverseSign, _Geodesic.IsOutgoing,
-                              Local.Frame, MaterialArgs.CameraRayFrame, MaterialArgs.CameraRadialFrame))
+        if (Polarized)
+            _World.Gpu.CameraPenrose = BuildKerrPolarizationFrame(SinglePosition, Single->A, SingleKerr,
+                                                               Local.Frame, Observer.OpticalScale);
+
+        if (Single->Separated && BuildKerrRayFrame(SinglePosition, Single->A, Single->Q2,
+            _Geodesic.UniverseSign, _Geodesic.IsOutgoing, Local.Frame,
+            MaterialArgs.CameraRayFrame, MaterialArgs.CameraRadialFrame))
         {
             // 在转成单精度前减去极限视界半径，避免由上传后的 KS 坐标反解微小偏移。
             auto Point = KerrPoint(SinglePosition, Single->A, _Geodesic.UniverseSign, _Geodesic.IsOutgoing);
@@ -1500,10 +1553,7 @@ void FApplication::UpdateWorldParameters()
                 Object.AnimationClock = _World.Catalog->AnimationClock(World::FObjectId(Object.Reserved));
             // 单洞演示的最大延拓由 Whitehole 控制，游戏沿用天体自己的设置。
             if (_BlackHoleDemo && !_DemoBinary)
-            {
                 Object.Content = (Object.Content & ~2) | (MaterialArgs.Whitehole ? 2 : 0);
-                if (Object.Method == 1) Object.Content &= ~1;
-            }
             if (std::getenv("NPGS_SKY_NO_DISK")) Object.Content &= ~1;
         }
     }
@@ -1941,10 +1991,11 @@ void FApplication::ToggleWorldGeodesic()
             Local.Event.w += Single->TimeOffset;
             glm::dvec3 X(Local.Event);
             auto Point = KerrPoint(X, Single->A, _Geodesic.UniverseSign, _Geodesic.IsOutgoing);
-            double Difference = Single->OpticalFactor(Point, X) - (Point.R - Single->Q2) / Point.Sigma;
+            double Difference = Single->OpticalFactor(Point) - (Point.R - Single->Q2) / Point.Sigma;
             if (Difference != 0.0) Local.Frame = Point.ChangeFactor(Difference) * Local.Frame;
             _Geodesic.Geometry = {};
             _Geodesic.ReachedInnerHorizon = false;
+            if (_Geodesic.IsOutgoing) Single->ChangeOutgoingOrigin(Local.Event, Local.Frame, false);
             _Geodesic.SetFrame(Local.Event, Local.Frame / Local.OpticalScale, Local.CausalSign);
         }
         else
@@ -2242,50 +2293,28 @@ void FApplication::DrawWorldUI()
             if (Object.Kind != World::EObjectKind::SingleBlackHole && Object.Kind != World::EObjectKind::BinaryBlackHole) continue;
             ImGui::PushID(int(Object.Id));
             ImGui::TextUnformatted(Object.Name.c_str());
-            int Method = Object.Method;
-            int Content = Object.Content;
             const bool SingleDemo = _BlackHoleDemo && !_DemoBinary;
             if (SingleDemo)
                 ImGui::TextDisabled("最大延拓%s", Args.Whitehole ? "已开启" : "已关闭");
-#ifndef NPGS_SINGLE_FILE_DEMO
-            if (SingleDemo && Method == 1)
-            {
-                ImGui::TextDisabled("分离变量 · 盘与喷流已关闭");
-                ImGui::PopID();
-                continue;
-            }
-#endif
-            bool Materials = (Content & 1) != 0;
-            bool Extension = (Content & 2) != 0;
-            bool Dynamic = Object.BinaryMember || Object.Kind == World::EObjectKind::BinaryBlackHole;
+            bool Materials = (Object.Content & 1) != 0;
+            bool Extension = (Object.Content & 2) != 0;
+            bool Binary = Object.Kind == World::EObjectKind::BinaryBlackHole;
+            bool Dynamic = Object.BinaryMember || Binary;
             if (Object.MotionSource != World::NoObject && _World.Catalog)
                 if (const auto* Source = _World.Catalog->Find(Object.MotionSource))
                     Dynamic = Dynamic || Source->Motion != 0;
-#ifdef NPGS_SINGLE_FILE_DEMO
             ImGui::Checkbox("盘与喷流", &Materials);
-#else
-            ImGui::BeginDisabled(Method == 1);
-            ImGui::Checkbox("盘与喷流", &Materials);
-            ImGui::EndDisabled();
-#endif
             if (!SingleDemo)
             {
                 ImGui::BeginDisabled(Dynamic);
                 ImGui::Checkbox("最大延拓", &Extension);
                 ImGui::EndDisabled();
+                ImGui::TextDisabled("传播方法  %s", Binary || Object.Method == World::HamiltonMethod
+                    ? "Hamilton" : "分离变量");
+                if (Dynamic) ImGui::TextDisabled("含时轨道未定义最大延拓。");
             }
-            if (!SingleDemo && ImGui::BeginCombo("传播方法", Method == 1 ? "分离变量" : "Hamilton"))
-            {
-                if (ImGui::Selectable("Hamilton", Method == 0)) Method = 0;
-                ImGui::BeginDisabled(Dynamic || Materials);
-                if (ImGui::Selectable("分离变量", Method == 1)) Method = 1;
-                ImGui::EndDisabled();
-                ImGui::EndCombo();
-            }
-            if (Dynamic) ImGui::TextDisabled("含时轨道使用 Hamilton；当前场景未定义其最大延拓。");
-            else if (!SingleDemo && Materials) ImGui::TextDisabled("关闭盘与喷流后可选择分离变量。");
-            _World.Scene.SetSinglePolicy(Object.Id, Method,
-                (Materials ? 1 : 0) | (Extension ? 2 : 0));
+            int Content = (Materials ? 1 : 0) | (Extension ? 2 : 0);
+            if (Content != Object.Content) _World.Scene.SetSinglePolicy(Object.Id, Object.Method, Content);
             ImGui::PopID();
         }
         ImGui::TreePop();

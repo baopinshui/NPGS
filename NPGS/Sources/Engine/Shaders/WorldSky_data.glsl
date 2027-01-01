@@ -181,11 +181,11 @@ int WorldSingleContent(int domain)
         : domain > 0 ? Scene.Domains[domain - 1].Content : 0;
 }
 
-float WorldSingleBoundary(float mass, vec3 spin, int domain)
+float WorldSingleBoundary(float mass, vec3 spin)
 {
     float radius = 2.0 * WorldFadeRadiusRs() * mass;
-    // 分离变量保持径向淡出，过渡球包住其最外层 BL 椭球。
-    return WorldSingleMethod(domain) == 1 ? sqrt(radius * radius + dot(spin, spin)) : radius;
+    // 淡出在BL半径上定义，外球包住最外层椭球。
+    return sqrt(radius * radius + dot(spin, spin));
 }
 
 uint WorldDomainJointSlot(int handle)

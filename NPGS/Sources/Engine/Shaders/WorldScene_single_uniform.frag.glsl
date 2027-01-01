@@ -34,7 +34,7 @@ void main()
     ReadSingleOptics(work, inputRay);
     inputRay.DiskPhase = work.Phase.x;
     inputRay.JetPhase = work.Phase.y;
-    inputRay.BoundaryRadius = WorldSingleBoundary(object.Mass, object.Spin.xyz, domain) / unit;
+    inputRay.BoundaryRadius = WorldSingleBoundary(object.Mass, object.Spin.xyz) / unit;
     inputRay.FadeRadius = WorldFadeRadiusRs();
     inputRay.Grid = iGrid;
     inputRay.Extension = (content & 2) != 0 ? 1 : 0;

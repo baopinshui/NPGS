@@ -1,7 +1,7 @@
 // 独立演示的相机适配；两个演示与世界调用相同的传播核心。
 #include "BlackHole_background.glsl"
 
-#ifdef NPGS_BH_GEODESIC_ONLY
+#ifdef NPGS_BH_SEPARATED
 bool PrepareBlackHoleCameraRay(vec2 FragUv, vec2 Resolution, out BlackHoleRay ray,
                                out mat3 LocalToWorldRot, out SingleTraceResult res)
 {
@@ -43,7 +43,11 @@ bool PrepareBlackHoleCameraRay(vec2 FragUv, vec2 Resolution, out BlackHoleRay ra
     bool bIsNakedSingularity = HorizonDiscrim < 0.0;
 
     // 包围球
-    float RaymarchingBoundary = max(501.0, iSpin * 2.0);
+    float RaymarchingBoundary = max(max(iOuterRadiusRs + 1.0, 501.0), iSpin * 2.0);
+    if (JetIsVisible())
+        RaymarchingBoundary = max(RaymarchingBoundary, length(vec2(JET_LENGTH_RS, JetEnvelopeRadius())) + 1.0);
+    SingleFadeRadius = RaymarchingBoundary;
+    RaymarchingBoundary = length(vec2(SingleFadeRadius, PhysicalSpinA));
 
     float BackgroundShiftMax = 2.0;
     float CurrentUniverseSign = iUniverseSign;
@@ -95,7 +99,7 @@ bool PrepareBlackHoleCameraRay(vec2 FragUv, vec2 Resolution, out BlackHoleRay ra
     if (FarCausalCamera)
     {
         bool camOut = iCamDataCoordisOutgoing == 1;
-        float fade = TransportFade(KerrSchildRadius(RayPosLocal, PhysicalSpinA, CurrentUniverseSign)).x;
+        float fade = 0.0;
         FarCameraP = GetInitialMomentum(ViewDirLocal, vec4(RayPosLocal, 0.0), -1, CurrentUniverseSign, PhysicalSpinA,
                                         PhysicalQ2, fade, camOut, rayObservation);
         KerrGeometry cameraGeo;
@@ -105,35 +109,24 @@ bool PrepareBlackHoleCameraRay(vec2 FragUv, vec2 Resolution, out BlackHoleRay ra
         FarCameraTimeSlope = tangent.w / length(tangent.xyz);
     }
 
-    if (DistanceToBlackHole > RaymarchingBoundary) //跳过与包围盒间空隙
+    if (DistanceToBlackHole > RaymarchingBoundary)
     {
-        vec3 O = RayPosLocal;
-        vec3 D = RayDirWorld_Geo;
-        float r = RaymarchingBoundary - 1.0;
-        float b = dot(O, D);
-        float c = dot(O, O) - r * r;
-        float delta = b * b - c;
-        if (delta < 0.0)
+        // 球外按直线传播。在最近点附近求入射事件。
+        float b = dot(RayPosLocal, RayDirWorld_Geo);
+        vec3 closest = RayPosLocal - b * RayDirWorld_Geo;
+        float delta = RaymarchingBoundary * RaymarchingBoundary - dot(closest, closest);
+        if (delta < 0.0 || b >= 0.0)
         {
             bShouldContinueMarchRay = false;
             bWaitCalBack = true;
         }
         else
         {
-            float tEnter = -b - sqrt(delta);
-            if (tEnter > 0.0)
-            {
-                RayPosLocal = O + D * tEnter;
-                X.w -= tEnter * FarCameraTimeSlope;
-            }
-            else if (-b + sqrt(delta) <= 0.0)
-            {
-                bShouldContinueMarchRay = false;
-                bWaitCalBack = true;
-            }
+            float halfChord = sqrt(delta);
+            RayPosLocal = closest - halfChord * RayDirWorld_Geo;
+            X.w += (b + halfChord) * FarCameraTimeSlope;
         }
     }
-
     X.xyz = RayPosLocal;
 
     vec4 P_cov = FarCausalCamera ? FarCameraP : vec4(0.0, 0.0, 0.0, -1.0);
@@ -303,6 +296,11 @@ bool PrepareBlackHoleCameraRay(vec2 FragUv, vec2 Resolution, out BlackHoleRay ra
     ray.TerminationRadius = TerminationR;
     ray.HasTerminationRadius = HasTerminationR;
     ray.DeferredCapture = bDeferredShadowCulling;
+    ray.BoundaryRadius = RaymarchingBoundary;
+    ray.FadeRadius = SingleFadeRadius;
+    ray.Materials = true;
+    ray.Extension = iWhitehole;
+    ray.Grid = iGrid;
     ray.Debug = iDEBUG;
     ray.CorrectInitialNull = iObserverMode == -1;
     ray.DiskPhase = RandomStep(FragUv, iTime);
@@ -366,6 +364,8 @@ bool PrepareBlackHoleCameraRay(vec2 FragUv, vec2 Resolution, out BlackHoleRay ra
     float RaymarchingBoundary = max(max(iOuterRadiusRs + 1.0, 501.0),iSpin*2.0);
     if (JetIsVisible())
         RaymarchingBoundary = max(RaymarchingBoundary, length(vec2(JET_LENGTH_RS, JetEnvelopeRadius())) + 1.0);
+    SingleFadeRadius = RaymarchingBoundary;
+    RaymarchingBoundary = length(vec2(SingleFadeRadius, PhysicalSpinA));
     float BackgroundShiftMax = 2.0;
     float ShiftMax = 1.0; //吸积盘亮度最大值
     float CurrentUniverseSign = iUniverseSign;
@@ -426,25 +426,24 @@ bool PrepareBlackHoleCameraRay(vec2 FragUv, vec2 Resolution, out BlackHoleRay ra
     }
 
 
-    if (DistanceToBlackHole > RaymarchingBoundary) //跳过与包围盒间空隙
+    if (DistanceToBlackHole > RaymarchingBoundary)
     {
-        vec3 O = RayPosLocal; vec3 D = RayDirWorld_Geo; float r = RaymarchingBoundary - 1.0; 
-        float b = dot(O, D); float c = dot(O, O) - r * r; float delta = b * b - c; 
-        if (delta < 0.0) { 
-            bShouldContinueMarchRay = false; 
-            bWaitCalBack = true; 
-        } 
-        else {
-            float tEnter = -b - sqrt(delta); 
-            if (tEnter > 0.0) {RayPosLocal = O + D * tEnter;X.w-=tEnter * FarCameraTimeSlope;}
-            else if (-b + sqrt(delta) <= 0.0) { 
-                bShouldContinueMarchRay = false; 
-                bWaitCalBack = true; 
-            }
+        // 球外按直线传播。在最近点附近求入射事件。
+        float b = dot(RayPosLocal, RayDirWorld_Geo);
+        vec3 closest = RayPosLocal - b * RayDirWorld_Geo;
+        float delta = RaymarchingBoundary * RaymarchingBoundary - dot(closest, closest);
+        if (delta < 0.0 || b >= 0.0)
+        {
+            bShouldContinueMarchRay = false;
+            bWaitCalBack = true;
+        }
+        else
+        {
+            float halfChord = sqrt(delta);
+            RayPosLocal = closest - halfChord * RayDirWorld_Geo;
+            X.w += (b + halfChord) * FarCameraTimeSlope;
         }
     }
-
-
     X.xyz = RayPosLocal;
 
     vec4 P_cov = FarCausalCamera ? FarCameraP : vec4(0.0,0.0,0.0,-1.0);
@@ -453,7 +452,7 @@ bool PrepareBlackHoleCameraRay(vec2 FragUv, vec2 Resolution, out BlackHoleRay ra
     vec3 RayDir = RayDirWorld_Geo;
     vec3 LastDir = RayDir;
     vec3 LastPos = RayPosLocal;
-    float GravityFade = CubicInterpolate(max(min(1.0 - (length(RayPosLocal) - 100.0) / (RaymarchingBoundary - 100.0), 1.0), 0.0));
+    float GravityFade = TransportFade(KerrSchildRadius(RayPosLocal, PhysicalSpinA, CurrentUniverseSign)).x;
     
     
     
@@ -1051,8 +1050,8 @@ bool PrepareBlackHoleCameraRay(vec2 FragUv, vec2 Resolution, out BlackHoleRay ra
     ray.TerminationRadius = TerminationR;
     ray.HasTerminationRadius = HasTerminationR;
     ray.DeferredCapture = bDeferredShadowCulling;
-    ray.BoundaryRadius = 0.0;
-    ray.FadeRadius = 0.0;
+    ray.BoundaryRadius = RaymarchingBoundary;
+    ray.FadeRadius = SingleFadeRadius;
     ray.Materials = true;
     ray.Extension = iWhitehole;
     ray.Grid = iGrid;

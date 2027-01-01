@@ -41,10 +41,9 @@ WorldCriticalFrame WorldPrepareCriticalFrame(WorldRay incoming, int domain)
         TransportReference, TransportReferenceLow);
     Kinematics motion = GetStationaryLocalKinematics(local);
     BinaryGeometry geometry;
-    ComputeMotionGeometry(local, motion, vec2(1.0), true, geometry);
-    ComputeMotionGeometry(local, motion, GeometryFade(geometry), true, geometry);
-    frame.FirstNull = geometry.First.NullVector;
-    frame.SecondNull = geometry.Second.NullVector;
+    ComputeMotionGeometry(local, motion, geometry);
+    frame.FirstNull = geometry.First.FieldVector;
+    frame.SecondNull = geometry.Second.FieldVector;
     frame.LowerCoefficients = vec3(geometry.LowerFirst, geometry.LowerCross, geometry.LowerSecond);
     bool first = motion.M1 > 0.0;
     vec3 spin = first ? motion.a1_up : motion.a2_up;
@@ -73,14 +72,14 @@ vec2 WorldCriticalAtMomentum(WorldCriticalFrame frame, vec4 momentum)
         return CriticalRadialMinimum(frame.Position, WorldSingleCameraCovector(local),
             frame.Radius, frame.Spin, frame.ChargeSquared);
     }
-    // The original lowering order preserves g_tt near the stationary limit.
+    // 临界帧只用于100Rs内的单洞，径向尺度为1。保留静界处g_tt的计算顺序。
     BinaryGeometry geometry;
-    geometry.First.NullVector = frame.FirstNull;
-    geometry.Second.NullVector = frame.SecondNull;
+    geometry.First.FieldVector = frame.FirstNull;
+    geometry.Second.FieldVector = frame.SecondNull;
     geometry.LowerFirst = frame.LowerCoefficients.x;
     geometry.LowerCross = frame.LowerCoefficients.y;
     geometry.LowerSecond = frame.LowerCoefficients.z;
-    vec4 p = LowerIndexBinary(frame.ToLocal * momentum, geometry);
+    vec4 p = LowerKerrPair(frame.ToLocal * momentum, geometry);
     p = TransportRestCovector(p, frame.Velocity);
     p.xyz = frame.ToAxes * p.xyz;
     return CriticalRadialMinimum(frame.Position, p, frame.Radius, frame.Spin, frame.ChargeSquared);

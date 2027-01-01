@@ -9,23 +9,28 @@ struct KerrData
     float r2;
     float a2;
     float f;
+    float Fade;
     float RingDistance;
     vec3 Position;
     vec3 Velocity;
     float Gamma;
     float BoostK;
-    vec4 NullVector;
+    vec4 FieldVector;      // KS主方向，径向分量除以G
+    vec4 RadialVector;     // 成员共动系的∂X/∂r，随场源一起boost
+    float RadialFactor;
+    float InverseScale;    // 1/G
+    float ScaleSlope;      // d(1/G)/dr
+    float InverseD;
+    float Axial;
+    vec3 Spin;
+    vec3 GradR;
     vec3 GradF;
-    vec3 GradNullX;
-    vec3 GradNullY;
-    vec3 GradNullZ;
-    vec3 GradNullT;
+    vec3 GradRadial;
 };
 
 struct BinaryGeometry
 {
     Kinematics Motion;
-    vec2 AppliedFade;
     KerrData First;
     KerrData Second;
     float LowerFirst;
@@ -65,45 +70,42 @@ vec4 FlatLower(vec4 value)
     return vec4(value.xyz, -value.w);
 }
 
-float CubicInterpolate(float value)
+// 共动系使用成员自己的交互半径。合并后两项共用遗迹的Rs。
+float MemberFadeBoundary()
 {
-    return value * value * (3.0 - 2.0 * value);
-}
-
-float GravityFade(vec3 position, float mass)
-{
-    // 与单洞的材质包围半径一致；每步冻结淡出，不对它求导。
-    float radiusRs = length(position) / (2.0 * mass);
 #ifdef NPGS_WORLD_TRANSPORT
-    return CubicInterpolate(clamp(1.0 - (radiusRs - 100.0) / (WorldFadeRadiusRs() - 100.0), 0.0, 1.0));
+    return WorldFadeRadiusRs();
 #else
-    return CubicInterpolate(clamp(1.0 - (radiusRs - 100.0) / 401.0, 0.0, 1.0));
+    return 501.0;
 #endif
 }
 
-vec3 TransformGradient(vec3 value, KerrData data)
-{
-    return value + data.BoostK * data.Velocity * dot(data.Velocity, value);
-}
-
-void ComputeKerr(float mass, vec3 spin, float chargeSquared, vec3 center, vec3 velocity, vec3 position, float fade,
-                 bool skipInactive, out KerrData data)
+// 对每个场项先在共动系里令ds=G dr，再变换到质心系。
+// 输入场源状态和位置，输出逆度规的两项、径向函数及其空间导数。
+void ComputeKerr(float mass, vec3 spin, float chargeSquared, vec3 center, vec3 velocity, vec3 position,
+                 float interactionMass, out KerrData data)
 {
     data.r = 0.0;
     data.r2 = 0.0;
     data.a2 = 0.0;
     data.f = 0.0;
+    data.Fade = 0.0;
     data.RingDistance = 1e30;
     data.Position = vec3(0.0);
     data.Velocity = velocity;
     data.Gamma = 1.0;
     data.BoostK = 0.5;
-    data.NullVector = vec4(0.0);
+    data.FieldVector = vec4(0.0);
+    data.RadialVector = vec4(0.0);
+    data.RadialFactor = 0.0;
+    data.InverseScale = 1.0;
+    data.ScaleSlope = 0.0;
+    data.InverseD = 0.0;
+    data.Axial = 0.0;
+    data.Spin = spin;
+    data.GradR = vec3(0.0);
     data.GradF = vec3(0.0);
-    data.GradNullX = vec3(0.0);
-    data.GradNullY = vec3(0.0);
-    data.GradNullZ = vec3(0.0);
-    data.GradNullT = vec3(0.0);
+    data.GradRadial = vec3(0.0);
     if (mass == 0.0)
     {
         return;
@@ -133,52 +135,47 @@ void ComputeKerr(float mass, vec3 spin, float chargeSquared, vec3 center, vec3 v
     float sigma = data.r2 + axial * axial * invR2;
     float invSigma = 1.0 / sigma;
     float invD = 1.0 / (data.r2 + data.a2);
-    data.f = (2.0 * mass * data.r - chargeSquared) * invSigma * fade;
-    if (skipInactive && fade == 0.0)
+    float unit = 2.0 * interactionMass;
+    float rho = data.r / unit;
+    vec2 fade = SingleRadialFade(rho, MemberFadeBoundary());
+    data.Fade = fade.x;
+    if (fade.x == 0.0) return;
+
+    data.InverseD = invD;
+    data.Axial = axial;
+    data.GradR = (data.r2 * data.Position + axial * spin) * (invSigma / data.r);
+    vec3 gradSigma = 4.0 * data.r * data.GradR - 2.0 * data.Position;
+    float numerator = 2.0 * mass * data.r - chargeSquared;
+    float slope = 2.0 * mass * fade.x + numerator * fade.y / unit;
+    data.f = numerator * invSigma * fade.x;
+    data.GradF = (slope * data.GradR - data.f * gradSigma) * invSigma;
+
+    // 逆度规的空间平直项沿径向多出(1/G²-1)nnᵀ/(n·n)。
+    // 遗迹由两个半质量场相加，径向项也按质量分摊。
+    vec3 axis = (data.r * data.Position + spin * (axial / data.r)) * invD;
+    if (fade.y != 0.0)
     {
-        // 几何距离仍供捕获、淡出及步长使用；零场项不再构造光线力的梯度。
-        return;
+        float d = 0.5 * fade.y;
+        float h = 1.0 / (1.0 + d);
+        float dh = -0.5 * SingleRadialFadeSecond(rho, MemberFadeBoundary()) * h * h / unit;
+        data.InverseScale = h;
+        data.ScaleSlope = dh;
+        float share = mass / interactionMass;
+        float factor = share * d * (2.0 + d) * h * h;
+        float D = data.r2 + data.a2;
+        data.RadialFactor = factor * D * invSigma;
+        float rate = 2.0 * (data.r * factor - share * h * dh * D);
+        data.GradRadial = (rate * data.GradR - data.RadialFactor * gradSigma) * invSigma;
+        float vn = dot(velocity, axis);
+        data.RadialVector = vec4(axis + data.BoostK * vn * velocity, data.Gamma * vn);
     }
 
-    // outgoing KS。此零向量是本地单洞 outgoing l^mu 的整体负号，度规不变。
-    vec3 localNull = (data.r * data.Position + cross(spin, data.Position) + spin * (axial / data.r)) * invD;
-    float velocityDotNull = dot(velocity, localNull);
-    data.NullVector = vec4(localNull + (data.BoostK * velocityDotNull + data.Gamma) * velocity,
-                           data.Gamma * (1.0 + velocityDotNull));
-
-    vec3 gradR = (data.r2 * data.Position + axial * spin) * (invSigma / data.r);
-    vec3 gradSigma = 2.0 * ((position2 - data.a2) * data.Position + 2.0 * axial * spin) * invSigma;
-    vec3 gradF = (2.0 * mass * fade * gradR - data.f * gradSigma) * invSigma;
-    vec3 spinInvR2 = spin * invR2;
-    vec3 numeratorX =
-        gradR.x * data.Position + vec3(data.r, spin.z, -spin.y) + spinInvR2 * (spin.x * data.r - axial * gradR.x);
-    vec3 numeratorY =
-        gradR.y * data.Position + vec3(-spin.z, data.r, spin.x) + spinInvR2 * (spin.y * data.r - axial * gradR.y);
-    vec3 numeratorZ =
-        gradR.z * data.Position + vec3(spin.y, -spin.x, data.r) + spinInvR2 * (spin.z * data.r - axial * gradR.z);
-    vec3 denominatorGradient = 2.0 * data.r * gradR;
-    vec3 nullX = (numeratorX - localNull * denominatorGradient.x) * invD;
-    vec3 nullY = (numeratorY - localNull * denominatorGradient.y) * invD;
-    vec3 nullZ = (numeratorZ - localNull * denominatorGradient.z) * invD;
-
-    vec3 gradX = TransformGradient(vec3(nullX.x, nullY.x, nullZ.x), data);
-    vec3 gradY = TransformGradient(vec3(nullX.y, nullY.y, nullZ.y), data);
-    vec3 gradZ = TransformGradient(vec3(nullX.z, nullY.z, nullZ.z), data);
-    vec3 gradVelocityDotNull = velocity.x * gradX + velocity.y * gradY + velocity.z * gradZ;
-    data.GradF = TransformGradient(gradF, data);
-    data.GradNullX = gradX + data.BoostK * velocity.x * gradVelocityDotNull;
-    data.GradNullY = gradY + data.BoostK * velocity.y * gradVelocityDotNull;
-    data.GradNullZ = gradZ + data.BoostK * velocity.z * gradVelocityDotNull;
-    data.GradNullT = data.Gamma * gradVelocityDotNull;
+    // outgoing KS，主方向取单洞l^μ的整体负号。
+    vec3 field = data.InverseScale * axis + cross(spin, data.Position) * invD;
+    float vf = dot(velocity, field);
+    data.FieldVector = vec4(field + (data.BoostK * vf + data.Gamma) * velocity, data.Gamma * (1.0 + vf));
 }
 
-void ComputeKerr(float mass, vec3 spin, float charge, vec3 center, vec3 velocity, vec3 position, float fade,
-                 out KerrData data)
-{
-    ComputeKerr(mass, spin, charge * charge, center, velocity, position, fade, true, data);
-}
-
-// 双项 KS 逆矩阵的三个对称系数共用同一分母。号差检查只取行列式，无需求逆。
 struct BinaryMetricFactors
 {
     float First;
@@ -189,8 +186,8 @@ struct BinaryMetricFactors
 
 BinaryMetricFactors GetBinaryMetricFactors(BinaryGeometry geometry)
 {
-    vec4 first = geometry.First.NullVector;
-    vec4 second = geometry.Second.NullVector;
+    vec4 first = geometry.First.FieldVector;
+    vec4 second = geometry.Second.FieldVector;
     float firstNorm = dot(first, FlatLower(first));
     float secondNorm = dot(second, FlatLower(second));
     float crossNorm = dot(first, FlatLower(second));
@@ -211,101 +208,70 @@ void MatchCovariantMetric(inout BinaryGeometry geometry)
     geometry.LowerCross = factors.Cross / factors.Determinant;
 }
 
-// 调用方保证旧淡出非零；沿用冻结淡出的梯度，按新系数同比缩放。
-void RefreshGeometryFade(vec2 fade, inout BinaryGeometry geometry)
-{
-    vec2 scale = fade / geometry.AppliedFade;
-    geometry.First.f *= scale.x;
-    geometry.First.GradF *= scale.x;
-    geometry.Second.f *= scale.y;
-    geometry.Second.GradF *= scale.y;
-    geometry.AppliedFade = fade;
-    MatchCovariantMetric(geometry);
-}
-
-#ifdef NPGS_WORLD_TRANSPORT
-void ComputeMotionGeometry(vec4 position, Kinematics motion, vec2 fade, bool skipInactive,
-                           out BinaryGeometry geometry)
+// 输入质心系事件和同一时刻的运动学，输出两个场项和降指标所需系数。
+void ComputeMotionGeometry(vec4 position, Kinematics motion, out BinaryGeometry geometry)
 {
     geometry.Motion = motion;
-    geometry.AppliedFade = fade;
-    ComputeKerr(motion.M1, motion.a1_up, motion.FirstChargeSquared, motion.X1_up, motion.V1_up, position.xyz, fade.x,
-                skipInactive, geometry.First);
-    // 只复用输入完全相同的重合场项；保留两项表示及原有求和顺序。
-    if (motion.IsRemnant && fade.x == fade.y
-        && motion.M1 == motion.M2 && motion.Q1 == motion.Q2
-        && motion.a1_up == motion.a2_up && motion.X1_up == motion.X2_up && motion.V1_up == motion.V2_up)
+#ifdef NPGS_WORLD_TRANSPORT
+    float firstChargeSquared = motion.FirstChargeSquared;
+#else
+    float firstChargeSquared = motion.Q1 * motion.Q1;
+#endif
+    ComputeKerr(motion.M1, motion.a1_up, firstChargeSquared, motion.X1_up, motion.V1_up,
+                position.xyz, motion.InteractionMass.x, geometry.First);
+    if (motion.IsRemnant && motion.M1 == motion.M2 && motion.Q1 == motion.Q2
+        && motion.a1_up == motion.a2_up && motion.X1_up == motion.X2_up && motion.V1_up == motion.V2_up
+        && motion.InteractionMass.x == motion.InteractionMass.y)
     {
         geometry.Second = geometry.First;
     }
     else
     {
-        ComputeKerr(motion.M2, motion.a2_up, motion.Q2 * motion.Q2, motion.X2_up, motion.V2_up, position.xyz, fade.y,
-                    skipInactive, geometry.Second);
+        ComputeKerr(motion.M2, motion.a2_up, motion.Q2 * motion.Q2, motion.X2_up, motion.V2_up,
+                    position.xyz, motion.InteractionMass.y, geometry.Second);
     }
     MatchCovariantMetric(geometry);
 }
 
-void ComputeMotionGeometry(vec4 position, Kinematics motion, vec2 fade, out BinaryGeometry geometry)
+void ComputeGeometry(vec4 position, out BinaryGeometry geometry)
 {
-    ComputeMotionGeometry(position, motion, fade, true, geometry);
-}
-
-void ComputeGeometry(vec4 position, vec2 fade, out BinaryGeometry geometry)
-{
-    Kinematics motion = GetLocalKinematics(position);
-    ComputeMotionGeometry(position, motion, fade, geometry);
-}
-#else
-void ComputeGeometry(vec4 position, vec2 fade, out BinaryGeometry geometry)
-{
-    geometry.Motion = GetLienardWiechertKinematics(position);
-    geometry.AppliedFade = fade;
-    Kinematics motion = geometry.Motion;
-    ComputeKerr(motion.M1, motion.a1_up, motion.Q1, motion.X1_up, motion.V1_up, position.xyz, fade.x,
-                geometry.First);
-    ComputeKerr(motion.M2, motion.a2_up, motion.Q2, motion.X2_up, motion.V2_up, position.xyz, fade.y,
-                geometry.Second);
-    MatchCovariantMetric(geometry);
-}
-#endif
-
-vec2 BinaryGeometryFade(BinaryGeometry geometry)
-{
-    float first = geometry.Motion.M1 > 0.0 ? GravityFade(geometry.First.Position, geometry.Motion.InteractionMass.x) : 0.0;
-    float second = geometry.Motion.M2 > 0.0 ? GravityFade(geometry.Second.Position, geometry.Motion.InteractionMass.y) : 0.0;
-    return vec2(first, second);
-}
-
-vec2 GeometryFade(BinaryGeometry geometry)
-{
-    float first = geometry.Motion.M1 > 0.0 ? GravityFade(geometry.First.Position, geometry.Motion.InteractionMass.x) : 0.0;
-    float second = geometry.Motion.M2 > 0.0 ? GravityFade(geometry.Second.Position, geometry.Motion.InteractionMass.y) : 0.0;
 #ifdef NPGS_WORLD_TRANSPORT
-    if (WorldDomainKind(TransportDomain) == 3)
-    {
-        first = geometry.Motion.M1 > 0.0
-            ? SingleRadialFade(abs(geometry.First.r) / (2.0 * geometry.Motion.M1), WorldFadeRadiusRs()).x : 0.0;
-        second = geometry.Motion.M2 > 0.0
-            ? SingleRadialFade(abs(geometry.Second.r) / (2.0 * geometry.Motion.M2), WorldFadeRadiusRs()).x : 0.0;
-    }
+    Kinematics motion = GetLocalKinematics(position);
+#else
+    Kinematics motion = GetLienardWiechertKinematics(position);
 #endif
-    return vec2(first, second);
+    ComputeMotionGeometry(position, motion, geometry);
+}
+
+// 一个场项对升指标的贡献，输入协变四动量。
+vec4 RaiseKerrTerm(vec4 p, KerrData data)
+{
+    return -data.f * dot(data.FieldVector, p) * data.FieldVector
+        - data.RadialFactor * dot(data.RadialVector, p) * data.RadialVector;
 }
 
 vec4 RaiseIndexBinary(vec4 value, BinaryGeometry geometry)
 {
-    vec4 first = geometry.First.NullVector;
-    vec4 second = geometry.Second.NullVector;
-    vec4 result = FlatLower(value) - geometry.First.f * dot(first, value) * first -
-                  geometry.Second.f * dot(second, value) * second;
-    return result;
+    return FlatLower(value) + RaiseKerrTerm(value, geometry.First) + RaiseKerrTerm(value, geometry.Second);
 }
 
-vec4 LowerIndexBinary(vec4 value, BinaryGeometry geometry)
+// 叠加场只在需要降指标、判定光锥或解空间二次型时展开完整矩阵。
+mat4 BinaryInverseMetric(BinaryGeometry geometry)
 {
-    vec4 first = FlatLower(geometry.First.NullVector);
-    vec4 second = FlatLower(geometry.Second.NullVector);
+    mat4 basis = mat4(1.0);
+    return mat4(RaiseIndexBinary(basis[0], geometry), RaiseIndexBinary(basis[1], geometry),
+                RaiseIndexBinary(basis[2], geometry), RaiseIndexBinary(basis[3], geometry));
+}
+
+bool HasRadialScale(BinaryGeometry geometry)
+{
+    return geometry.First.RadialFactor != 0.0 || geometry.Second.RadialFactor != 0.0;
+}
+
+vec4 LowerKerrPair(vec4 value, BinaryGeometry geometry)
+{
+    vec4 first = FlatLower(geometry.First.FieldVector);
+    vec4 second = FlatLower(geometry.Second.FieldVector);
     float firstDot = dot(first, value);
     float secondDot = dot(second, value);
     vec4 result = FlatLower(value) + (geometry.LowerFirst * firstDot + geometry.LowerCross * secondDot) * first +
@@ -319,6 +285,13 @@ vec4 LowerIndexBinary(vec4 value, BinaryGeometry geometry)
     return result;
 }
 
+
+vec4 LowerIndexBinary(vec4 value, BinaryGeometry geometry)
+{
+    if (HasRadialScale(geometry))
+        return inverse(BinaryInverseMetric(geometry)) * value;
+    return LowerKerrPair(value, geometry);
+}
 
 vec4 TransportRestCovector(vec4 value, vec3 velocity)
 {

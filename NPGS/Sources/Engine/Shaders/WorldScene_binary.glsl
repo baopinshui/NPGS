@@ -1,52 +1,14 @@
 // 世界双洞适配：质心惯性图、数值世界线与整体过渡球。
-void ComputeBinaryGeometry(vec4 position, vec2 fade, out BinaryGeometry geometry)
+void ComputeBinaryGeometry(vec4 position, out BinaryGeometry geometry)
 {
     ConicLocalAmplitude = true;
     Kinematics motion = GetBinaryLocalKinematics(position);
     ConicLocalAmplitude = false;
-    ComputeMotionGeometry(position, motion, fade, true, geometry);
+    ComputeMotionGeometry(position, motion, geometry);
 }
 
-// Contract the Kerr null-vector gradient before constructing any spatial derivative matrix.
-// The rest-frame momentum and the spatial boost share the same symmetric Jacobian.
-RayState KerrHamiltonianTerm(float mass, vec3 spin, float charge, vec3 center, vec3 velocity,
-                             vec3 position, vec4 momentum, float fade)
-{
-    RayState term;
-    term.X = term.P = vec4(0.0);
-    if (mass == 0.0 || fade == 0.0) return term;
-    float gamma = inversesqrt(1.0 - dot(velocity, velocity));
-    float boost = gamma * gamma / (gamma + 1.0);
-    vec3 offset = position - center;
-    vec3 x = offset + boost * velocity * dot(velocity, offset);
-    float a2 = dot(spin, spin), axial = dot(spin, x);
-    float x2 = dot(x, x), halfB = 0.5 * (x2 - a2);
-    float root = sqrt(halfB * halfB + axial * axial);
-    float r2 = halfB >= 0.0 ? halfB + root : axial * axial / max(root - halfB, 1e-30);
-    float r = sqrt(max(r2, 1e-24 * mass * mass));
-    r2 = r * r;
-    float inverseSigma = 1.0 / (r2 + axial * axial / r2);
-    float inverseD = 1.0 / (r2 + a2);
-    vec3 localNull = (r * x + cross(spin, x) + spin * (axial / r)) * inverseD;
-    float vn = dot(velocity, localNull);
-    vec4 nullVector = vec4(localNull + (boost * vn + gamma) * velocity, gamma * (1.0 + vn));
-    float contraction = dot(nullVector, momentum);
-    float f = (2.0 * mass * r - charge * charge) * inverseSigma * fade;
-    vec3 gradR = (r2 * x + axial * spin) * (inverseSigma / r);
-    vec3 gradSigma = 2.0 * ((x2 - a2) * x + 2.0 * axial * spin) * inverseSigma;
-    vec3 gradF = (2.0 * mass * fade * gradR - f * gradSigma) * inverseSigma;
-    vec3 q = momentum.xyz + (boost * dot(velocity, momentum.xyz) + gamma * momentum.w) * velocity;
-    float qa = dot(q, spin), ql = dot(q, localNull);
-    vec3 gradContraction = (r * q + cross(q, spin) + (qa / r) * spin
-        + (dot(q, x) - qa * axial / r2 - 2.0 * r * ql) * gradR) * inverseD;
-    vec3 force = 0.5 * contraction * contraction * gradF + f * contraction * gradContraction;
-    force += boost * velocity * dot(velocity, force);
-    term.X = -f * contraction * nullVector;
-    term.P = vec4(force, -dot(velocity, force));
-    return term;
-}
-
-RayState ComputeBinaryStageDerivative(vec4 position, vec4 momentum, vec2 fade)
+// 中间RK节点一次只保留一个场，和端点共用同一度规及解析导数。
+RayState ComputeBinaryStageDerivative(vec4 position, vec4 momentum)
 {
     ConicLocalAmplitude = true;
     Kinematics motion = GetBinaryLocalKinematics(position);
@@ -56,17 +18,21 @@ RayState ComputeBinaryStageDerivative(vec4 position, vec4 momentum, vec2 fade)
     result.P = vec4(0.0);
     bool same = motion.M1 == motion.M2 && motion.Q1 == motion.Q2
         && motion.a1_up == motion.a2_up && motion.X1_up == motion.X2_up
-        && motion.V1_up == motion.V2_up && fade.x == fade.y;
+        && motion.V1_up == motion.V2_up && motion.InteractionMass.x == motion.InteractionMass.y;
     RayState term;
     [[dont_unroll]] for (int member = 0; member < 2; ++member)
     {
         if (member == 0 || !same)
-            term = KerrHamiltonianTerm(member == 0 ? motion.M1 : motion.M2,
+        {
+            KerrData data;
+            ComputeKerr(member == 0 ? motion.M1 : motion.M2,
                 member == 0 ? motion.a1_up : motion.a2_up,
-                member == 0 ? motion.Q1 : motion.Q2,
+                member == 0 ? motion.FirstChargeSquared : motion.Q2 * motion.Q2,
                 member == 0 ? motion.X1_up : motion.X2_up,
-                member == 0 ? motion.V1_up : motion.V2_up, position.xyz, momentum,
-                member == 0 ? fade.x : fade.y);
+                member == 0 ? motion.V1_up : motion.V2_up, position.xyz,
+                member == 0 ? motion.InteractionMass.x : motion.InteractionMass.y, data);
+            term = KerrDerivative(momentum, data);
+        }
         result.X += term.X;
         result.P += term.P;
     }
@@ -76,13 +42,11 @@ RayState ComputeBinaryStageDerivative(vec4 position, vec4 momentum, vec2 fade)
 #define ComputeGeometry ComputeBinaryGeometry
 #define StepGeodesicAdaptive StepBinaryGeodesicAdaptive
 #define CorrectNullMomentum CorrectBinaryNullMomentum
-#define GeometryFade BinaryGeometryFade
 #if defined(NPGS_WORLD_LOCAL_KIND) && NPGS_WORLD_LOCAL_KIND == 2
 #include "BlackHole/HamiltonStepStream.glsl"
 #else
 #include "BlackHole/HamiltonStep.glsl"
 #endif
-#undef GeometryFade
 #undef CorrectNullMomentum
 #undef StepGeodesicAdaptive
 #undef ComputeGeometry

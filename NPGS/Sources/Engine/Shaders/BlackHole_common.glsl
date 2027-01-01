@@ -15,8 +15,13 @@ https://github.com/baopinshui/NPGS/tree/master/NPGS/Sources/Engine/Shaders/新�
     BlackHole_common哈密顿方程.glsl    哈密顿方程法 / Hamiltonian method
     BlackHole_common分离变量.glsl      分离变量法   / Separation of variables
 
-NPGS 重构后，正式版改用了模块化的着色器。我会继续维护这两个单文件版本。
-NPGS now uses modular shaders. I will continue to maintain both standalone versions.
+正式版采用多个着色器协同渲染，分离变量法已全面优于哈密顿方程法，
+包括吸积盘和喷流的体积采样。两个单文件版本的帧率基本持平，但分离变量版
+的光路精度远高于哈密顿方程版。
+In the game’s multi-shader renderer, separation of variables now outperforms
+the Hamiltonian method across the board, including volume sampling in accretion
+disks and jets. The two single-file versions deliver similar frame rates, but
+the separated integrator traces light paths far more accurately.
 
 两个版本的相机都已支持类空观者，因此也能呈现内外静界面之间静态观者的视野。
 Both versions support spacelike observers. You can now see the sky from a
@@ -52,32 +57,16 @@ fixed position even between the inner and outer static limits.
 
 --------------------------------------------------------------------------------
 
-[ 分离变量法的优势与局限 / Strengths and Limitations of Separation of Variables ]
+[ 分离变量法 / Separation of Variables ]
 
-为了解决这些问题，我又写了一个基于分离变量法的积分器。在只追踪光路、绘制
-背景天空时，精度和帧率都能有数量级的提升。以极端 Kerr 黑洞的顺行光子轨道
-附近为例，即使光线绕行数千圈乃至数万圈，仍能以流畅的帧率显示对应的高阶像。
-I wrote a second integrator using separation of variables to address these issues.
-When tracing rays to the background sky alone, both accuracy and frame rate can
-improve by orders of magnitude. Near the prograde photon orbit of an extremal
-Kerr black hole, it can render higher-order images at interactive frame rates
-even when the rays circle the black hole thousands or tens of thousands of times.
-
-哈密顿方程法在每一步直接更新光线的位置和动量。分离变量版则先完成径向积分，
-由此得到的 Mino 时长决定了接下来要在球面上积分多久。若只绘制背景天空，
-只需在光路出口将球面运动的结果与径向积分中累计的拖拽相位合成一次。
-The Hamiltonian integrator updates the ray's position and momentum at each step.
-The separated integrator first solves the radial motion to determine how far
-to advance the motion on the sphere in Mino time. For the background sky, we
-only need to combine the angular solution with the accumulated frame-dragging
-phase once, at the exit point.
-
-渲染吸积盘时，每个采样点都要在同一 Mino 时刻读出径向和球面运动的结果，
-再结合截至该点的拖拽相位还原空间位置。反复重建位置会使帧率大幅下降。
-For the accretion disk, each sample requires evaluating both solutions at the
-same Mino time and applying the frame-dragging phase accumulated up to that
-point. Reconstructing the ray's position this often substantially reduces
-the frame rate.
+在极端 Kerr 黑洞的顺行光子轨道附近，即使光线绕行数千圈乃至数万圈，分离变量版
+仍能流畅地显示对应的高阶像。渲染吸积盘和喷流时，它复用光路积分结果，按同一
+Mino 时刻还原采样点的位置、坐标时和动量。
+Near the prograde photon orbit of an extremal Kerr black hole, the separated
+integrator can render higher-order images at interactive frame rates even when
+rays circle the black hole thousands or tens of thousands of times. For disks
+and jets, it reuses the integrated trajectory to recover each sample's position,
+coordinate time and momentum at the same Mino time.
 
 --------------------------------------------------------------------------------
 

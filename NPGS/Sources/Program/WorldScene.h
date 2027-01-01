@@ -47,7 +47,7 @@ struct FBinaryObjectData
     double PrimaryCharge = 0.0, SecondaryCharge = 0.0;
     double Separation = 8.0;
     std::array<FObjectId, 2> Members{};
-    glm::ivec2 Methods{0}, Contents{1};
+    glm::ivec2 Methods{SeparatedMethod}, Contents{1};
     FConicSettings Conic;
 };
 
@@ -126,7 +126,7 @@ struct FWorldObject
         double Square = Charge * Charge + MagneticCharge * MagneticCharge;
         return ImaginaryCharges ? -Square : Square;
     }
-    int Method = 0, Content = 1;
+    int Method = SeparatedMethod, Content = 1;
     int Member = 0;
     bool BinaryMember = false;
     FBinaryObjectData Binary;
@@ -201,7 +201,7 @@ struct FTestSceneParameters
     bool EnableSurfaceTest = false;
     bool SingleOnly = false;
     bool SingleSurface = false;
-    glm::ivec4 SingleMethods{0};
+    glm::ivec4 SingleMethods{SeparatedMethod};
     glm::ivec4 SingleContent{1};
 };
 

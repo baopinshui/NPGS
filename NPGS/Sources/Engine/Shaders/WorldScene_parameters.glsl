@@ -101,6 +101,7 @@ layout(std140, set = 0, binding = 2) uniform WorldSceneArgs
     vec3 CameraSinglePosition;
     float BackgroundShiftMax;
     vec4 CameraKerr;
+    mat3x4 CameraPenrose;
 } Scene;
 
 // 世界光路保留能量大小。单洞材质比较发射端与实际 U 的有符号投影。

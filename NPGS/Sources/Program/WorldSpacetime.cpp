@@ -34,7 +34,6 @@ struct FKerrTerm
     glm::dvec3 VelocityRate{0.0}, SpinRate{0.0};
     double MassRate = 0.0, FadeScaleRate = 0.0;
     int Domain = 0;
-    bool Separated = false;
     bool Dynamic = false;
     bool Ready = true;
 };
@@ -82,7 +81,6 @@ std::array<FKerrTerm, 2 * MaximumResidentDomains> Motion(const FWorldSceneCpu& P
             Term.ChargeSquared = Object.ChargeSquared;
             Term.Spin = glm::dvec3(Object.Spin);
             Term.Domain = Index + 1;
-            Term.Separated = Object.Method == 1;
             Term.Ready = P.ObservationReady[Index];
             continue;
         }
@@ -114,7 +112,8 @@ std::array<FKerrTerm, 2 * MaximumResidentDomains> Motion(const FWorldSceneCpu& P
             Term.Mass = Member == 1 ? State.M1 : State.M2;
             double Charge = Member == 1 ? State.Q1 : State.Q2;
             Term.ChargeSquared = Charge * Charge;
-            Term.FadeScale = State.InteractionMass[Member - 1] / Term.Mass;
+            if (Term.Mass > 0.0)
+                Term.FadeScale = State.InteractionMass[Member - 1] / Term.Mass;
             Term.Domain = Index + 1;
             Term.Dynamic = true;
             Term.Ready = Binary.HistoryReady;
@@ -127,9 +126,12 @@ struct FKerrDyad
 {
     glm::dvec4 L{0.0};
     double F = 0.0;
+    glm::dvec4 N{0.0};
+    double Radial = 0.0;
 };
 
-// 成像只需 KS 项本身。度规求值额外累加逆度规、导数和电磁场，二者共用推迟位置与淡出。
+// 每个场项对逆度规的贡献为−F LLᵀ−Radial NNᵀ。
+// 成像只需这两项。度规求值额外累加逆度规、导数和电磁场，二者共用推迟位置与淡出。
 bool EvaluateKerrTerm(const FKerrTerm& Term, const glm::dvec3& Position, double FadeRadiusRs,
                       FKerrDyad& Dyad, FWorldMetric* Target = nullptr, bool CompleteDerivatives = false,
                       glm::dmat4* Field = nullptr, glm::dvec2 Charges = glm::dvec2(0.0))
@@ -142,10 +144,6 @@ bool EvaluateKerrTerm(const FKerrTerm& Term, const glm::dvec3& Position, double 
     double BoostK = Gamma * Gamma / (Gamma + 1.0);
     glm::dmat3 SpatialBoost = glm::dmat3(1.0) + BoostK * glm::outerProduct(Term.Velocity, Term.Velocity);
     glm::dvec3 Local = SpatialBoost * (Position - Term.Center);
-    double Radius = glm::length(Local);
-    double FadeArgument = std::clamp(1.0 - (Radius / (2.0 * Term.Mass * Term.FadeScale) - 100.0) / (std::max(FadeRadiusRs, 501.0) - 100.0), 0.0, 1.0);
-    double Fade = FadeArgument * FadeArgument * (3.0 - 2.0 * FadeArgument);
-
     double Position2 = glm::dot(Local, Local);
     double Spin2 = glm::dot(Term.Spin, Term.Spin);
     double Axial = glm::dot(Term.Spin, Local);
@@ -154,122 +152,111 @@ bool EvaluateKerrTerm(const FKerrTerm& Term, const glm::dvec3& Position, double 
     double R2 = HalfB >= 0.0 ? HalfB + Root : Axial * Axial / std::max(Root - HalfB, 1e-30);
     double R = std::sqrt(std::max(R2, 1e-24 * Term.Mass * Term.Mass));
     R2 = R * R;
-    glm::dvec2 RadialFade(0.0);
-    if (Term.Separated)
-    {
-        RadialFade = SingleRadialFade(R / (2.0 * Term.Mass), std::max(FadeRadiusRs, 501.0));
-        Fade = RadialFade.x;
-    }
+    double Scale = 2.0 * Term.Mass * Term.FadeScale;
+    auto RadialFade = SingleRadialFade(R / Scale, std::max(FadeRadiusRs, 501.0));
+    double Fade = RadialFade.x;
     if (Fade == 0.0) return false;
     double Sigma = R2 + Axial * Axial / R2;
     double D = R2 + Spin2;
     double Numerator = 2.0 * Term.Mass * R - Term.ChargeSquared;
     double F = Numerator * Fade / Sigma;
-    glm::dvec3 Null = (R * Local + glm::cross(Term.Spin, Local) + Term.Spin * (Axial / R)) / D;
-    glm::dvec4 L(SpatialBoost * Null + Gamma * Term.Velocity, Gamma * (1.0 + glm::dot(Term.Velocity, Null)));
-    Dyad = {L, F};
+    // n=∂X/∂r。局部径向长度ds=G dr，径向逆标架的尺度H=1/G。
+    double Delta = 0.5 * RadialFade.y;
+    double G = 1.0 + Delta;
+    double H = 1.0 / G;
+    double Factor = Delta * (2.0 + Delta) * H * H / Term.FadeScale;
+    double Radial = Factor * D / Sigma;
+    glm::dvec3 AxisR = (R * Local + Term.Spin * (Axial / R)) / D;
+    glm::dvec3 Principal = H * AxisR + glm::cross(Term.Spin, Local) / D;
+    glm::dvec4 N(SpatialBoost * AxisR, Gamma * glm::dot(Term.Velocity, AxisR));
+    glm::dvec4 L(SpatialBoost * Principal + Gamma * Term.Velocity,
+                 Gamma * (1.0 + glm::dot(Term.Velocity, Principal)));
+    Dyad = {L, F, N, Radial};
     if (!Target) return true;
 
     auto& Metric = *Target;
     Metric.Domain = Term.Domain;
-    Metric.Inverse -= F * glm::outerProduct(L, L);
+    Metric.Inverse -= F * glm::outerProduct(L, L) + Radial * glm::outerProduct(N, N);
     double Height = Spin2 > 0.0 ? Axial / std::sqrt(Spin2) : 0.0;
     double Cylindrical = std::sqrt(std::max(0.0, Position2 - Height * Height));
     double Ring = std::hypot(Cylindrical - std::sqrt(Spin2), Height);
     Metric.NearestRing = std::min(Metric.NearestRing, Ring);
 
-    if (CompleteDerivatives)
-    {
-        bool Electromagnetic = Field && Charges != glm::dvec2(0.0);
-        glm::dmat4 PotentialDerivative;
-        // 测地观者需要当前度规的完整导数，包括淡出和场源演化；光线核的冻结近似另留原路径。
-        for (int Axis = 0; Axis < 4; ++Axis)
-        {
-            bool Time = Axis == 3;
-            glm::dvec3 DV = Time ? Term.VelocityRate : glm::dvec3(0.0);
-            glm::dvec3 DS = Time ? Term.SpinRate : glm::dvec3(0.0);
-            double DM = Time ? Term.MassRate : 0.0;
-            double DScale = Time ? Term.FadeScaleRate : 0.0;
-            double DGamma = Gamma * Gamma * Gamma * glm::dot(Term.Velocity, DV);
-            double DK = Gamma * (Gamma + 2.0) / ((Gamma + 1.0) * (Gamma + 1.0)) * DGamma;
-            glm::dmat3 DB = DK * glm::outerProduct(Term.Velocity, Term.Velocity)
-                + BoostK * (glm::outerProduct(DV, Term.Velocity) + glm::outerProduct(Term.Velocity, DV));
-            glm::dvec3 DX = Time ? DB * (Position - Term.Center) - SpatialBoost * Term.Velocity
-                                 : SpatialBoost[Axis];
-            double DSpin2 = 2.0 * glm::dot(Term.Spin, DS);
-            double DAxial = glm::dot(DS, Local) + glm::dot(Term.Spin, DX);
-            double DHalfB = glm::dot(Local, DX) - 0.5 * DSpin2;
-            double DR2 = (R2 * DHalfB + Axial * DAxial) / std::max(Root, 1e-30);
-            double DR = 0.5 * DR2 / R;
-            double DSigma = DR2 + 2.0 * Axial * DAxial / R2 - Axial * Axial * DR2 / (R2 * R2);
-            double DRadius = glm::dot(Local, DX) / std::max(Radius, 1e-30);
-            double DFraction = (-DRadius + Radius * (DM / Term.Mass + DScale / Term.FadeScale))
-                / (2.0 * Term.Mass * Term.FadeScale * (std::max(FadeRadiusRs, 501.0) - 100.0));
-            double DFade = Term.Separated
-                ? RadialFade.y * (DR - R * DM / Term.Mass) / (2.0 * Term.Mass)
-                : 6.0 * FadeArgument * (1.0 - FadeArgument) * DFraction;
-            double DF = (2.0 * (DM * R + Term.Mass * DR) * Fade + Numerator * DFade) / Sigma
-                - F * DSigma / Sigma;
-            glm::dvec3 DN = (DR * Local + R * DX + glm::cross(DS, Local) + glm::cross(Term.Spin, DX)
-                + DS * (Axial / R) + Term.Spin * (DAxial / R - Axial * DR / R2)
-                - Null * (DR2 + DSpin2)) / D;
-            glm::dvec4 DL(DB * Null + SpatialBoost * DN + DGamma * Term.Velocity + Gamma * DV,
-                DGamma * (1.0 + glm::dot(Term.Velocity, Null))
-                + Gamma * (glm::dot(DV, Null) + glm::dot(Term.Velocity, DN)));
-            Metric.InverseDerivative[Axis] -= DF * glm::outerProduct(L, L)
-                + F * (glm::outerProduct(DL, L) + glm::outerProduct(L, DL));
-            if (Electromagnetic)
-            {
-                // 外向 Kerr-Schild 图，单位电荷 A_μ = (r fade / Σ) l_μ，静态时 A_t = -1/r。
-                double Potential = R * Fade / Sigma;
-                double DP = (DR * Fade + R * DFade - Potential * DSigma) / Sigma;
-                PotentialDerivative[Axis] = LowerFlat(DP * L + Potential * DL);
-            }
-        }
-        if (Electromagnetic)
-        {
-            glm::dmat4 Electric = glm::transpose(PotentialDerivative) - PotentialDerivative;
-            *Field += Charges.x * Electric;
-            if (Charges.y != 0.0)
-            {
-                // 单项 Kerr-Schild 的 det(g) = -1。沿用相机 xyz,ct 顺序的 Hodge 对偶。
-                auto Inverse = Flat() - F * glm::outerProduct(L, L);
-                auto Raised = Inverse * Electric * Inverse;
-                glm::dmat4 Dual(0.0);
-                Dual[1][0] =  Raised[3][2];
-                Dual[2][0] = -Raised[3][1];
-                Dual[3][0] =  Raised[2][1];
-                Dual[2][1] =  Raised[3][0];
-                Dual[3][1] = -Raised[2][0];
-                Dual[3][2] =  Raised[1][0];
-                *Field += Charges.y * (Dual - glm::transpose(Dual));
-            }
-        }
-        return true;
-    }
-
-    glm::dvec3 GradR = (R2 * Local + Axial * Term.Spin) / (Sigma * R);
-    glm::dvec3 GradSigma = 2.0 * ((Position2 - Spin2) * Local + 2.0 * Axial * Term.Spin) / Sigma;
-    glm::dvec3 GradF = (2.0 * Term.Mass * Fade * GradR - F * GradSigma) / Sigma;
-    glm::dmat3 GradNull(0.0);
-    for (int Axis = 0; Axis < 3; ++Axis)
-    {
-        glm::dvec3 Unit(0.0);
-        Unit[Axis] = 1.0;
-        glm::dvec3 Numerator = GradR[Axis] * Local + R * Unit + glm::cross(Term.Spin, Unit)
-            + (Term.Spin / R2) * (Term.Spin[Axis] * R - Axial * GradR[Axis]);
-        GradNull[Axis] = (Numerator - Null * (2.0 * R * GradR[Axis])) / D;
-    }
-    GradF = SpatialBoost * GradF;
-    GradNull *= SpatialBoost;
+    bool Electromagnetic = CompleteDerivatives && Field && Charges != glm::dvec2(0.0);
+    glm::dmat4 PotentialDerivative;
+    double Curvature = SingleRadialFadeSecond(R / Scale, std::max(FadeRadiusRs, 501.0));
+    // 平动近似只对相对位置求导。完整导数再计入源速度、自旋和作用半径的变化。
     for (int Axis = 0; Axis < 4; ++Axis)
     {
-        double DF = Axis < 3 ? GradF[Axis] : -glm::dot(Term.Velocity, GradF);
-        glm::dvec3 DN = Axis < 3 ? GradNull[Axis] : -(GradNull * Term.Velocity);
-        glm::dvec4 DL(SpatialBoost * DN, Gamma * glm::dot(Term.Velocity, DN));
-        // 与光线核一致：淡出冻结于一步，时间导数采用局部平动绝热近似。
+        bool Evolve = CompleteDerivatives && Axis == 3;
+        glm::dvec3 DV = Evolve ? Term.VelocityRate : glm::dvec3(0.0);
+        glm::dvec3 DS = Evolve ? Term.SpinRate : glm::dvec3(0.0);
+        double DM = Evolve ? Term.MassRate : 0.0;
+        double DScale = Evolve ? Term.FadeScaleRate : 0.0;
+        double DGamma = Gamma * Gamma * Gamma * glm::dot(Term.Velocity, DV);
+        double DK = Gamma * (Gamma + 2.0) / ((Gamma + 1.0) * (Gamma + 1.0)) * DGamma;
+        glm::dmat3 DB = DK * glm::outerProduct(Term.Velocity, Term.Velocity)
+            + BoostK * (glm::outerProduct(DV, Term.Velocity) + glm::outerProduct(Term.Velocity, DV));
+        glm::dvec3 DX = Axis == 3 ? DB * (Position - Term.Center) - SpatialBoost * Term.Velocity
+                             : SpatialBoost[Axis];
+        double DSpin2 = 2.0 * glm::dot(Term.Spin, DS);
+        double DAxial = glm::dot(DS, Local) + glm::dot(Term.Spin, DX);
+        double DHalfB = glm::dot(Local, DX) - 0.5 * DSpin2;
+        double DR2 = (R2 * DHalfB + Axial * DAxial) / std::max(Root, 1e-30);
+        double DR = 0.5 * DR2 / R;
+        double DSigma = DR2 + 2.0 * Axial * DAxial / R2 - Axial * Axial * DR2 / (R2 * R2);
+        double DScaleRatio = DM / Term.Mass + DScale / Term.FadeScale;
+        double DRho = (DR - R * DScaleRatio) / Scale;
+        double DFade = RadialFade.y * DRho;
+        double DG = 0.5 * Curvature * DRho;
+        double DH = -H * H * DG;
+        double DFactor = -(2.0 * H * DH + Factor * DScale) / Term.FadeScale;
+        double DD = DR2 + DSpin2;
+        double DF = (2.0 * (DM * R + Term.Mass * DR) * Fade + Numerator * DFade - F * DSigma) / Sigma;
+        double DRadial = (DFactor * D + Factor * DD - Radial * DSigma) / Sigma;
+
+        glm::dvec3 DAxis = (DR * Local + R * DX + DS * (Axial / R)
+            + Term.Spin * (DAxial / R - Axial * DR / R2) - AxisR * DD) / D;
+        glm::dvec3 DPrincipal = H * DAxis + DH * AxisR + (glm::cross(DS, Local)
+            + glm::cross(Term.Spin, DX) - (Principal - H * AxisR) * DD) / D;
+        glm::dvec4 DN(DB * AxisR + SpatialBoost * DAxis,
+            DGamma * glm::dot(Term.Velocity, AxisR)
+            + Gamma * (glm::dot(DV, AxisR) + glm::dot(Term.Velocity, DAxis)));
+        glm::dvec4 DL(DB * Principal + SpatialBoost * DPrincipal + DGamma * Term.Velocity + Gamma * DV,
+            DGamma * (1.0 + glm::dot(Term.Velocity, Principal))
+            + Gamma * (glm::dot(DV, Principal) + glm::dot(Term.Velocity, DPrincipal)));
         Metric.InverseDerivative[Axis] -= DF * glm::outerProduct(L, L)
-            + F * (glm::outerProduct(DL, L) + glm::outerProduct(L, DL));
+            + F * (glm::outerProduct(DL, L) + glm::outerProduct(L, DL))
+            + DRadial * glm::outerProduct(N, N)
+            + Radial * (glm::outerProduct(DN, N) + glm::outerProduct(N, DN));
+        if (Electromagnetic)
+        {
+            // 电势是一阶形式，其径向系数乘G。L中的逆标架系数为H。
+            double Potential = R * Fade / Sigma;
+            double DP = (DR * Fade + R * DFade - Potential * DSigma) / Sigma;
+            glm::dvec4 Form = L + (G - H) * N;
+            glm::dvec4 DForm = DL + (DG - DH) * N + (G - H) * DN;
+            PotentialDerivative[Axis] = LowerFlat(DP * Form + Potential * DForm);
+        }
+    }
+    if (Electromagnetic)
+    {
+        glm::dmat4 Electric = glm::transpose(PotentialDerivative) - PotentialDerivative;
+        *Field += Charges.x * Electric;
+        if (Charges.y != 0.0)
+        {
+            // 单洞det(g)=-G²，Hodge对偶的体积元多一个G。
+            auto Inverse = Flat() - F * glm::outerProduct(L, L) - Radial * glm::outerProduct(N, N);
+            auto Raised = Inverse * Electric * Inverse;
+            glm::dmat4 Dual(0.0);
+            Dual[1][0] =  Raised[3][2];
+            Dual[2][0] = -Raised[3][1];
+            Dual[3][0] =  Raised[2][1];
+            Dual[2][1] =  Raised[3][0];
+            Dual[3][1] = -Raised[2][0];
+            Dual[3][2] =  Raised[1][0];
+            *Field += Charges.y * G * (Dual - glm::transpose(Dual));
+        }
     }
     return true;
 }
@@ -420,14 +407,14 @@ double FlatTransportFraction(const FWorldSceneCpu& P, const glm::dvec4& Event, c
         Fraction = std::min(Fraction, Entry / Length);
     };
     auto IncludeSingle = [&](const glm::dvec3& Center, const glm::dvec3& Velocity,
-                             double Mass, double Spin, bool Separated) {
+                             double Mass, double Spin) {
         if (!(Mass > 0.0)) return;
         double Gamma = 1.0 / std::sqrt(1.0 - glm::dot(Velocity, Velocity));
         auto Boost = [&](const glm::dvec3& Value) {
             return Value + Gamma * Gamma / (Gamma + 1.0) * glm::dot(Velocity, Value) * Velocity;
         };
         double Radius = 2.0 * std::max(P.FadeRadiusRs, 501.0) * Mass;
-        if (Separated) Radius = std::hypot(Radius, Spin);
+        Radius = std::hypot(Radius, Spin);
         IncludeSphere(Boost(glm::dvec3(Event) - Center),
             Boost(glm::dvec3(Delta) - Delta.w * Velocity), Radius);
     };
@@ -438,7 +425,7 @@ double FlatTransportFraction(const FWorldSceneCpu& P, const glm::dvec4& Event, c
         if (Object.Motion == EDomainMotion::Kepler && Delta.w != 0.0)
         {
             double Radius = 2.0 * std::max(P.FadeRadiusRs, 501.0) * Term.Mass;
-            if (Term.Separated) Radius = std::hypot(Radius, glm::length(Term.Spin));
+            Radius = std::hypot(Radius, glm::length(Term.Spin));
             double Eccentricity = 1.0 - Object.OrbitMajor.w;
             double MaximumSpeed = glm::length(glm::dvec3(Object.OrbitMajor)) * std::abs(Object.OrbitMinor.w)
                 * std::sqrt((1.0 + Eccentricity) / (1.0 - Eccentricity));
@@ -451,7 +438,7 @@ double FlatTransportFraction(const FWorldSceneCpu& P, const glm::dvec4& Event, c
         else
         {
             // 等时导航中 Kepler 的位置和 boost 都不随空间路径改变，可精确求平直段。
-            IncludeSingle(Term.Center, Term.Velocity, Term.Mass, glm::length(Term.Spin), Term.Separated);
+            IncludeSingle(Term.Center, Term.Velocity, Term.Mass, glm::length(Term.Spin));
         }
     }
     return Fraction;
@@ -615,7 +602,7 @@ FWorldMetric EvaluateWorldMetric(const FWorldSceneCpu& Parameters, const glm::dv
         Result.Ready = Result.Ready && Term.Ready;
         FKerrDyad Dyad;
         bool Active = EvaluateKerrTerm(Term, glm::dvec3(Event), Parameters.FadeRadiusRs, Dyad, &Result,
-                Term.Separated || ((CompleteDerivatives || Field) && !Term.Dynamic), Field,
+                (CompleteDerivatives || Field) && !Term.Dynamic, Field,
                 Field && Term.Domain > 0 ? Parameters.FieldCharges[Term.Domain - 1] : glm::dvec2(0.0));
         if (Active && Term.Dynamic)
         {
@@ -629,7 +616,7 @@ FWorldMetric EvaluateWorldMetric(const FWorldSceneCpu& Parameters, const glm::dv
     if (CompleteDerivatives && Result.DynamicField && Result.Ready && !ApproximateBinary)
     {
         // 推迟解依赖完整事件，包括空间方向；测地相机对同一场取四阶中心差分。
-        // 光线仍保留原作的冻结淡出/局部平动导数，不把它冒充完整联络。
+        // 着色器对每个场项求空间导数，时间导数仍采用局部平动近似。
         for (int Axis = 0; Axis < 4; ++Axis)
         {
             double Step = 2e-4 * std::max(1.0, std::min(Result.NearestRing, 100.0));
@@ -670,7 +657,7 @@ double EvaluateWorldDomainClearance(const FWorldSceneCpu& Parameters, const glm:
         glm::dvec3 Offset = glm::dvec3(Event) - Term.Center;
         glm::dvec3 Local = Offset + Gamma * Gamma / (Gamma + 1.0)
             * glm::dot(Term.Velocity, Offset) * Term.Velocity;
-        if (Term.Separated) Radius = std::hypot(Radius, glm::length(Term.Spin));
+        Radius = std::hypot(Radius, glm::length(Term.Spin));
         return glm::length(Local) - Radius;
     }
     return glm::length(glm::dvec3(Event) - Center) - 1.5 * Extent;
@@ -767,25 +754,15 @@ bool FWorldFreeFrame::SetKerrObserver(const FWorldEvent& Event, const glm::dvec4
     return SetOpticalFrame(Event, Direction, Time, Space);
 }
 
-bool FWorldFreeFrame::SetBinaryObserver(const FWorldSceneCpu& Parameters, const FWorldEvent& Event,
-                                        const glm::dvec4& Direction)
+// 给定逆度规的两列秩一更新，求本步标架及其逆。零列和重合的两列按同一公式计算。
+static bool KerrFrameStep(const glm::dmat2x4& L, const glm::dvec2& Weight, glm::dmat4& Frame,
+                          glm::dmat4& Inverse)
 {
-    // 只取相机所在传播域。分离成员、并合或任一项淡出时，空列自动给出单项或平直极限。
-    glm::dmat2x4 L(0.0);
     glm::dmat4x2 B(0.0);
-    int Column = 0;
-    bool Ready = true;
-    for (const auto& Term : Motion(Parameters, Parameters.CameraEvent, true, Parameters.CameraDomain))
+    for (int J = 0; J < 2; ++J)
     {
-        if (!Term.Dynamic || Term.Domain != Parameters.CameraDomain) continue;
-        // 与世界场景使用相同的临时轨道样本，历史就绪前禁止交给测地线。
-        Ready = Ready && Term.Ready;
-        FKerrDyad Dyad;
-        if (!EvaluateKerrTerm(Term, glm::dvec3(Parameters.CameraEvent), Parameters.FadeRadiusRs, Dyad)) continue;
-        L[Column] = Dyad.L;
-        glm::dvec4 Row = Dyad.F * LowerFlat(Dyad.L);
-        for (int I = 0; I < 4; ++I) B[I][Column] = Row[I];
-        ++Column;
+        glm::dvec4 Row = Weight[J] * LowerFlat(L[J]);
+        for (int I = 0; I < 4; ++I) B[I][J] = Row[I];
     }
 
     // g⁻¹η = I - LB。只在两列张成的子空间求主平方根，保留有限精度下的自内积。
@@ -803,12 +780,43 @@ bool FWorldFreeFrame::SetBinaryObserver(const FWorldSceneCpu& Parameters, const 
     // E = √(I-LB) = I - L (I+√(I-K))⁻¹ B。无需对 L、K 求逆，平行零矢量也适用。
     double Sum = 1.0 + C + D;
     glm::dmat4x2 W = (((Sum - Trace) * I + K) / (C * Sum)) * B;
-    glm::dmat4 E = glm::dmat4(1.0) - L * W;
-    _Anchor = glm::dmat4(E[3], E[0], E[1], E[2]);
-
+    Frame = glm::dmat4(1.0) - L * W;
     // E⁻¹ U = U + L (I-K)⁻¹ᐟ² W U。用相同的二维不变量读出实际切向。
     glm::dmat2 InverseRoot = ((1.0 + D - Trace) * I + K) / (C * D);
-    glm::dvec4 Local = Direction + L * (InverseRoot * (W * Direction));
+    Inverse = glm::dmat4(1.0) + L * (InverseRoot * W);
+    return true;
+}
+
+bool FWorldFreeFrame::SetBinaryObserver(const FWorldSceneCpu& Parameters, const FWorldEvent& Event,
+                                        const glm::dvec4& Direction)
+{
+    // 只取相机所在传播域。分离成员、并合或任一项淡出时，空列自动给出单项或平直极限。
+    glm::dmat2x4 L(0.0), N(0.0);
+    glm::dvec2 F(0.0), Radial(0.0);
+    int Column = 0;
+    bool Ready = true;
+    for (const auto& Term : Motion(Parameters, Parameters.CameraEvent, true, Parameters.CameraDomain))
+    {
+        if (!Term.Dynamic || Term.Domain != Parameters.CameraDomain) continue;
+        // 与世界场景使用相同的临时轨道样本，历史就绪前禁止交给测地线。
+        Ready = Ready && Term.Ready;
+        FKerrDyad Dyad;
+        if (!EvaluateKerrTerm(Term, glm::dvec3(Parameters.CameraEvent), Parameters.FadeRadiusRs, Dyad)) continue;
+        L[Column] = Dyad.L;
+        N[Column] = Dyad.N;
+        F[Column] = Dyad.F;
+        Radial[Column] = Dyad.Radial;
+        ++Column;
+    }
+
+    // 先处理径向伸缩，再将KS主方向写入这一标架。单项极限即单洞的ds标架。
+    glm::dmat4 Base(1.0), ToBase(1.0);
+    if (Radial != glm::dvec2(0.0) && !KerrFrameStep(N, Radial, Base, ToBase)) return false;
+    glm::dmat4 Principal, ToPrincipal;
+    if (!KerrFrameStep(ToBase * L, F, Principal, ToPrincipal)) return false;
+    glm::dmat4 E = Base * Principal;
+    _Anchor = glm::dmat4(E[3], E[0], E[1], E[2]);
+    glm::dvec4 Local = ToPrincipal * (ToBase * Direction);
     if (!SetOpticalFrame(Event, Direction, Local.w, glm::dvec3(Local))) return false;
     Observer.Ready = Ready;
     return true;

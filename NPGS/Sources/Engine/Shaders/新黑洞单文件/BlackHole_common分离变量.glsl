@@ -542,41 +542,255 @@ vec2 IntersectKerrEllipsoid(vec3 O, vec3 D, float r, float a) {
 }
 
 
-// 输入无符号 BL 半径与外边界，返回淡出权重及其径向导数。
-// 100Rs 内严格 KN；起点一阶、终点二阶导数为零，过渡单调。
-// 以静态观者45°推进曲线的角度和弯曲程度为拟合目标。
-vec2 RadialFade(float radius, float boundary) {
-    if (radius <= 100.0) return vec2(1.0, 0.0);
-    if (radius >= boundary) return vec2(0.0);
+// 从100Rs开始衰减，μ=(2Mr-Q²)w。径向用ds=dr+dw/2，抵消弱场偏折中质量梯度的一阶项。
+// 输入|r|和衰减终止半径，返回(w, dw/d|r|)。两端的一、二阶导数均为0。
+vec2 RadialFade(float radius, float boundary)
+{
+    if (radius <= 100.0)
+        return vec2(1.0, 0.0);
+    if (radius >= boundary)
+        return vec2(0.0);
 
     float width = boundary - 100.0;
     float u = (radius - 100.0) / width;
     float v = (boundary - radius) / width;
-    float u2 = u * u, v2 = v * v;
-
-    // 正系数 Bernstein 求值；拟合推进角度及其斜率增长，避免近似直线段。
-    float tail = v2 * v2 + 7.0 * u * v2 * v;
-    tail += 13.277911376015 * u2 * v2 + 22.129852293358 * u2 * u * v;
-    tail += 2.523722642619 * u2 * u2;
-    float value = v2 * v * tail;
-    float slope = -u * v2 * (15.444177247971 * v2 * v
-        + 78.424518602954 * u2 * v + 7.571167927858 * u2 * u) / width;
-    return vec2(value, slope);
+    float v2 = v * v;
+    float weight = v2 * v2 * (1.0 + u * (4.0 + 10.0 * u));
+    float slope = -60.0 * u * u * v2 * v / width;
+    return vec2(weight, slope);
 }
 
-// 把 KN 径向质量项平滑退到外侧平直时空。
-// 输入有符号 BL r，返回 (f,df/dr)；仅依赖 |r|，保持 Carter 分离。
-vec2 TransportFade(float r) {
-    float boundary = max(max(iOuterRadiusRs + 1.0, 501.0), iSpin * 2.0);
-    vec2 fade = RadialFade(abs(r), boundary);
+// 输入|r|和衰减终止半径，返回d²w/dr²。用来计算段内插值的径向二阶导数。
+float RadialFadeSecond(float radius, float boundary)
+{
+    if (radius <= 100.0 || radius >= boundary)
+        return 0.0;
+
+    float width = boundary - 100.0;
+    float u = (radius - 100.0) / width;
+    float v = (boundary - radius) / width;
+    return -60.0 * u * v * v * (2.0 - 5.0 * u) / (width * width);
+}
+
+// 返回衰减终止处的BL半径，单位Rs。大盘时取到盘外缘以外1Rs。
+float TransportBoundary()
+{
+    return max(max(iOuterRadiusRs + 1.0, 501.0), iSpin * 2.0);
+}
+
+// 输入有符号的BL半径r，返回(w, dw/dr)。
+vec2 TransportFade(float r)
+{
+    vec2 fade = RadialFade(abs(r), TransportBoundary());
     return vec2(fade.x, sign(r) * fade.y);
+}
+
+// 把坐标切向量v的径向分量由dr换成ds。n=∂X/∂r，∇r=n/(n·n)。
+// 输入KS位置x、自旋平方、有符号r及dw/dr，返回变换后的空间分量。
+vec3 RadialFrameVector(vec3 v, vec3 x, float a2, float r, float slope)
+{
+    if (slope == 0.0)
+        return v;
+
+    float planar = r / (r * r + a2);
+    vec3 n = vec3(planar * x.x, x.y / r, planar * x.z);
+    return v + (0.5 * slope * dot(n, v) / dot(n, n)) * n;
+}
+
+const float EPS = 1e-16;
+
+// Outgoing转Ingoing时，时间和绕Y轴的方位角之差。
+struct ChartShift
+{
+    float Time;
+    float Phase;
+};
+
+// 标准KN的换系原函数。输入有符号r、M、a和Q²，返回时间和方位角两项。
+ChartShift KerrChartShift(float r, float M, float a, float Q2)
+{
+    float a2 = a * a;
+    float M2 = M * M;
+    precise float Delta = r * r - 2.0 * M * r + a2 + Q2;
+    float delta_disc = M2 - (a2 + Q2);
+    float F_r = 0.0;
+    float g_r = 0.0;
+    float abs_Delta_safe = max(abs(Delta), EPS);
+
+    if (delta_disc > EPS)
+    {
+        // [情形 A: 非极端黑洞]
+        float K = sqrt(delta_disc);
+        float r_plus = M + K;
+        float r_minus = (a2 + Q2) / r_plus;
+
+        float x = r - M;
+        float integral;
+        if (abs(x) > 10.0 * K)
+        {
+            // K很小或|r|很大时，log里的比值趋近于1。展开atanh(K/(r-M))/K。
+            float u = K / x;
+            float u2 = u * u;
+            integral = -2.0 * (1.0 + u2 * (1.0 / 3.0 + u2 * (0.2 + u2 / 7.0))) / x;
+        }
+        else
+        {
+            float frac = abs(r - r_plus) / max(abs(r - r_minus), EPS);
+            integral = log(max(frac, EPS)) / K;
+        }
+        F_r = 2.0 * M * log(abs_Delta_safe) + (2.0 * M2 - Q2) * integral;
+        g_r = a * integral;
+    }
+    else if (delta_disc < -EPS)
+    {
+        // [情形 B: 裸奇点 (无视界)]
+        float K = sqrt(-delta_disc);
+        float integral = -atan(K, r - M) / K;
+        F_r = 2.0 * M * log(abs_Delta_safe) + 2.0 * (2.0 * M2 - Q2) * integral;
+        g_r = 2.0 * a * integral;
+    }
+    else
+    {
+        // [情形 C: 极端黑洞]
+        float rM = r - M;
+        float safe_rM = sign(rM) * max(abs(rM), EPS);
+        if (safe_rM == 0.0)
+            safe_rM = EPS;
+        float ln_rM = log(max(abs(rM), EPS));
+
+        F_r = 4.0 * M * ln_rM - 2.0 * (2.0 * M2 - Q2) / safe_rM;
+        g_r = -2.0 * a / safe_rM;
+    }
+
+    g_r += r == 0.0 ? sign(a) * kPi : 2.0 * atan(a, r);
+    return ChartShift(F_r, g_r);
+}
+
+// 沿|r|从first积到end。side为r的符号，boundary为衰减终止半径。
+// dT/ds=2μ/Δ，dφ/ds=a(dT/ds)/(r²+a²)，返回时间差和绕Y轴的转角。
+vec2 SingleFarShift(float first, float end, float side,
+                    float M, float a, float Q2, float boundary)
+{
+    // 令x=√|r|，dr=2·side·x dx。每段用6点Gauss求积，100到501Rs只需一段。
+    vec2 shift = vec2(0.0);
+    do
+    {
+        float last = min(6.0 * first, end);
+        float left = sqrt(first);
+        float h = 0.5 * (sqrt(last) - left);
+        vec2 integral = vec2(0.0);
+        for (int i = 0; i < 6; ++i)
+        {
+            float node = i < 2 ? 0.238619186083197 : i < 4 ? 0.661209386466265 : 0.932469514203152;
+            float weight = i < 2 ? 0.467913934572691 : i < 4 ? 0.360761573048139 : 0.171324492379170;
+            float x = left + h + ((i & 1) == 0 ? -h : h) * node;
+            float r = side * x * x;
+            vec2 fade = RadialFade(x * x, boundary);
+            float mass = (2.0 * M * r - Q2) * fade.x;
+            float rr = r * r + a * a;
+            float time = weight * x * (1.0 + 0.5 * side * fade.y) * mass / (rr - mass);
+            integral += vec2(time, time / rr);
+        }
+        shift += 4.0 * side * h * vec2(integral.x, a * integral.y);
+        first = last;
+    } while (first < end);
+    return shift;
+}
+
+// 把100Rs处的KN原函数接到衰减层，返回正r外边界处的积分常数。
+ChartShift ChartOrigin(float M, float a, float Q2)
+{
+    ChartShift ref = KerrChartShift(100.0, M, a, Q2);
+    float boundary = TransportBoundary();
+    vec2 tail = SingleFarShift(100.0, boundary, 1.0, M, a, Q2, boundary);
+    return ChartShift(ref.Time + tail.x, ref.Phase + tail.y);
+}
+
+// 测地相机按完整KN给出Outgoing坐标。返回它与光线所用Outgoing坐标的时差和转角。
+ChartShift CameraChartOrigin(float a, float Q2)
+{
+    ChartShift origin = ChartOrigin(CONST_M, a, Q2);
+    float d = CONST_M * CONST_M - (a * a + Q2);
+    // 裸奇点的时间原函数，相机用atan((r-M)/√(-d))，与上式相差π/2。
+    if (d < 0.0)
+        origin.Time += (2.0 * CONST_M * CONST_M - Q2) * kPi / sqrt(-d);
+    return origin;
+}
+
+// Outgoing转Ingoing。在正r外边界令两系的时钟和方位角相同。
+// 输入有符号的r。穿过r=0后，原函数仍用同一积分常数。
+ChartShift RadialChartShift(float r, float M, float a, float Q2)
+{
+    float boundary = TransportBoundary();
+    if (r >= boundary)
+        return ChartShift(0.0, 0.0);
+
+    if (r >= 100.0)
+    {
+        vec2 tail = SingleFarShift(r, boundary, 1.0, M, a, Q2, boundary);
+        return ChartShift(-tail.x, -tail.y);
+    }
+
+    ChartShift origin = ChartOrigin(M, a, Q2);
+    ChartShift shift = KerrChartShift(max(r, -100.0), M, a, Q2);
+    shift.Time -= origin.Time;
+    shift.Phase -= origin.Phase;
+    if (r < -100.0)
+    {
+        vec2 extra = SingleFarShift(100.0, min(-r, boundary), -1.0, M, a, Q2, boundary);
+        shift.Time += extra.x;
+        shift.Phase += extra.y;
+    }
+    return shift;
+}
+
+// 单洞核心中，动量和标架的径向分量都按ds表示。位置仍用r。
+// 输入有符号r，返回(dT/ds,dφ/ds)。
+vec2 ChartSlopes(float r, float M, float a, float Q2)
+{
+    float rr = r * r + a * a;
+    float mass = (2.0 * M * r - Q2) * TransportFade(r).x;
+    float delta = rr - mass;
+    float safeDelta = delta < 0.0 ? -max(abs(delta), EPS) : max(abs(delta), EPS);
+    float time = 2.0 * mass / safeDelta;
+    return vec2(time, time * a / rr);
+}
+
+// 绕自旋轴(+Y)旋转phase弧度。
+vec3 RotateChartDirection(vec3 direction, float phase)
+{
+    float cs = cos(phase);
+    float sn = sin(phase);
+    return vec3(cs * direction.x + sn * direction.z, direction.y, cs * direction.z - sn * direction.x);
+}
+
+// 笛卡尔Kerr-Schild坐标换系，Y轴为自旋轴。
+// 输入空间侧符号Side、M、a、Q²。OutToIn为true时由Outgoing转Ingoing。
+// X为事件(x,y,z,T)，P为协变四动量，二者都在原地更新。
+void TransportChart(inout vec4 X, float Side, inout vec4 P, float M, float a, float Q2, bool OutToIn)
+{
+    float mu, sigma;
+    float r = KerrSchildCoordinates(X.xyz, a * a, Side, mu, sigma);
+    vec3 gradient = KerrRadialGradient(X.xyz, r, a * a, mu, 1.0 / sigma);
+
+    ChartShift shift = RadialChartShift(r, M, a, Q2);
+    vec2 slope = ChartSlopes(r, M, a, Q2);
+    float direction = OutToIn ? 1.0 : -1.0;
+
+    // P_T和L_y不变，径向动量的修正沿∇r。
+    float Ly = X.z * P.x - X.x * P.z;
+    P.xyz -= direction * (P.w * slope.x + Ly * slope.y) * gradient;
+    X.xyz = RotateChartDirection(X.xyz, direction * shift.Phase);
+    X.w += direction * shift.Time;
+    P.xyz = RotateChartDirection(P.xyz, direction * shift.Phase);
 }
 
 struct KerrGeometry {
     float r;
     float r2;
     float a2;
-    float f;              
+    float f;
+    vec2  Fade;           // 光线所在处的w和dw/dr
     vec3  grad_r;         
     vec4  l_up;           // l^u = (lx, ly, lz, -1)
     vec4  l_down;         // l_u = (lx, ly, lz, 1)
@@ -585,13 +799,10 @@ struct KerrGeometry {
     float inv_sigma;      // 1 / (r² + a²μ²)
 };
 
-//fade用于在接近包围盒边界时强行过渡为平直时空。直接乘在f上。下文中gravityfade同。
-
-
-// 构造 KS 度规的标量与主零方向。
-// 输入位置 X、a、Q²、淡出 fade、空间侧和系方向，输出 geo；
-// 不在此计算径向梯度。
-void ComputeGeometryScalars(vec3 X, float PhysicalSpinA, float PhysicalQ2, float fade, float r_sign, bool isOutgoing, out KerrGeometry geo) {
+// 计算Kerr-Schild度规。输入位置X、a、Q²、质量项的权重fade、r的符号和坐标系。
+// 输出geo中的半径、度规系数和主零方向，梯度另算。
+void ComputeGeometryScalars(vec3 X, float PhysicalSpinA, float PhysicalQ2, float fade,
+                            float r_sign, bool isOutgoing, out KerrGeometry geo) {
     geo.a2 = PhysicalSpinA * PhysicalSpinA;
     
     // 决定流入还是流出
@@ -620,7 +831,7 @@ void ComputeGeometryScalars(vec3 X, float PhysicalSpinA, float PhysicalQ2, float
     geo.inv_sigma = 1.0 / Sigma;
     geo.inv_r2_a2 = 1.0 / (geo.r2 + geo.a2);
     
-    // 修改处：向外/向内仅反转径向成分，保留自旋成分
+    // Outgoing与Ingoing的径向分量反号，自旋项同号。
     float lx = (dirSign * geo.r * X.x - PhysicalSpinA * X.z) * geo.inv_r2_a2;
     float ly = dirSign * geo.mu;
     float lz = (dirSign * geo.r * X.z + PhysicalSpinA * X.x) * geo.inv_r2_a2;
@@ -632,7 +843,14 @@ void ComputeGeometryScalars(vec3 X, float PhysicalSpinA, float PhysicalQ2, float
     geo.f = (2.0 * CONST_M * geo.r - PhysicalQ2) * geo.inv_sigma * fade;
 }
 
-
+// 计算光线所在处的度规，同时记录淡出函数及其导数。
+// 输入KS空间坐标、黑洞参数、空间侧和坐标系，输出geo。
+void ComputeRayGeometry(vec3 X, float a, float Q2, float side, bool outgoing, out KerrGeometry geo)
+{
+    ComputeGeometryScalars(X, a, Q2, 1.0, side, outgoing, geo);
+    geo.Fade = TransportFade(geo.r);
+    geo.f *= geo.Fade.x;
+}
 
 // 恢复 ∂r/∂xᵢ。
 // 输入位置 X 及已计算的 geo，更新 geo.grad_r，其余几何量保持不变。
@@ -673,163 +891,6 @@ vec4 LowerIndex(vec4 P_contra, KerrGeometry geo) {
     float L_dot_P = dot(geo.l_down, P_contra);
     
     return P_flat + geo.f * L_dot_P * geo.l_down;
-}
-
-//inout换系
-
-// 物理常量与数值容差定义
-const float EPS = 1e-16; // 防止除0和对数域爆炸的安全容差
-
-//
-// 笛卡尔 Kerr-Schild 坐标系 Ingoing/Outgoing 相互变换 (Y轴自旋版)
-// 
-// @param X          inout: 四坐标 (x, y, z, T)  (注：y为自旋轴)
-// @param r_sign     in:    径向符号 (+1.0 或 -1.0)
-// @param P          inout: 协变四动量 (p_x, p_y, p_z, p_T)
-// @param M, a, Q    in:    黑洞三毛参数
-// @param out_to_in  in:    false: In->Out;  true: Out->In
-//
-
-// 绕 Y 轴的标准 KN 入/出流 KS 换系。
-// 输入空间侧、M、a、Q² 和 OutToIn，原地变换事件 X 与协变 P；
-// 远场淡出修正由 TransportChart 补充。
-void transformKerrSchild_YSpin(inout vec4 X, in float r_sign, inout vec4 P, 
-                               in float M, in float a, in float Q2, in bool out_to_in) 
-{
-    // 1. 提取变量
-    float x = X.x, y = X.y, z = X.z, t = X.w;
-    float px = P.x, py = P.y, pz = P.z, pt = P.w;
-    
-    float a2 = a * a;
-    float M2 = M * M;
-
-    // 2. 恢复与相机、光线步进相同的有符号 r 和极角
-    float mu, Sigma;
-    float r = KerrSchildCoordinates(X.xyz, a2, r_sign, mu, Sigma);
-
-    // 3. 计算视界函数 Delta
-    float Delta = r*r - 2.0*M*r + a2 + Q2;
-    float safe_Delta = sign(Delta) * max(abs(Delta), EPS);
-    if (safe_Delta == 0.0) safe_Delta = EPS;
-
-    // 4. 换系时协变动量的修正沿 ∂r/∂xᵢ
-    vec3 grad_r = KerrRadialGradient(X.xyz, r, a2, mu, 1.0 / Sigma);
-
-    // 5. 分析黑洞类型并计算积分函数 F(r) 和 g(r)
-    float delta_disc = M2 - (a2 + Q2); 
-    float F_r = 0.0;
-    float g_r = 0.0;
-    float abs_Delta_safe = max(abs(Delta), EPS);
-
-    if (delta_disc > EPS) {
-        // [情形 A: 非极端黑洞]
-        float K = sqrt(delta_disc);
-        float r_plus = M + K;
-        float r_minus = (a2 + Q2) / r_plus;
-        
-        float frac = abs(r - r_plus) / max(abs(r - r_minus), EPS);
-        float ln_arg = log(max(frac, EPS));
-        float ln_Delta = log(abs_Delta_safe);
-
-        F_r = 2.0 * M * ln_Delta + ((2.0 * M2 - Q2) / K) * ln_arg;
-        g_r = (a / K) * ln_arg;
-        
-    } else if (delta_disc < -EPS) {
-        // [情形 B: 裸奇点 (无视界)]
-        float K = sqrt(-delta_disc);
-        float ln_Delta = log(abs_Delta_safe);
-        float atan_arg = atan((r - M) / K);
-
-        F_r = 2.0 * M * ln_Delta + (2.0 * (2.0 * M2 - Q2) / K) * atan_arg;
-        g_r = (2.0 * a / K) * atan_arg;
-        
-    } else {
-        // [情形 C: 极端黑洞]
-        float rM = r - M;
-        float safe_rM = sign(rM) * max(abs(rM), EPS);
-        if (safe_rM == 0.0) safe_rM = EPS;
-        float ln_rM = log(max(abs(rM), EPS));
-
-        F_r = 4.0 * M * ln_rM - 2.0 * (2.0 * M2 - Q2) / safe_rM;
-        g_r = -2.0 * a / safe_rM;
-    }
-
-    g_r += r == 0.0 ? sign(a) * kPi : 2.0 * atan(a, r);
-    // 6. 计算导数与动量标量 K_p
-    float F_prime = 2.0 * (2.0 * M * r - Q2) / safe_Delta;
-    
-    float g_prime = 2.0 * a / safe_Delta - 2.0 * a / (r * r + a * a);
-
-    // 角动量 Ly (自旋轴为 y，对应的轨道角动量守恒量)
-    float Ly = z * px - x * pz; 
-    float K_p = F_prime * pt + g_prime * Ly;
-
-    // 7. 处理换系方向逻辑
-    float dir = out_to_in ? -1.0 : 1.0; 
-    
-    // 旋转角与时间延迟
-    float angle      = -dir * g_r;
-    float time_shift = -dir * F_r;
-    
-    // 8. 修正空间动量 (利用新的径向梯度)
-    vec3 P_tilde = vec3(px, py, pz) + dir * grad_r * K_p;
-
-    // 9. 旋转矩阵 (作用于 Z-X 平面，绕 Y 轴)
-    float cos_a = cos(angle);
-    float sin_a = sin(angle);
-
-    // 10. 赋值回原变量 (应用 Z-X 平面的旋转和时间偏移)
-    X.x = x * cos_a + z * sin_a; // 原公式的 y'
-    X.y = y;                     // Y 坐标(自旋轴)不变
-    X.z = z * cos_a - x * sin_a; // 原公式的 x'
-    X.w = t + time_shift;
-
-    P.x =   P_tilde.z * sin_a + P_tilde.x * cos_a;
-    P.y =   P_tilde.y;             // P_y(自旋方向动量)不变
-    P.z = - P_tilde.x * sin_a + P_tilde.z * cos_a;
-    P.w = pt;                    // 能量 Pt 不变
-}
-// E=1、L_y=0、Carter Q=0 的中性自由落体观者四速
-
-// 包含径向淡出的入/出流 KS 换系。
-// 输入 Side、M、a、Q²、方向 OutToIn，原地变换 X/P；
-// 100Rs 外补上相对标准 KN 原函数的积分差。
-void TransportChart(inout vec4 X, float Side, inout vec4 P, float M, float a, float Q2, bool OutToIn) {
-    float r = KerrSchildRadius(X.xyz, a, Side);
-    float Ly = X.z * P.x - X.x * P.z;
-    transformKerrSchild_YSpin(X, Side, P, M, a, Q2, OutToIn);
-    if (abs(r) <= 100.0) return;
-    const vec4 nodes = vec4(-0.8611363115940526, -0.3399810435848563, 0.3399810435848563, 0.8611363115940526);
-    const vec4 weights = vec4(0.3478548451374539, 0.6521451548625461, 0.6521451548625461, 0.3478548451374539);
-    float start = sign(r) * 100.0;
-    float h = (r - start) / 8.0;
-    vec2 shift = vec2(0.0);
-    for (int i = 0; i < 8; i++) {
-        float middle = start + (float(i) + 0.5) * h;
-        for (int j = 0; j < 4; j++) {
-            float s = middle + 0.5 * h * nodes[j];
-            float oldMass = 2.0 * M * s - Q2;
-            float mass = oldMass * TransportFade(s).x;
-            float oldDelta = s * s + a * a - oldMass;
-            float delta = s * s + a * a - mass;
-            shift += weights[j] * vec2(mass / delta - oldMass / oldDelta, a * (1.0 / delta - 1.0 / oldDelta));
-        }
-    }
-    shift *= h;
-    float oldMass = 2.0 * M * r - Q2;
-    float mass = oldMass * TransportFade(r).x;
-    float oldDelta = r * r + a * a - oldMass;
-    float delta = r * r + a * a - mass;
-    float direction = OutToIn ? -1.0 : 1.0;
-    float coefficient = 2.0 * (mass / delta - oldMass / oldDelta) * P.w
-                      + 2.0 * a * (1.0 / delta - 1.0 / oldDelta) * Ly;
-    float sigma = r * r + a * a * X.y * X.y / (r * r);
-    vec3 gradient = vec3(r * X.x, (r * r + a * a) * X.y / r, r * X.z) / sigma;
-    P.xyz += direction * coefficient * gradient;
-    float angle = -direction * shift.y;
-    float cs = cos(angle), sn = sin(angle);
-    X = vec4(cs * X.x + sn * X.z, X.y, cs * X.z - sn * X.x, X.w - direction * shift.x);
-    P = vec4(cs * P.x + sn * P.z, P.y, cs * P.z - sn * P.x, P.w);
 }
 
 // 构造当前径向淡出度规中的落体观者。
@@ -966,7 +1027,7 @@ struct ObserverLens {
 // KS 零矢量正交化
 // 三维模式的前三列对应局部 X、Y、Z 轴，最后一列是类时轴。
 // 类时观者沿最后一列，类空观者沿前三列的 N 方向，最后一列为与观者正交的 H。
-// 四维模式直接使用传入的标架，保持原有列序和尺度。
+// 四维模式把传入的KN标架换到光线所用的度规，列序和尺度不变。
 // =============================================================================
 bool GetKSObserverFrame(vec3 X, KerrGeometry geo, int ObserverMode, bool isOutgoing,
                         out mat4 Frame_up, out ObserverLens Lens, out bool CameraSpacelike)
@@ -977,8 +1038,14 @@ bool GetKSObserverFrame(vec3 X, KerrGeometry geo, int ObserverMode, bool isOutgo
     // 四维模式沿用外传标架。类空时前两列是横向空间轴，后两列依次为 H、U。
     if (ObserverMode == -1) {
         Frame_up = mat4(ie1_up, ie2_up, ie3_up, iU_up);
+        // l是两套度规共用的零矢量。沿l修正四根轴，保持各轴之间的内积。
+        if (geo.Fade.x != 1.0) {
+            float PhysicalF = (geo.r - iQ2 * CONST_M * CONST_M) * geo.inv_sigma;
+            for (int i = 0; i < 4; ++i)
+                Frame_up[i] += 0.5 * (PhysicalF - geo.f) * dot(geo.l_down, Frame_up[i]) * geo.l_up;
+        }
         CameraSpacelike = HasCausalCamera() ? iCameraProjection.x != 0.0
-                                             : dot(iU_up, LowerIndex(iU_up, geo)) > 0.0;
+                                             : dot(Frame_up[3], LowerIndex(Frame_up[3], geo)) > 0.0;
         return true;
     }
 
@@ -1018,8 +1085,9 @@ bool GetKSObserverFrame(vec3 X, KerrGeometry geo, int ObserverMode, bool isOutgo
         return true;
     }
 
-    // 3. 指定坐标三速。先在原坐标系中求 V²，再到辅助标架读出纵轴和时间分量。
+    // 3. 输入KS坐标三速dX/dt。把径向分量换成ds/dt，再求四速的模方。
     vec3 Velocity = (ObserverMode == 3) ? -iCameraVelocity.xyz : iCameraVelocity.xyz;
+    Velocity = RadialFrameVector(Velocity, X, geo.a2, geo.r, geo.Fade.y);
     vec4 V_up = vec4(Velocity, 1.0);
     float Projection = dot(geo.l_down, V_up);
     float V_sq = ObserverNormSq(Velocity, geo.f, Projection);
@@ -1129,8 +1197,6 @@ vec4 GetSpacelikeMomentum(vec3 ViewDir, mat3 CameraToLocal, ObserverLens Lens,
 // 将镜头方向转为相机事件处的协变四动量，同时记录接收量 -P_mu U^mu。
 vec4 GetInitialMomentum(vec3 ViewDir, mat3 CameraToLocal, ObserverLens Lens,
                         KerrGeometry geo, mat4 Frame_up,
-                        vec3 X, float PhysicalSpinA, float PhysicalQ2,
-                        float GravityFade, float UniverseSign, bool isOutgoing,
                         inout RayReceiver Receiver, out SeparatedRaySeed Seed)
 {
     Seed = SeparatedRaySeed(false, vec3(0.0), 0.0);
@@ -1138,18 +1204,10 @@ vec4 GetInitialMomentum(vec3 ViewDir, mat3 CameraToLocal, ObserverLens Lens,
     if (HasCausalCamera()) {
         // 外传镜头已包含分片和桥接 boost，直接在输运标架中合成。
         vec4 Coefficients = CausalCameraRay(vec4(1.0, -ViewDir.xy, ViewDir.z), Receiver.Energy);
-        vec4 P_up = mat4(iU_up, ie1_up, ie2_up, ie3_up) * Coefficients;
-
-        // C++ 使用严格 KN，将它的标架等距映射到 shader 的远区淡出度规。
-        if (GravityFade != 1.0) {
-            KerrGeometry Physical;
-            ComputeGeometryScalars(X, PhysicalSpinA, PhysicalQ2, 1.0, UniverseSign, isOutgoing, Physical);
-            P_up += 0.5 * (Physical.f - geo.f) * dot(Physical.l_down, P_up) * Physical.l_up;
-        }
-
+        vec4 P_up = mat4(Frame_up[3], Frame_up[0], Frame_up[1], Frame_up[2]) * Coefficients;
         vec4 P_cov = LowerIndex(P_up, geo);
         // 用同一组镜头系数组合角向动量、能量和径向导数，避免从单精度 P 反推。
-        if (abs(iCameraProjection.w) >= 2.0 && GravityFade == 1.0) {
+        if (abs(iCameraProjection.w) >= 2.0 && abs(geo.r) <= 100.0) {
             vec4 AngularEnergy = iCameraRayFrame * Coefficients;
             Seed.W = AngularEnergy.xyz;
             Seed.Dr = dot(iCameraRadialFrame, Coefficients);
@@ -1413,6 +1471,7 @@ struct NearRayOrbit {
     bool Compact;
     bool BoundedInterval;
     float EntryR, EntryDistance;
+    float FarExitDistance; // 远区转向点到外边界的半径差
 };
 
 // 固定半径查询只保存交点；三个单调行程、每行程至多五个请求。
@@ -1439,7 +1498,7 @@ float RadiusTimeDensity(float r, float speed, float s, vec2 value, NearRayOrbit 
     float p = o.HasRoot ? o.RootP + o.E * (r - o.Root) * (r + o.Root)
                        : o.E * (r * r + o.a * o.a) - o.a * o.L;
     float F = o.K / (p + s * speed);
-    if (o.HasRoot && s * o.RootP > 0.0) {
+    if (o.HasRoot && o.a != 0.0 && s * o.RootP > 0.0) {
         return value.x * ((r - o.Root) * (r + o.Root) * F + o.a * o.L - o.a * o.a * o.E)
              + (o.Root * o.Root + o.a * o.a) / o.a * value.y;
     }
@@ -1514,9 +1573,15 @@ float NearRayPrimitive(float r, NearRayOrbit o) {
         float rm = (o.a * o.a + o.Q2) / rp;
         if (o.HasRoot && r == o.Root && o.HorizonOffset >= 0.0)
             return log((2.0 * h + o.HorizonOffset) / o.HorizonOffset) / (2.0 * h);
+        float x = r - 0.5;
+        if (h < 0.1 * abs(x))
+        {
+            float u2 = d / (x * x);
+            return -(1.0 + u2 * (1.0 / 3.0 + u2 * (0.2 + u2 / 7.0))) / x;
+        }
         return log(abs((r - rp) / (r - rm))) / (2.0 * h);
     }
-    if (d < 0.0) return atan((r - 0.5) / sqrt(-d)) / sqrt(-d);
+    if (d < 0.0) return -atan(sqrt(-d), r - 0.5) / sqrt(-d);
     return -1.0 / (r - 0.5);
 }
 
@@ -1766,6 +1831,223 @@ vec2 NearRayIntegrand(float t, float s, NearRayOrbit o) {
     return weight * vec2(1.0, o.a == 0.0 ? 0.0 : o.a * o.K / (P + s * speed));
 }
 
+struct SharedRadialPlanState {
+    NearRayOrbit Orbit;
+    float CameraR, NearStartR, ExitR;
+    bool FarOnly, Turn, Bounded, FiniteEnd;
+    bool RegionReturn;
+    int StopTurns;
+    float ReturnR, ReturnDirection;
+    vec2 Bounds;
+    float Direction;
+    int Steps;
+};
+
+SharedRadialPlanState SharedRadialPlan;
+
+//只画吸积盘和喷流时，边做径向积分边记下沿途的点
+bool MediaEnabled;
+vec2 MediaRange;
+
+bool MediaUniverse(int crossings)
+{
+    return abs(iInWhichUniverse - crossings) % 3 == 0;
+}
+
+//非束缚光线最多一进一出，r>0的部分在P=0和100Rs处分开，最多2*(9+9+5)个点
+//束缚光线还要在两转向点的中间分一次，最多3*4*4个点
+const int StreamPointCount = 48;
+const int StreamPieceCount = 12;
+vec4 StreamPoints[StreamPointCount]; //r，Mino时间γ，绕y轴转过的角度，坐标时的径向部分
+uint StreamPieces[StreamPieceCount]; //低8位为下一段的起始下标，位8和9分别为outgoing和向内，从位10起记进内视界的次数
+int StreamPointIndex;
+int StreamPieceIndex;
+
+int StreamCrossings;
+bool StreamBounded;
+bool StreamFinished;
+bool StreamHasTermination;
+float StreamTermination;
+bool StreamInside;
+float StreamInner;
+
+void StreamReset(float r, float a, float q2, bool hasTermination, float termination)
+{
+    StreamPointIndex = 0;
+    StreamPieceIndex = 0;
+    StreamBounded = false;
+    StreamFinished = false;
+    StreamHasTermination = hasTermination;
+    StreamTermination = termination;
+    bool extension = iWhitehole == 1 && a * a + q2 <= 0.25;
+    StreamInner = extension ? KerrHorizonRadii(a, q2).y : -1e30;
+    StreamInside = r < StreamInner;
+    StreamCrossings = StreamInside ? 1 : 0;
+}
+
+// ρ=|r|，ρt为转向半径。令q=1-√(|ρ-ρt|/(ρ+ρt))，转向点处q=1。
+// 输入ρ和轨道，返回q。ρ很大时有理化，避免两个接近1的数相减。
+float FarRootParameter(float radius, NearRayOrbit o)
+{
+    float rt = abs(o.Root);
+    if (o.Side * o.Root < 0.0)
+        return 1.0 - sqrt(max(0.0, (rt - radius) / (rt + radius)));
+    return 2.0 * rt / (radius + rt + sqrt(max(0.0, (radius - rt) * (radius + rt))));
+}
+
+float StreamParameter(float r, NearRayOrbit o, bool far, bool rooted)
+{
+    if (far)
+        return rooted ? FarRootParameter(abs(r), o) : 1.0 / abs(r);
+    float t = NearRayParameter(r, o);
+    return o.Width > 0.0 ? asinh((t - o.Bottleneck) / o.Width) : t;
+}
+
+// 求第j个Gauss-Legendre插值基函数在[-1,x]上的积分。
+// 输入节点序号j、整步权重weight和内缘所在的x，返回从-1积到内缘时这个点的权重。
+float AngularPrefixWeight(int j, float weight, float x)
+{
+    //把积分写成(1+x)*weight/2+(x²-1)*六次多项式，8个点左右对称，算4个就行
+    const vec4 low[4] = vec4[4](
+        vec4(-0.05085867293, 0.06848749998, -0.060164838, -0.1395306181),
+        vec4(-0.11008373,    0.04201480624, -0.06666800153, 0.8357921759),
+        vec4(-0.1607065207,  0.3321684648,  -0.3275041706, -1.560021276),
+        vec4(-0.1581186048, -0.442670771,    1.542794195, 0.8637597186));
+    const vec3 high[4] = vec3[4](
+        vec3(0.102300263, 0.4329026441, -0.3944536236),
+        vec3(-0.8139481295, -1.153158978, 1.266545203),
+        vec3(2.372885528, 1.271747531, -2.117431901),
+        vec3(-3.798742463, -0.5514911973, 2.630663386));
+
+    float signX = j < 4 ? 1.0 : -1.0;
+    int k = min(j, 7 - j);
+    float y = x * signX;
+    vec4 a = low[k];
+    vec3 b = high[k];
+    float tail = b.x + y * (b.y + y * b.z);
+    float value = a.x + y * (a.y + y * (a.z + y * (a.w + y * tail)));
+    return (1.0 + x) * (0.5 * weight + (x - 1.0) * signX * value);
+}
+
+// 这段光路要记录的径向步边界，First和Last都在内。
+struct StreamWindow
+{
+    int First;
+    int Last;//步数不一定是Stride的整数倍，最后一点单独记
+    int Stride;
+};
+
+// 求从ra到rb这一段落在盘和喷流半径范围内的部分。
+// 输入径向换元后的起点za、步长h和步数panels，返回要记录的首尾下标和间隔。
+// 需要截到内缘时，cut给出内缘半径和从za起算的步数，含小数部分。
+StreamWindow StreamBegin(float ra, float rb, float za, float h, int panels, bool far, bool rooted,
+                         NearRayOrbit o, out vec2 cut)
+{
+    cut = vec2(0.0, -1.0);
+    const StreamWindow empty = StreamWindow(1, 0, 1);
+    if (!MediaEnabled || StreamFinished || h == 0.0)
+        return empty;
+
+    bool inward = rb < ra;
+    bool inner = rb < StreamInner || (rb == o.Root && StreamInner > -1e30 &&
+        (o.HorizonOffset >= 0.0 || (o.a == 0.0 && o.Q2 == 0.0 && rb == 0.0)));
+    int crossing = StreamCrossings;
+    if (inner && !StreamInside)
+        StreamCrossings++;
+    StreamInside = inner;
+    float lo = max(MediaRange.x, min(ra, rb));
+    float hi = min(MediaRange.y, max(ra, rb));
+    if (StreamBounded && SharedRadialPlan.RegionReturn && sign(rb - ra) == SharedRadialPlan.ReturnDirection &&
+        (SharedRadialPlan.ReturnR - ra) * (SharedRadialPlan.ReturnR - rb) <= 0.0 && SharedRadialPlan.ReturnR != ra)
+    {
+        StreamFinished = true;//束缚光线回到原区，取点到这里为止
+        if (inward)
+            lo = max(lo, SharedRadialPlan.ReturnR);
+        else
+            hi = min(hi, SharedRadialPlan.ReturnR);
+    }
+    if (StreamBounded && inward && StreamHasTermination && rb <= StreamTermination)
+    {
+        StreamFinished = true;
+        lo = max(lo, StreamTermination);
+    }
+    if (crossing != StreamCrossings)
+    {
+        if (MediaUniverse(crossing))
+            lo = max(lo, StreamInner);
+        else
+        {
+            hi = min(hi, StreamInner);
+            crossing = StreamCrossings;
+        }
+    }
+    if (hi <= lo || !MediaUniverse(crossing))
+        return empty;
+
+    float first = inward ? hi : lo;
+    float last = inward ? lo : hi;
+    int begin = first == ra ? 0 : int(floor((StreamParameter(first, o, far, rooted) - za) / h));
+    int end = last == rb ? panels : int(ceil((StreamParameter(last, o, far, rooted) - za) / h));
+    begin = clamp(begin, 0, panels - 1);
+    end = clamp(end, begin + 1, panels);
+
+    //临界光线在盘内缘以内可能还要绕好几圈，插值时把这一段截到内缘
+    if (!far && lo > min(ra, rb) && (StreamFinished || o.Width > 0.0 || min(ra, rb) < 1.0))
+        cut = vec2(lo, (StreamParameter(lo, o, false, false) - za) / h);
+
+    int budget = StreamBounded ? 3 : far ? 4 : 8;
+    //转向点离黑洞远，光线弯得少，可以隔几步记一个点
+    if (!StreamBounded && !far && o.HasRoot && o.Side > 0.0 && o.Root >= 2.25 &&
+        o.Width == 0.0 && abs(o.a) + sqrt(abs(o.Q2)) < 0.33333333 * o.Root)
+        budget = o.Root >= 5.0 ? 2 : 4;
+    int stride = (end - begin + budget - 1) / budget;
+    int count = 1 + (end - begin + stride - 1) / stride;
+    uint tag = uint(StreamPointIndex + count) | (RadiusOutgoing ? 256u : 0u) |
+               (inward ? 512u : 0u) | (uint(crossing) << 10);
+    StreamPieces[StreamPieceIndex++] = tag;
+    if (begin == 0)
+        StreamPoints[StreamPointIndex++] = vec4(ra, RadiusPrefix);
+    return StreamWindow(begin, end, stride);
+}
+
+// 按 window 的间隔把第 i 步末尾的半径、γ、方位角和径向坐标时记入 StreamPoints。
+void StreamRecord(StreamWindow window, int i, int panels, float ra, float rb, float za, float h,
+                  vec3 sum, float s, NearRayOrbit o, bool far, bool rooted)
+{
+    int boundary = i + 1;
+    if (boundary < window.First || boundary > window.Last ||
+        (boundary != window.Last && (boundary - window.First) % window.Stride != 0))
+        return;
+    float r = rb;
+    if (boundary != panels)
+    {
+        float z = za + float(boundary) * h;
+        if (far)
+        {
+            float u = 1.0 - z;
+            float rho = rooted ? abs(o.Root) * (1.0 + u * u) / (z * (2.0 - z)) : 1.0 / z;
+            r = sign(ra + rb) * rho;
+        }
+        else
+        {
+            float t = o.Width > 0.0 ? o.Bottleneck + o.Width * sinh(z) : z;
+            if (o.HasRoot)
+            {
+                float u = sinh(t);
+                r = o.Root + o.Side * o.Scale * u * u;
+            }
+            else
+            {
+                vec2 sc = TransportRadialSinCos(t);
+                r = o.Scale * sc.x / sc.y;
+            }
+        }
+    }
+    vec3 point = RadiusReadPoint(ra, r, -0.5 * abs(h) * sum, s, sign(rb - ra), far,
+                                 o.HasRoot && r == o.Root, o);
+    StreamPoints[StreamPointIndex++] = vec4(r, point);
+}
+
 // 查询版附带时间密度，纯光路保留原来的求积热循环。
 vec2 RadiusNearIntegrand(float t, float s, NearRayOrbit o, out float timeDensity) {
     timeDensity = 0.0;
@@ -1779,6 +2061,8 @@ vec2 RadiusNearIntegrand(float t, float s, NearRayOrbit o, out float timeDensity
         float g0 = o.RootDerivative;
         float g = o.Side * g0 + x * (6.0 * o.E * o.E * rt * rt + o.B
                 + x * (4.0 * o.Side * o.E * o.E * rt + o.E * o.E * x));
+        if (x > 0.001 * max(abs(rt),1e-3) && abs(g) < 8e-6 * (abs(g0) + abs(x*o.B)))
+            g = NearRayPotential(r,o) / x;
         speed = sqrt(x * g);
         weight = 2.0 * sqrt(o.Scale) * ch / sqrt(g);
         float p0 = o.RootP;
@@ -1793,7 +2077,7 @@ vec2 RadiusNearIntegrand(float t, float s, NearRayOrbit o, out float timeDensity
             float denom0 = p0 + s * 2.0 * u * v0;
             float residue = o.K * (-dv * p0 - v * dp - s * 0.5 * u * dg) / (v * denom * v0 * denom0);
             vec2 value = vec2(weight, o.a * sqrt(o.Scale) * ch * residue);
-            if (o.a != 0.0) timeDensity = RadiusTimeDensity(r, speed, s, value, o);
+            timeDensity = RadiusTimeDensity(r, speed, s, value, o);
             return value;
         }
     } else {
@@ -1806,7 +2090,7 @@ vec2 RadiusNearIntegrand(float t, float s, NearRayOrbit o, out float timeDensity
     float P = o.HasRoot ? o.RootP + o.E * (r - o.Root) * (r + o.Root)
                        : o.E * (r * r + o.a * o.a) - o.a * o.L;
     vec2 value = weight * vec2(1.0, o.a == 0.0 ? 0.0 : o.a * o.K / (P + s * speed));
-    if (o.a != 0.0) timeDensity = RadiusTimeDensity(r, speed, s, value, o);
+    if (o.a != 0.0 || MediaEnabled) timeDensity = RadiusTimeDensity(r, speed, s, value, o);
     return value;
 }
 
@@ -1840,11 +2124,16 @@ vec2 RadiusNearPiece(float ra, float rb, NearRayOrbit o, int Steps) {
     vec2 compensation = vec2(0.0);
     float queryTime = 0.0;
     RadiusBeginPiece(ra, s * sign(rb - ra), o);
-    RadiusPreparePiece(ra, rb, za, h, panels, o);
+    if (RadiusQueries) RadiusPreparePiece(ra, rb, za, h, panels, o);
+    vec2 angularCut;
+    StreamWindow streamWindow = StreamBegin(ra, rb, za, h, panels, false, false, o, angularCut);
+    int cutPanel = angularCut.y < 0.0 ? -1 : rb < ra ? streamWindow.Last - 1 : streamWindow.First;
+    float cutX = 2.0 * (angularCut.y - float(cutPanel)) - 1.0;
     for (int i = 0; i < panels; i++) {
         float middle = za + (float(i) + 0.5) * h;
         vec3 prefix = vec3(value, queryTime);
-        bool queryPanel = RadiusPanelActive(i, panels);
+        vec3 clippedSum = prefix;
+        bool queryPanel = RadiusQueries && RadiusPanelActive(i, panels);
         for (int j = 0; j < 8; j++) {
             float z = middle + 0.5 * h * nodes[j];
             float t = o.Width > 0.0 ? o.Bottleneck + o.Width * sinh(z) : z;
@@ -1853,15 +2142,26 @@ vec2 RadiusNearPiece(float ra, float rb, NearRayOrbit o, int Steps) {
             vec2 density = RadiusNearIntegrand(t, s, o, timeDensity);
             if (queryPanel) RadiusValues[j] = jacobian * vec3(density, timeDensity);
             queryTime += weights[j] * jacobian * timeDensity;
+            if (i == cutPanel)
+                clippedSum += AngularPrefixWeight(j, weights[j], cutX) * jacobian * vec3(density, timeDensity);
             vec2 term = weights[j] * jacobian * density - compensation;
             precise vec2 next = value + term;
             compensation = (next - value) - term;
             value = next;
         }
+        if (i == cutPanel)
+        {
+            vec3 point = RadiusReadPoint(ra, angularCut.x, -0.5 * abs(h) * clippedSum, s, sign(rb - ra),
+                                         false, false, o);
+            int slot = rb < ra ? StreamPointIndex++ : StreamPointIndex - 1;
+            StreamPoints[slot] = vec4(angularCut.x, point);
+        }
+        if (i != cutPanel || rb > ra)
+            StreamRecord(streamWindow, i, panels, ra, rb, za, h, vec3(value, queryTime), s, o, false, false);
         if (queryPanel) RadiusReadPanel(ra, rb, h, i, panels, prefix, vec3(value, queryTime), s, o);
     }
     RadiusPrefix = RadiusReadPoint(ra, rb, -0.5 * abs(h) * vec3(value, queryTime),
-                                                    s, sign(rb - ra), false, o.HasRoot && rb == o.Root, o);
+                                   s, sign(rb - ra), false, o.HasRoot && rb == o.Root, o);
     value *= -0.5 * abs(h);
     float p0 = o.RootP;
     if (o.HasRoot && o.a != 0.0 && s * p0 > 0.0) {
@@ -1876,7 +2176,7 @@ vec2 RadiusNearPiece(float ra, float rb, NearRayOrbit o, int Steps) {
 }
 
 vec2 NearRayPiece(float ra, float rb, NearRayOrbit o, int Steps) {
-    if (RadiusQueries) return RadiusNearPiece(ra, rb, o, Steps);
+    if (RadiusQueries || MediaEnabled) return RadiusNearPiece(ra, rb, o, Steps);
 
     float ta = NearRayParameter(ra, o), tb = NearRayParameter(rb, o);
     if (o.HasRoot && o.EntryDistance >= 0.0 && ra == o.EntryR)
@@ -1947,95 +2247,75 @@ vec2 NearRaySegment(float ra, float rb, NearRayOrbit o, int Steps) {
     return value + NearRayPiece(start, rb, o, Steps);
 }
 
-// 返回 1 时才提交出口；有界区间和不能可靠求积的状态保留现有步进。
-
-
-
-// 仅径向淡出保持 Carter 分离；转向点附近用 sqrt(|r|-|rt|) 消去端点奇性。
-
-// 解析消去转向点的 0/0。
-// 输入无符号半径 rho、轨道 o、Boundary，返回 [R(r)−R(rt)]/[|r|−|rt|]，避免相减两个大径向势。
+// 转向点处R(rt)=0。先约去ρ-ρt，得到转向点处的有限极限。
+// 输入ρ=|r|、轨道和外边界，返回[R(r)-R(rt)]/(ρ-ρt)。
 float FarRootQuotient(float rho, NearRayOrbit o, float Boundary) {
-    float rt = abs(o.Root), width = Boundary - 100.0;
+    float rt = abs(o.Root);
+    float width = Boundary - 100.0;
     float fade = RadialFade(rho, Boundary).x;
-    float slope;
-    // 多项式差商用 Horner 递推约去半径差，不相减两个接近的径向势。
-    if (rho < 0.5 * (100.0 + Boundary)) {
-        float x = (rho - 100.0) / width;
-        float t = (max(rt, 100.0) - 100.0) / width;
-        float value = 1.232821827472e+01;
-        float divided = 0.0;
-        divided = fma(t, divided, value);
-        value = fma(x, value, -4.955868436550e+01);
-        divided = fma(t, divided, value);
-        value = fma(x, value, 7.642883207214e+01);
-        divided = fma(t, divided, value);
-        value = fma(x, value, -5.821657277066e+01);
-        divided = fma(t, divided, value);
-        value = fma(x, value, 2.574029541328e+01);
-        divided = fma(t, divided, value);
-        value = fma(x, value, -7.722088623985e+00);
-        divided = fma(t, divided, value);
-        value = fma(x, value, 0.000000000000e+00);
-        divided = fma(t, divided, value);
-        value = fma(x, value, 1.000000000000e+00);
-        slope = divided / width;
-    }
-    else {
-        float x = (Boundary - rho) / width;
-        float t = (Boundary - max(rt, 100.0)) / width;
-        float value = -1.232821827472e+01;
-        float divided = 0.0;
-        divided = fma(t, divided, value);
-        value = fma(x, value, 3.673884355757e+01);
-        divided = fma(t, divided, value);
-        value = fma(x, value, -3.796930964834e+01);
-        divided = fma(t, divided, value);
-        value = fma(x, value, 1.203496172288e+01);
-        divided = fma(t, divided, value);
-        value = fma(x, value, 2.523722642619e+00);
-        divided = fma(t, divided, value);
-        value = fma(x, value, 0.000000000000e+00);
-        divided = fma(t, divided, value);
-        value = fma(x, value, 0.000000000000e+00);
-        divided = fma(t, divided, value);
-        value = fma(x, value, 0.000000000000e+00);
-        slope = -divided / width;
-    }
-    if (rt < 100.0) slope *= (rho - 100.0) / (rho - rt);
-    float divided = o.Side * fade + (o.Root - o.Q2) * slope;
+
+    // w(u)=(1-u)⁴(1+4u+10u²)，约掉w(u)-w(t)中的u-t。
+    // 转向点在100Rs以内时，只有外侧这一截的w在变。
+    float u = (rho - 100.0) / width;
+    float v = (Boundary - rho) / width;
+    float t = (max(rt, 100.0) - 100.0) / width;
+    float q = (Boundary - max(rt, 100.0)) / width;
+    float p = 1.0 + t * (4.0 + 10.0 * t);
+    float dp = 4.0 + 10.0 * (u + t);
+    float v2 = v * v;
+    float slope = (v2 * v2 * dp - (v + q) * (v2 + q * q) * p) / width;
+    if (rt < 100.0)
+        slope *= (rho - 100.0) / (rho - rt);
+    float divided = sign(o.Root) * fade + (o.Root - o.Q2) * slope;
     return (rho + rt) * (o.E * o.E * (rho * rho + rt * rt) + o.B) + o.K * divided;
 }
 
-// 100Rs 外尾段的被积函数。
-// 输入 x、是否转向正则化 rooted、o 和 Boundary，返回 Mino、拖拽相位、换系角三项密度。
-vec3 SeparatedTailValue(float x, bool rooted, NearRayOrbit o, float Boundary) {
-    float inverseR = x;
-    float rho = abs(o.Root) + x * x;
-    float r = rooted ? o.Side * rho : o.Side / inverseR;
-    float r2a2 = r * r + o.a * o.a;
-    float fade = RadialFade(abs(r), Boundary).x;
+// 输入半角参数q、轨道和外边界，返回(ρ,√R,|dρ/dq|/√R)。
+// 令u=1-q，外支ρ=ρt(1+u²)/(1-u²)，内支分子分母互换。√R和dρ/dq各有一个u。
+vec3 FarRootRadius(float q, NearRayOrbit o, float boundary)
+{
+    float u = 1.0 - q;
+    float rt = abs(o.Root);
+    float side = o.Side * o.Root >= 0.0 ? 1.0 : -1.0;
+    float den = side > 0.0 ? q * (2.0 - q) : 1.0 + u * u;
+    float r = rt * (1.0 + side * u * u) / den;
+    float g = side * FarRootQuotient(r, o, boundary);
+    float speed = u * sqrt(2.0 * rt * g / den);
+    float weight = sqrt(8.0 * rt / (den * den * den * g));
+    return vec3(r, speed, weight);
+}
 
-    // 与 TransportFade 使用同一径向淡出；尾段、求根和沿途读取必须属于同一个径向势。
-    float massTerm = (r - o.Q2) * fade;
+// 100Rs以外的径向积分。x为1/|r|，靠近转向点时用半角参数q。
+// 返回Mino时间、拖拽相位和换系角的被积函数。体积采样时另由timeDensity输出坐标时的径向部分。
+vec3 SeparatedTailValue(float x, bool rooted, NearRayOrbit o, float Boundary,
+                        out float timeDensity) {
+    float inverseR = x;
+    vec3 radial = rooted ? FarRootRadius(x, o, Boundary) : vec3(0.0);
+    float r = rooted ? o.Side * radial.x : o.Side / inverseR;
+    float r2a2 = r * r + o.a * o.a;
+    vec2 fade = TransportFade(r);
+    float scale = 1.0 + 0.5 * fade.y;
+    float massTerm = (r - o.Q2) * fade.x;
     float delta = r2a2 - massTerm;
     float p = o.E * r2a2 - o.a * o.L;
-    float g = rooted ? FarRootQuotient(rho, o, Boundary) : 1.0;
-    float root = rooted ? x * sqrt(g) : sqrt(p * p - delta * o.K);
+    float root = rooted ? radial.y : sqrt(p * p - delta * o.K);
     float quotient = o.K / (p + sign(o.E) * root);
 
-    // 变量 Jacobian 与 1/√R 合并，转向端点不再分别计算 0 和无穷。
-    float gamma = rooted ? 2.0 / sqrt(g) : 1.0 / (inverseR * inverseR * root);
+    // 转向点处dr/dq与√R的零点已相消。
+    float gamma = scale * (rooted ? radial.z : 1.0 / (inverseR * inverseR * root));
     float phase = o.a * (massTerm * quotient - o.a * o.L) / r2a2;
-    float chart = rooted ? -4.0 * o.Side * o.a * massTerm * x / (delta * r2a2)
+    float chart = rooted ? -2.0 * o.Side * o.a * massTerm * radial.y * radial.z / (delta * r2a2)
                          : -2.0 * o.Side * o.a * massTerm / (inverseR * inverseR * delta * r2a2);
-    return vec3(gamma, phase * gamma, chart);
+    timeDensity = 0.0;
+    if (MediaEnabled)
+        timeDensity = gamma * (r2a2 * quotient + o.a * o.L - o.a * o.a * o.E);
+    return vec3(gamma, phase * gamma, scale * chart);
 }
 
 
 // 计算从近区边界到外边界的尾段。
 // 输入 o、Boundary，返回三项径向积分；
-// 1/|r| 用于远场，近转向端点改用平方根变量。
+// 1/|r| 用于远场，近转向端点改用半角参数。
 vec3 SeparatedTail(NearRayOrbit o, float Boundary) {
     const vec4 Nodes = vec4(-0.8611363115940526, -0.3399810435848563,
                             0.3399810435848563,  0.8611363115940526);
@@ -2043,14 +2323,25 @@ vec3 SeparatedTail(NearRayOrbit o, float Boundary) {
                              0.6521451548625461, 0.3478548451374539);
     bool rooted = o.HasRoot && o.Side * o.Root > 95.0;
     int count = int(ceil((rooted ? 4.0 : 8.0) * max(iQuality, 1.0)));
-    float start = rooted ? sqrt(100.0 - abs(o.Root)) : 0.01;
-    float finish = rooted ? sqrt(Boundary - abs(o.Root)) : 1.0 / Boundary;
+    float start = rooted ? FarRootParameter(100.0, o) : 0.01;
+    float finish = rooted ? FarRootParameter(Boundary, o) : 1.0 / Boundary;
     float h = (finish - start) / float(count);
     vec3 integral = vec3(0.0);
+    float queryTime = 0.0;
+    float ra = o.Side * 100.0, rb = o.Side * Boundary;
+    if (MediaEnabled) RadiusBeginPiece(ra, 1.0, o);
+    vec2 cut;
+    StreamWindow window = StreamBegin(ra, rb, start, h, count, true, rooted, o, cut);
     for (int i = 0; i < count; i++) {
         float middle = start + (float(i) + 0.5) * h;
-        for (int j = 0; j < 4; j++)
-            integral += Weights[j] * SeparatedTailValue(middle + 0.5 * h * Nodes[j], rooted, o, Boundary);
+        for (int j = 0; j < 4; j++) {
+            float timeDensity;
+            integral += Weights[j] * SeparatedTailValue(middle + 0.5 * h * Nodes[j], rooted, o,
+                                                        Boundary, timeDensity);
+            if (MediaEnabled) queryTime += Weights[j] * timeDensity;
+        }
+        if (MediaEnabled)
+            StreamRecord(window, i, count, ra, rb, start, h, vec3(integral.xy, queryTime), 1.0, o, true, rooted);
     }
     return -0.5 * abs(h) * integral;
 }
@@ -2125,7 +2416,7 @@ mat3x2 PairVectorAdd(mat3x2 a, mat3x2 b) {
 
 // 从 KS 初值求分离守恒量，局部用双 float 减少极端相机相消。
 // 输入 X、P、a、Q²、空间侧和系方向。若相机已提供 W 和 Dr，则直接使用这两个初值。
-// 输出 r、单位角向 N、W、(L,Carter,K) 与 Dr=dr/dλ。
+// 输出 r、单位角向 N、W、(L,Carter,K) 与 Dr=ds/dλ。100Rs以内 ds=dr。
 void InitializeSeparatedRay(vec3 X, vec4 P, float af, float qf, float Side, bool Outgoing,
                         SeparatedRaySeed Seed, out float r, out vec3 N, out vec3 W, out vec3 Constants, out float Dr) {
     if (Seed.Ready) {
@@ -2229,22 +2520,40 @@ void InitializeSeparatedRay(vec3 X, vec4 P, float af, float qf, float Side, bool
 }
 
 
-// 径向淡出后的可分离势。
-// 输入 r、o，返回 (R,dR/dr)；
-// 包含 f 的导数，保证势与运动方程一致。
+// 衰减层的径向势。输入有符号r和轨道o，返回(R,dR/dr)。
+// μ=(r-Q²)w，Δ=r²+a²-μ。把R=P²-ΔK按r展开，求导时μ′=w+(r-Q²)w′。
 vec2 FarRadialPotential(float r, NearRayOrbit o) {
     vec2 fade = TransportFade(r);
-
-    // μ=(r−Q²)f，Δ=r²+a²−μ；R=P²−ΔK，展开后避免相减两个四次大项。
     float mass = (r - o.Q2) * fade.x;
-
-    // μ′=f+(r−Q²)f′，不能只给未淡出的力乘 f。
     float slope = fade.x + (r - o.Q2) * fade.y;
     return vec2(fma(fma(o.E * o.E, r * r, o.B), r * r,
                     o.C + o.Q2 * o.K + o.K * mass),
                 fma(4.0 * o.E * o.E * r * r + 2.0 * o.B, r, o.K * slope));
 }
 
+
+// 远区的单根。ρ=|r|≥100且a²+|Q²|≤100时，
+// 根上P²=ΔK，E/P≥(1-|a|/√Δ)/(ρ²+a²)，故dR/dρ>0。
+// 以E²ρ²+B=0的正根为初值，对R/ρ²做Newton迭代。
+// 输入轨道和r的符号，返回带符号的转向半径。
+float OuterTurningRadius(NearRayOrbit o, float side)
+{
+    float energy2 = o.E * o.E;
+    float rho = sqrt(-o.B / energy2);
+    for (int i = 0; i < 3; ++i)
+    {
+        float r = side * rho;
+        vec2 w = TransportFade(r);
+        float mu = (r - o.Q2) * w.x;
+        float slope = side * (w.x + (r - o.Q2) * w.y);
+        float inv = 1.0 / (rho * rho);
+        float tail = (o.C + (o.Q2 + mu) * o.K) * inv;
+        float value = fma(energy2, rho * rho, o.B) + tail;
+        float derivative = 2.0 * (energy2 * rho - tail / rho) + o.K * slope * inv;
+        rho -= value / derivative;
+    }
+    return side * rho;
+}
 
 // 修正淡出区内的径向转向根。
 // 输入相机半径 r0 和初始轨道 o，原地更新 Root、RootP、RootDerivative。
@@ -2262,45 +2571,83 @@ void RefineFarRoot(inout NearRayOrbit o, float r0) {
     o.RootDerivative = FarRadialPotential(o.Root, o).y;
 }
 
-// 解析计算 (R(r)-R(rt))/(|r|-|rt|)，不在转向点附近相减两个径向势。
+// 光行时中随s线性变化的部分直接用两端之差。ds=dr+dw/2。
+// 输入一段的起止半径、追光方向和轨道，返回Ingoing坐标时中单独积出的部分。
+// 若这一段用Outgoing求积，还要加上两端的换系时差。
+float FarTimeOffset(float ra, float r, float direction, NearRayOrbit o)
+{
+    float chart = o.E < 0.0 ? -direction : direction;
+    float ds = (r - ra) + 0.5 * (TransportFade(r).x - TransportFade(ra).x);
+    if (chart >= 0.0)
+        return -ds;
 
+    float a = abs(ra);
+    float b = abs(r);
+    vec2 shift = SingleFarShift(min(a, b), max(a, b), sign(r + ra),
+                                CONST_M, o.a, o.Q2, TransportBoundary());
+    return ds + sign(b - a) * shift.x;
+}
 
+// 由远区求积参数恢复 r 与径向权重。
+// 输入 x、rooted、空间侧、o、Boundary，返回 (r,√R,|ds/dx|/√R)。
+vec3 SharedFarRadius(float x, bool rooted, float side, NearRayOrbit o, float Boundary)
+{
+    vec3 compact = rooted ? FarRootRadius(x, o, Boundary) : vec3(0.0);
+    float rho = rooted ? compact.x : 1.0 / x;
+    float speed = rooted ? compact.y : sqrt(FarRadialPotential(side * rho, o).x);
+    float weight = rooted ? compact.z : 1.0 / (x * x * speed);
+    weight *= 1.0 + 0.5 * TransportFade(side * rho).y;
+    return vec3(side * rho, speed, weight);
+}
 
+// 输入单调段的两端、追光方向和轨道，返回起止点的半角参数q。
+// 擦边时半径差可能比r的末位还小，沿用入射处由径向势求出的差值。
+vec2 FarLegParameters(float ra, float rb, float direction, NearRayOrbit o)
+{
+    float root = abs(o.Root);
+    vec2 radius = abs(vec2(ra, rb));
+    vec2 distance = max(vec2(0.0), radius - root);
+    if (o.FarExitDistance >= 0.0)
+    {
+        if (o.EntryDistance >= 0.0 && ra == o.EntryR)
+            distance.x = o.EntryDistance;
+        if (direction == o.Side)
+            distance.y = o.FarExitDistance;
+    }
+    if (o.Side * o.Root < 0.0)
+        return 1.0 - sqrt(max(vec2(0.0), (root - radius) / (root + radius)));
+    return (2.0 * root) / (radius + root + sqrt(distance * (radius + root)));
+}
 
 // 淡出区单调径向段的 Gauss 求积。
-// 输入 ra、rb、o、Boundary，返回反向追光的 Mino 时长与相位增量。
-vec2 FarRaySegment(float ra, float rb, NearRayOrbit o, float Boundary) {
-    if (ra == rb) return vec2(0.0);
+// 输入ra、rb、追光方向、轨道和外边界，返回反向追光的Mino时长与相位增量。
+vec2 FarRaySegment(float ra, float rb, float direction, NearRayOrbit o, float Boundary) {
+    if (ra == rb && o.FarExitDistance < 0.0)
+        return vec2(0.0);
     const float nodes[8] = float[8](-0.9602898564975362, -0.7966664774136267,
         -0.5255324099163290, -0.1834346424956498, 0.1834346424956498, 0.5255324099163290,
         0.7966664774136267, 0.9602898564975362);
     const float weights[8] = float[8](0.1012285362903763, 0.2223810344533745,
         0.3137066458778873, 0.3626837833783620, 0.3626837833783620, 0.3137066458778873,
         0.2223810344533745, 0.1012285362903763);
-    bool rooted = o.HasRoot && sign(ra + rb) == o.Side && o.Side * o.Root > 0.0;
-    float side = sign(ra + rb), rt = abs(o.Root);
-    float start = rooted ? sqrt(max(0.0, abs(ra) - rt)) : 1.0 / abs(ra);
-    float finish = rooted ? sqrt(max(0.0, abs(rb) - rt)) : 1.0 / abs(rb);
+    bool rooted = o.HasRoot && sign(ra + rb) == sign(o.Root) && abs(o.Root) > 0.5 * min(abs(ra), abs(rb));
+    float side = sign(ra + rb);
+    vec2 limits = rooted ? FarLegParameters(ra, rb, direction, o) : 1.0 / abs(vec2(ra, rb));
+    float start = limits.x, finish = limits.y;
     int panels = int(ceil(2.0 * max(iQuality, 1.0)));
     float h = (finish - start) / float(panels);
     vec2 integral = vec2(0.0);
     float queryTime = 0.0;
-    if (RadiusQueries) RadiusBeginPiece(ra, 1.0, o);
+    if (RadiusQueries || MediaEnabled) RadiusBeginPiece(ra, 1.0, o);
+    vec2 cut;
+    StreamWindow window = StreamBegin(ra, rb, start, h, panels, true, rooted, o, cut);
     for (int i = 0; i < panels; i++) {
         float middle = start + (float(i) + 0.5) * h;
         for (int j = 0; j < 8; j++) {
             float t = middle + 0.5 * h * nodes[j];
-            float rho = rooted ? rt + t * t : 1.0 / t;
-            float r = side * rho, radial, weight;
-            if (rooted) {
-                float g = FarRootQuotient(rho, o, Boundary);
-                radial = t * sqrt(g);
-                weight = 2.0 / sqrt(g);
-            } else {
-                radial = sqrt(FarRadialPotential(r, o).x);
-                weight = 1.0 / (t * t * radial);
-            }
-            float velocity = -sign(rb - ra) * radial;
+            vec3 node = SharedFarRadius(t, rooted, side, o, Boundary);
+            float r = node.x, radial = node.y, weight = node.z;
+            float velocity = -direction * radial;
             float mass = (r - o.Q2) * TransportFade(r).x;
             float radius2 = r * r + o.a * o.a;
             float p = fma(o.E, r * r, o.a * fma(o.a, o.E, -o.L));
@@ -2308,12 +2655,18 @@ vec2 FarRaySegment(float ra, float rb, NearRayOrbit o, float Boundary) {
                     ? o.K / (p - velocity) : (p + velocity) / (radius2 - mass);
             float phase = o.a * (mass * f - o.a * o.L) / radius2;
             integral += weights[j] * weight * vec2(1.0, phase);
-            if (RadiusQueries && o.a != 0.0)
-                queryTime += weights[j] * weight * (radius2 * f + o.a * o.L - o.a * o.a * o.E);
+            if ((RadiusQueries && o.a != 0.0) || MediaEnabled)
+            {
+                float ft = o.K / (p + (o.E < 0.0 ? -radial : radial));
+                queryTime += weights[j] * weight * (radius2 * ft + o.a * o.L - o.a * o.a * o.E);
+            }
         }
+        if (MediaEnabled)
+            StreamRecord(window, i, panels, ra, rb, start, h, vec3(integral, queryTime), 1.0, o, true, rooted);
     }
-    if (RadiusQueries) RadiusPrefix = RadiusReadPoint(ra, rb, -0.5 * abs(h) * vec3(integral, queryTime),
-                                                    1.0, sign(rb - ra), true, false, o);
+    if (RadiusQueries || MediaEnabled)
+        RadiusPrefix = RadiusReadPoint(ra, rb, -0.5 * abs(h) * vec3(integral, queryTime),
+                                       1.0, direction, true, false, o);
     return -0.5 * abs(h) * integral;
 }
 
@@ -2338,7 +2691,7 @@ bool ReachesTermination(float r, float limit, NearRayOrbit o, vec4 P) {
 }
 
 
-// 绘制只读取固定 RKN 步的连续插值，不改变接受的角向状态。
+//球面上的位置N，W=dN/dγ，NextN和NextW为下一步的值
 struct SharedAngularState {
     vec3 N, W;
     vec3 NextN, NextW;
@@ -2354,14 +2707,13 @@ struct SharedAngularState {
 void SharedAngularStep(vec3 N, vec3 W, float h, float aE2, float angularNorm,
                        out vec3 NextN, out vec3 NextW) {
 
-    // |W|²=Carter+L²+a²E²Ny²，用守恒量代入球面法向力，避免额外状态漂移。
+    //由守恒量得|W|²=Carter+L²+a²E²Ny²
     vec3 k1 = aE2 * N.y * vec3(0.0, 1.0, 0.0) - (angularNorm + 2.0 * aE2 * N.y * N.y) * N;
     vec3 n2 = N + 0.5 * h * W + 0.125 * h * h * k1;
     vec3 k2 = aE2 * n2.y * vec3(0.0, 1.0, 0.0) - (angularNorm + 2.0 * aE2 * n2.y * n2.y) * n2;
     vec3 n3 = N + h * W + 0.5 * h * h * k2;
     vec3 k3 = aE2 * n3.y * vec3(0.0, 1.0, 0.0) - (angularNorm + 2.0 * aE2 * n3.y * n3.y) * n3;
 
-    // RKN 同时更新位置和切向；绘制查询不会改变这些已接受端点。
     NextN = N + (h * W + (h * h / 6.0) * (k1 + 2.0 * k2));
     NextW = W + (h / 6.0) * (k1 + 4.0 * k2 + k3);
 }
@@ -2371,9 +2723,8 @@ struct SharedAngularPolynomialState {
 };
 
 
-// 构造一个已接受角向步的五次连续插值。
-// 输入含两端状态的 s，输出系数 c；
-// 不改变光路积分步序。
+// 构造一步球面轨迹的五次连续插值。
+// 输入含两端状态的 s，输出系数 c。
 void SharedAngularPolynomial(SharedAngularState s, out SharedAngularPolynomialState c) {
     vec3 k0 = s.AE2 * s.N.y * vec3(0.0, 1.0, 0.0) - (s.Norm + 2.0 * s.AE2 * s.N.y * s.N.y) * s.N;
     vec3 k1 = s.AE2 * s.NextN.y * vec3(0.0, 1.0, 0.0) - (s.Norm + 2.0 * s.AE2 * s.NextN.y * s.NextN.y) * s.NextN;
@@ -2381,7 +2732,7 @@ void SharedAngularPolynomial(SharedAngularState s, out SharedAngularPolynomialSt
     c.C1 = s.H * s.W;
     c.C2 = 0.5 * s.H * s.H * k0;
 
-    // 先满足起点的 N、W、加速度，再由终点的三项残差决定高次系数。
+    //前三项由起点定，剩下三项代入终点解出来
     vec3 d = s.NextN - c.C0 - c.C1 - c.C2;
     vec3 v = s.H * s.NextW - c.C1 - 2.0 * c.C2;
     vec3 a = s.H * s.H * k1 - 2.0 * c.C2;
@@ -2395,7 +2746,7 @@ void SharedAngularPolynomial(SharedAngularState s, out SharedAngularPolynomialSt
 // 输入角向系数 c、步内比例 u、步长 h，返回该子区间的极向积分，供时间/仿射长度恢复。
 float SharedPolarIntegral(SharedAngularPolynomialState c, float u, float h) {
 
-    // 将五次 Ny 插值平方后逐项解析积分，用 Horner 形式累计，免去新的极向求积。
+    //Ny是五次多项式，平方以后逐项积分
     float value = (c.C5.y * c.C5.y) / 11.0;
     value = (2.0 * c.C4.y * c.C5.y) / 10.0 + u * value;
     value = (2.0 * c.C3.y * c.C5.y + c.C4.y * c.C4.y) / 9.0 + u * value;
@@ -2417,7 +2768,7 @@ float SharedPolarIntegral(SharedAngularPolynomialState c, float u, float h) {
 void SharedAngularSample(inout SharedAngularState s, float gamma,
                          out vec3 N, out vec3 W, out float PolarIntegral) {
 
-    // 球对称时角向轨迹是大圆，直接用解析旋转。
+    //aE=0时沿大圆转过|W|*γ
     if (s.AE2 == 0.0) {
         float speed = length(s.W), angle = speed * gamma;
         N = speed > 0.0 ? cos(angle) * s.N + sin(angle) / speed * s.W : s.N;
@@ -2428,7 +2779,7 @@ void SharedAngularSample(inout SharedAngularState s, float gamma,
     float position = gamma == s.Gamma ? float(s.Count) : gamma / s.H;
     int target = min(s.Count - 1, max(0, int(floor(position))));
 
-    // 只推进到查询所在的原固定步；采样密度不参与选择 H。
+    //先走完前面的整步
     while (s.Index < target) {
         SharedAngularPolynomialState c;
         SharedAngularPolynomial(s, c);
@@ -2439,7 +2790,22 @@ void SharedAngularSample(inout SharedAngularState s, float gamma,
         SharedAngularStep(s.N, s.W, s.H, s.AE2, s.Norm, s.NextN, s.NextW);
     }
 
-    // 在已接受的两端状态之间插值，整步端点直接复用原值。
+    if (MediaEnabled && gamma != s.Gamma) {
+        N = s.N;
+        W = s.W;
+        //大步中间的采样点都从这一步的起点展开，N取到三阶，W取到二阶
+        float dt = gamma - float(s.Index) * s.H;
+        float aE2 = s.AE2;
+        float normal = s.Norm + 2.0 * aE2 * N.y * N.y;
+        vec3 force = vec3(0.0, aE2 * N.y, 0.0) - normal * N;
+        vec3 jerk = vec3(0.0, aE2 * W.y, 0.0) - normal * W - 4.0 * aE2 * N.y * W.y * N;
+        PolarIntegral = s.PolarIntegral + dt * (N.y * N.y
+            + dt * (N.y * W.y + (dt / 3.0) * (W.y * W.y + N.y * force.y)));
+        N += dt * (W + dt * (0.5 * force + (dt / 6.0) * jerk));
+        W += dt * (force + (0.5 * dt) * jerk);
+        return;
+    }
+
     float u = clamp(position - float(s.Index), 0.0, 1.0);
     SharedAngularPolynomialState c;
     SharedAngularPolynomial(s, c);
@@ -2450,7 +2816,7 @@ void SharedAngularSample(inout SharedAngularState s, float gamma,
     PolarIntegral = s.PolarIntegral + SharedPolarIntegral(c, u, s.H);
 }
 
-// 同一组 Gauss 节点的 Legendre 展开；段内读取不增加求积节点。
+//把每一步的被积函数按Legendre多项式展开，后面就可以积到步内任意一点
 struct SharedQuadrature {
     vec4 C[8];
     int Order;
@@ -2458,7 +2824,7 @@ struct SharedQuadrature {
 
 
 // 初始化径向求积的连续读出系数。
-// 输入 Gauss 阶数 order，输出清零后的 q。
+// 输入 Gauss 阶数 order，写入 q.Order 并将 q.C 各项清零。
 void SharedQuadratureBegin(out SharedQuadrature q, int order) {
     q.Order = order;
     q.C[0] = vec4(0.0);
@@ -2474,10 +2840,9 @@ void SharedQuadratureBegin(out SharedQuadrature q, int order) {
 
 // 把一个已有 Gauss 节点投影到 Legendre 系数。
 // 输入节点 x、weight 和四项 value，累加 q；
-// 供段内积分读出，不增设积分节点。
 void SharedQuadratureNode(inout SharedQuadrature q, float x, float weight, vec4 value) {
 
-    // Gauss 节点上的函数值一次投影到 Legendre 基；读取中间点只需其原函数。
+    //步内取点时把各阶Legendre多项式积到x就行
     float previous = 0.0, current = 1.0;
     {
         q.C[0] += (0.5 * weight * current) * value;
@@ -2524,8 +2889,8 @@ void SharedQuadratureNode(inout SharedQuadrature q, float x, float weight, vec4 
 }
 
 
-// 读取径向面板的部分积分。
-// 输入 q、面板坐标 x，返回四项积分，并输出首项 Mino 积分的 GammaDerivative。
+// 读取径向面板从 -1 到 x 的部分积分。
+// 输入 q、面板坐标 x，返回四项积分，另由 GammaDerivative 输出 dγ/dx。
 vec4 SharedQuadratureRead(SharedQuadrature q, float x, out float GammaDerivative) {
     float previous = 1.0, current = x;
     vec4 value = (x + 1.0) * q.C[0];
@@ -2576,10 +2941,10 @@ vec4 SharedQuadratureRead(SharedQuadrature q, float x, out float GammaDerivative
 }
 
 
-// 反求面板中的 Mino 时刻。
-// 输入 q 和目标 gamma，返回对应面板坐标；
-// 由部分积分及其导数迭代求解。
+// 由目标 Mino 时间反求面板坐标。
+// 输入 q 和目标 gamma，返回对应的 x。
 float SharedQuadratureParameter(SharedQuadrature q, float gamma) {
+    //先用平均值估算x，再用dγ/dx作牛顿迭代
     float x = clamp(gamma / q.C[0].x - 1.0, -1.0, 1.0);
     for (int i = 0; i < 6; i++) {
         float derivative;
@@ -2588,8 +2953,6 @@ float SharedQuadratureParameter(SharedQuadrature q, float gamma) {
     }
     return x;
 }
-
-// 径向节点沿用整段求积的映射、权重和正则化；附带时间与仿射长度。
 
 // 从近区正则参数恢复径向状态。
 // 输入 z、o，返回 (r,√R,瓶颈变量替换的 Jacobian)。
@@ -2652,32 +3015,40 @@ float SharedNearPhase(float ra, float rb, float gamma, float integral, float s, 
     float value = integral + o.a * SharedNearResidue(ra,distance,s,o);
     float chart = s * direction;
     float angle = o.a == 0.0 ? 0.0 : atan(o.a / rb) - atan(o.a / ra);
-    if (ra * rb < 0.0) angle += sign(o.a) * 3.141592653589793 * sign(ra);
+    if (ra * rb < 0.0) angle += sign(o.a) * 3.141592653589793 * sign(ra);//r过0时atan(a/r)两边差了π
     return value - o.a * o.E * gamma + chart * angle;
 }
 
-// 在单调段起点对齐正则坐标，沿用已有换系和根偏移公式。
+// 在半径r处由Outgoing换到Ingoing，返回时间和方位角增量。
+// 转向点处用R=0和单独保存的视界间隙恢复log|Δ|。
+ChartShift OrbitChartShift(float r, NearRayOrbit o)
+{
+    if (abs(r) > 100.0 || !o.HasRoot || r != o.Root || o.K == 0.0 || o.RootP == 0.0)
+        return RadialChartShift(r, CONST_M, o.a, o.Q2);
+
+    float logDelta = 2.0 * log(abs(o.RootP)) - log(o.K);
+    if (o.HorizonOffset > 0.0)
+    {
+        float gap = sqrt(1.0 - 4.0 * (o.a * o.a + o.Q2));
+        logDelta = log(o.HorizonOffset) + log(gap + o.HorizonOffset);
+    }
+    float primitive = NearRayPrimitive(r, o);
+    float time = o.a == 0.0 && o.Q2 == 0.0 ? 2.0 * log(abs(r - 1.0))
+        : logDelta + (1.0 - 2.0 * o.Q2) * primitive;
+    float phase = o.a == 0.0 ? 0.0 : 2.0 * (o.a * primitive + atan(o.a, r));
+    ChartShift origin = ChartOrigin(CONST_M, o.a, o.Q2);
+    return ChartShift(time - origin.Time, phase - origin.Phase);
+}
+
+// 换系时把已经积出的方位角和坐标时一起换过去。
 void RadiusBeginPiece(float ra, float chart, NearRayOrbit o) {
     bool outgoing = chart < 0.0;
-    if (outgoing != RadiusOutgoing && o.a != 0.0) {
-        float oldChart = RadiusOutgoing ? -1.0 : 1.0;
-        if (abs(ra) <= 100.0) {
-            float primitive = NearRayPrimitive(ra, o);
-            float delta = ra * ra - ra + o.a * o.a + o.Q2;
-            float logDelta = log(abs(delta));
-            if (ra == o.Root && o.HorizonOffset > 0.0) {
-                float gap = sqrt(1.0 - 4.0 * (o.a * o.a + o.Q2));
-                logDelta = log(o.HorizonOffset) + log(gap + o.HorizonOffset);
-            }
-            RadiusPrefix.y -= 2.0 * oldChart * (o.a * primitive + atan(o.a, ra));
-            RadiusPrefix.z -= oldChart * (logDelta + (1.0 - 2.0 * o.Q2) * primitive);
-        } else {
-            vec4 axis = vec4(sqrt(ra * ra + o.a * o.a), 0.0, 0.0, 0.0);
-            vec4 momentum = vec4(0.0, 0.0, 0.0, -o.E);
-            TransportChart(axis, sign(ra), momentum, CONST_M, o.a, o.Q2, RadiusOutgoing);
-            RadiusPrefix.y += atan(-axis.z, axis.x);
-            RadiusPrefix.z += axis.w;
-        }
+    if (outgoing != RadiusOutgoing && (o.a != 0.0 || MediaEnabled))
+    {
+        ChartShift shift = OrbitChartShift(ra, o);
+        float direction = outgoing ? -1.0 : 1.0;
+        RadiusPrefix.y += direction * shift.Phase;
+        RadiusPrefix.z += direction * shift.Time;
     }
     RadiusOutgoing = outgoing;
 }
@@ -2692,7 +3063,9 @@ float RadiusRootDistance(float r, NearRayOrbit o) {
 vec3 RadiusReadPoint(float ra, float r, vec3 integral, float s, float direction, bool far, bool atRoot, NearRayOrbit o) {
     float chart = RadiusOutgoing ? -1.0 : 1.0;
     float phase = integral.y;
-    float time = o.a == 0.0 ? 0.0 : integral.z - chart * (r - ra);
+    float time = 0.0;
+    if (o.a != 0.0 || MediaEnabled)
+        time = integral.z + (far ? FarTimeOffset(ra, r, direction, o) : -chart * (r - ra));
     if (!far) {
         float distance = o.HasRoot && !atRoot ? RadiusRootDistance(r, o) : 0.0;
         phase = SharedNearPhase(ra, r, integral.x, integral.y, s, direction, distance, o);
@@ -2764,17 +3137,6 @@ void RadiusReadPanel(float ra, float rb, float h, int index, int panels, vec3 pr
 
 
 
-// 由远区求积参数恢复 r 与径向权重。
-// 输入 x、rooted、空间侧、o、Boundary，返回 (r,√R,|dr/dx|/√R)。
-vec3 SharedFarRadius(float x, bool rooted, float side, NearRayOrbit o, float Boundary) {
-    float rho = rooted ? abs(o.Root) + x * x : 1.0 / x;
-    float g = rooted ? FarRootQuotient(rho, o, Boundary) : 1.0;
-    float speed = rooted ? x * sqrt(g) : sqrt(FarRadialPotential(side * rho, o).x);
-    float weight = rooted ? 2.0 / sqrt(g) : 1.0 / (x * x * speed);
-    return vec3(side * rho, speed, weight);
-}
-
-
 // 沿途读出的远区四项被积函数。
 // 输入 x、rooted、空间侧、径向方向、o、Boundary，返回 Mino、相位、径向时间及约化仿射长度密度。
 vec4 SharedFarNode(float x, bool rooted, float side, float direction, NearRayOrbit o, float Boundary) {
@@ -2785,7 +3147,8 @@ vec4 SharedFarNode(float x, bool rooted, float side, float direction, NearRayOrb
     float p = fma(o.E, r * r, o.a * fma(o.a, o.E, -o.L));
     float F = abs(p - v) > abs(p + v) ? o.K / (p - v) : (p + v) / (R2 - mass);
     float phase = o.a * (mass * F - o.a * o.L) / R2;
-    return radial.z * vec4(1.0, phase, R2 * F + o.a * o.L - o.a * o.a * o.E, r * r - radial.y / abs(o.E));
+    float f = o.K / (p + (o.E < 0.0 ? -radial.y : radial.y));
+    return radial.z * vec4(1.0, phase, R2 * f + o.a * o.L - o.a * o.a * o.E, r * r - radial.y / abs(o.E));
 }
 
 struct SharedRaySample {
@@ -2808,33 +3171,14 @@ SharedObservation Observation;
 
 
 // 在一个单调径向段起点对齐坐标原点。
-// 输入 ra、chart 和 o，更新全局 Observation 的时间、相位、仿射长度起点与穿越记录。
+// 输入 ra、chart 和 o，换系后记下 Observation 的 γ、方位角、坐标时和仿射参数起点，清零本段积分。
 void SharedBeginPiece(float ra, float chart, NearRayOrbit o) {
     bool outgoing = chart < 0.0;
     if (outgoing != Observation.Last.Outgoing) {
-        float oldChart = Observation.Last.Outgoing ? -1.0 : 1.0;
-        if (abs(ra) <= 100.0) {
-            float primitive = NearRayPrimitive(ra, o);
-            float angle = o.a == 0.0 ? 0.0 : -2.0 * oldChart * (o.a * primitive + atan(o.a, ra));
-            float delta = ra * ra - ra + o.a * o.a + o.Q2;
-            float logDelta = log(abs(delta));
-
-            // 根到视界的距离可能小于 r 的一 ULP，使用独立保存的间隙计算 log|Δ|。
-            if (ra == o.Root && o.HorizonOffset > 0.0) {
-                float gap = sqrt(1.0 - 4.0 * (o.a * o.a + o.Q2));
-                logDelta = log(o.HorizonOffset) + log(gap + o.HorizonOffset);
-            }
-            float shift = -oldChart * (o.a == 0.0 && o.Q2 == 0.0 ? 2.0 * log(abs(ra - 1.0))
-                        : logDelta + (1.0 - 2.0 * o.Q2) * primitive);
-            Observation.Last.Phase += angle;
-            Observation.Last.Time += shift;
-        } else {
-            vec4 axis = vec4(sqrt(ra * ra + o.a * o.a), 0.0, 0.0, 0.0);
-            vec4 momentum = vec4(0.0, 0.0, 0.0, -o.E);
-            TransportChart(axis, sign(ra), momentum, CONST_M, o.a, o.Q2, Observation.Last.Outgoing);
-            Observation.Last.Phase += atan(-axis.z, axis.x);
-            Observation.Last.Time += axis.w;
-        }
+        ChartShift shift = OrbitChartShift(ra, o);
+        float direction = outgoing ? -1.0 : 1.0;
+        Observation.Last.Phase += direction * shift.Phase;
+        Observation.Last.Time += direction * shift.Time;
         Observation.Last.Outgoing = outgoing;
     }
     Observation.StartGamma = Observation.Last.Gamma;
@@ -2844,8 +3188,6 @@ void SharedBeginPiece(float ra, float chart, NearRayOrbit o) {
     Observation.Prefix = vec4(0.0);
     Observation.OriginalPrefix = vec2(0.0);
 }
-
-// 只有绘制请求的区间才恢复四维量；角向接受状态仍沿用整段的固定步。
 
 // 将一个分离状态恢复为完整 KS 端点。
 // 输入 samplePoint、o，输出 X、协变 P 和 Affine；
@@ -2914,99 +3256,6 @@ void RefineNearTurningPoint(inout NearRayOrbit o) {
     }
 }
 
-struct SharedRadialPlanState {
-    NearRayOrbit Orbit;
-    float CameraR, NearStartR, ExitR;
-    bool FarOnly, Turn, Bounded, FiniteEnd;
-    bool RegionReturn;
-    int StopTurns;
-    float ReturnR, ReturnDirection;
-    vec2 Bounds;
-    float Direction;
-    int Steps;
-};
-
-bool DiskReadsConservedState=false;
-SharedRaySample DiskRayStart, DiskRayEnd;
-vec3 DiskAngularStart, DiskAngularEnd;
-
-
-// 材质按需恢复采样事件。
-// 输入 point、o，输出 KS 事件 X 与旋转后的角向导数 W；
-// 球面状态从全局 Observation 读取。
-void ReadConservedPosition(SharedRaySample point, NearRayOrbit o, out vec4 X, out vec3 W) {
-    vec3 N;
-    float polar;
-    SharedAngularSample(Observation.Angular,point.Gamma,N,W,polar);
-    float cs=cos(point.Phase), sn=sin(point.Phase);
-    N=normalize(vec3(cs*N.x+sn*N.z,N.y,-sn*N.x+cs*N.z));
-    W=vec3(cs*W.x+sn*W.z,W.y,-sn*W.x+cs*W.z);
-    W-=dot(N,W)*N;
-    X=vec4(vec3(sqrt(point.R*point.R+o.a*o.a),point.R,sqrt(point.R*point.R+o.a*o.a))*N,
-           point.Time+o.a*o.a*o.E*polar);
-}
-
-
-// 将动量写成便于直接内积的空间项与 KS 零方向项。
-// 输入 X、W、r、v、系方向、o，输出 raySpatial、l、metricTerm，并返回相位变化率。
-float ConservedMomentumParts(vec4 X, vec3 W, float r, float v, bool outgoing, NearRayOrbit o,
-                           out vec3 raySpatial, out vec3 l, out float metricTerm) {
-    float s=outgoing ? -1.0 : 1.0;
-    float radius=sqrt(r*r+o.a*o.a);
-    vec3 N=X.xyz/vec3(radius,r,radius);
-    float rr=r*r+o.a*o.a, sigma=r*r+o.a*o.a*N.y*N.y;
-    float p=o.HasRoot && abs(r)<=100.0 ? o.RootP+o.E*(r-o.Root)*(r+o.Root)
-        : fma(o.E,r*r,o.a*(o.a*o.E-o.L));
-    float mass=(r-o.Q2)*TransportFade(r).x;
-
-    // F=(P+s v)/Δ=K/(P−s v)，选分母较大的一式避开视界附近的相消。
-    float F=abs(p-s*v)>abs(p+s*v) ? o.K/(p-s*v) : (p+s*v)/(rr-mass);
-    float phaseRate=o.a*(mass*F-o.a*o.L)/rr;
-
-    // 先从分离运动恢复 dx/dλ；Σ 把 Mino 参数导数转为仿射参数导数。
-    raySpatial=(vec3(radius,r,radius)*(W+phaseRate*vec3(N.z,0.0,-N.x))
-        +vec3(r/radius,1.0,r/radius)*v*N)/sigma;
-    float timeRate=(rr*F+o.a*o.L-o.a*o.a*o.E*(1.0-N.y*N.y)-s*v)/sigma;
-    l=vec3((s*r*N.x-o.a*N.z)/radius,s*N.y,(s*r*N.z+o.a*N.x)/radius);
-
-    // KS 降指标只增加 f(l·k)l_i；保留这个标量供材质直接收缩。
-    metricTerm=(mass/sigma)*dot(vec4(l,1.0),vec4(raySpatial,timeRate));
-    return phaseRate;
-}
-
-// 直接收缩，不构造协变四动量；不假定数值角向状态的L约束严格为零。
-
-// 计算任意四速发射体测得的光能 −pμUμ。
-// 输入事件、分离径向/角向状态、系方向、o 和逆变 U，返回能量；
-// 不要求先恢复完整四动量。
-float ConservedEmitterEnergy(vec4 X, vec3 W, float r, float v, bool outgoing, NearRayOrbit o, vec4 U) {
-    vec3 vSpace,l;float metricTerm;
-    ConservedMomentumParts(X,W,r,v,outgoing,o,vSpace,l,metricTerm);
-
-    // p_t=−E；空间部分分成逆变空间项和 KS 修正，适用于任意发射体四速。
-    return o.E*U.w-dot(vSpace,U.xyz)-metricTerm*dot(l,U.xyz);
-}
-
-
-// 材质需要方向时恢复协变空间动量。
-// 输入 X、W、r、v、系方向和 o，返回 P.xyz；
-// 与频移内积使用同一分解。
-vec3 ConservedSpatialMomentum(vec4 X, vec3 W, float r, float v, bool outgoing, NearRayOrbit o) {
-    vec3 vSpace,l;float metricTerm;
-    ConservedMomentumParts(X,W,r,v,outgoing,o,vSpace,l,metricTerm);
-    return vSpace+metricTerm*l;
-}
-
-
-
-
-
-
-
-
-
-
-
 // 选择束缚轨道的下一段转向行程。
 // 输入 ra、方向和允许区间 bounds，更新 o 并输出 rb，返回该段是否可构造。
 bool SharedBoundedLeg(inout NearRayOrbit o, float ra, float direction, vec2 bounds, out float rb) {
@@ -3017,6 +3266,7 @@ bool SharedBoundedLeg(inout NearRayOrbit o, float ra, float direction, vec2 boun
     o.Root = lower ? bounds.x : bounds.y;
     o.HorizonOffset = -1.0;
     o.EntryDistance = -1.0;
+    o.FarExitDistance = -1.0;
     RefineNearTurningPoint(o);
     o.Scale = o.Side * o.RootDerivative / max(abs(6.0 * o.E * o.E * o.Root * o.Root + o.B), o.E * o.E);
     o.Width = 0.0;
@@ -3028,15 +3278,8 @@ bool SharedBoundedLeg(inout NearRayOrbit o, float ra, float direction, vec2 boun
 // 输入内外径、厚度/坡度、亮度/吸收系数，结合图片盘开关返回布尔值。
 bool IsAccretionDiskVisible(float InterR, float OuterR, float Thin, float Hopper, float Bright, float Dark)
 {
-    if(iUseImageDisk==0){
-    if (InterR >= OuterR) return false;
-    if (Thin <= 0.0 && Hopper == 0.0) return false;
-    if (Bright <= 0.0 && Dark < 0.0) return false;
-    }else{
-    if (InterR >= OuterR) return false;
-    if (Bright <= 0.0 && Dark < 0.0) return false;
-    }
-    return true;
+    if (InterR >= OuterR || (Bright <= 0.0 && Dark <= 0.0)) return false;
+    return iUseImageDisk != 0 || Thin > 0.0 || Hopper != 0.0;
 }
 
 // 判断喷流是否达到启用条件。
@@ -3064,8 +3307,7 @@ bool DiskSegmentIntersects(float r0, float r1, float inner, float outer) {
 }
 
 // 为网格读出请求下一个有符号半径。
-// 输入 previous、finish，输出 r 并返回是否需要细读；
-// 只控制绘制读出，不改变已接受光路步。
+// 输入 previous、finish。单独画网格时返回 true，r 取下一个网格采样半径或本步终点。
 bool SharedSampleRadius(float previous, float finish, out float r) {
     if (iGrid != 1 || IsAccretionDiskVisible(iInterRadiusRs,iOuterRadiusRs,iThinRs,iHopper,iBrightmut,iDarkmut)
         || IsJetVisible(iAccretionRate,iJetBrightmut) || iUseImageDisk != 0 || iDensestarsurfaceR != 0.0) return false;
@@ -3086,10 +3328,11 @@ bool SharedSampleRadius(float previous, float finish, out float r) {
     return true;
 }
 
-// 决定当前读出区间是否需要恢复绘制端点。
-// 输入 r0/r1，结合全局内容开关返回布尔值；
-// 不修改径向/球面积分计划。
+// 决定当前区间是否需要恢复绘制端点。
+// 输入两端的 r0、r1，结合盘、喷流、网格和致密星表面的开关返回判断结果。
 bool SharedSampleDetails(float r0, float r1) {
+    if (MediaEnabled)
+        return max(r0, r1) >= MediaRange.x && min(r0, r1) <= MediaRange.y;
     if (IsJetVisible(iAccretionRate,iJetBrightmut) || iUseImageDisk != 0 || iDensestarsurfaceR != 0.0) return true;
     if (iGrid == 1 && GridSegmentIntersects(r0,r1,0.5*iSpin,0.25*iQ2)) return true;
     return IsAccretionDiskVisible(iInterRadiusRs,iOuterRadiusRs,iThinRs,iHopper,iBrightmut,iDarkmut)
@@ -3107,7 +3350,6 @@ struct SharedCursorState {
 };
 
 
-SharedRadialPlanState SharedRadialPlan;
 SharedCursorState SharedCursor;
 vec4 SharedX0, SharedP0, SharedX1, SharedP1;
 float SharedAffine, SharedCachedAffine, SharedCachedGamma;
@@ -3117,8 +3359,7 @@ bool SharedOutgoing, SharedCacheValid, SharedCachedOutgoing;
 
 
 // 开始重放已确定的径向求积计划。
-// 无显式参数；
-// 读取 SharedRadialPlan，重置全局游标和累计量。
+// 读取 SharedRadialPlan，重置 SharedCursor 和端点缓存。
 void SharedCursorBegin() {
     SharedCacheValid=false;
     SharedCursor.PendingPiece = false;
@@ -3131,8 +3372,7 @@ void SharedCursorBegin() {
 
 
 // 选择下一单调径向段。
-// 无显式参数；
-// 更新全局游标的端点、分支及积分参数，返回是否仍有段可读。
+// 更新 SharedCursor 的端点、分支和积分参数，返回是否还有下一段。
 bool SharedCursorPiece() {
     NearRayOrbit o = SharedRadialPlan.Orbit;
     while (!SharedCursor.LegReady) {
@@ -3164,8 +3404,9 @@ bool SharedCursorPiece() {
             SharedCursor.LegEnd = o.Side * Observation.Boundary;
             SharedCursor.Kind = 2;
         } else { SharedCursor.Done = true; return false; }
-        if (SharedCursor.LegStart == SharedCursor.LegEnd && !(SharedCursor.Stage == 1
-            && !SharedRadialPlan.FarOnly && o.HasRoot && o.EntryDistance > 0.0 && SharedCursor.LegStart == o.EntryR)) {
+        bool tinyTurn = SharedCursor.Stage == 1 && o.HasRoot && o.EntryDistance > 0.0 &&
+                        SharedCursor.LegStart == o.EntryR;
+        if (SharedCursor.LegStart == SharedCursor.LegEnd && !tinyTurn && o.FarExitDistance < 0.0) {
             SharedCursor.Stage++; continue;
         }
         SharedCursor.LegReady = true;
@@ -3192,12 +3433,14 @@ bool SharedCursorPiece() {
         SharedCursor.S = o.E * (middle * middle + o.a * o.a) - o.a * o.L >= 0.0 ? 1.0 : -1.0;
         SharedCursor.Rooted = false;
     } else {
-        SharedCursor.Direction = sign(rb - ra);
+        SharedCursor.Direction = ra != rb ? sign(rb - ra)
+            : (SharedCursor.Stage == 1 && SharedRadialPlan.Turn ? -o.Side : o.Side);
         bool rooted = SharedCursor.Kind == 2 ? o.HasRoot && o.Side * o.Root > 95.0
-                    : o.HasRoot && sign(ra + rb) == o.Side && o.Side * o.Root > 0.0;
+                    : o.HasRoot && sign(ra + rb) == sign(o.Root) && abs(o.Root) > 0.5 * min(abs(ra), abs(rb));
         SharedCursor.Rooted = rooted;
-        SharedCursor.Za = rooted ? sqrt(max(0.0, abs(ra) - abs(o.Root))) : 1.0 / abs(ra);
-        float finish = rooted ? sqrt(max(0.0, abs(rb) - abs(o.Root))) : 1.0 / abs(rb);
+        vec2 limits = rooted ? FarLegParameters(ra, rb, SharedCursor.Direction, o) : 1.0 / abs(vec2(ra, rb));
+        SharedCursor.Za = limits.x;
+        float finish = limits.y;
         SharedCursor.Panels = int(ceil((SharedCursor.Kind == 2 ? (rooted ? 4.0 : 8.0) : 2.0) * max(iQuality, 1.0)));
         SharedCursor.H = (finish - SharedCursor.Za) / float(SharedCursor.Panels);
         SharedCursor.S = 1.0;
@@ -3210,8 +3453,7 @@ bool SharedCursorPiece() {
 
 
 // 重建当前径向面板的连续读出系数。
-// 无显式参数；
-// 按计划复用原 Gauss 节点，更新游标的面板和积分前缀。
+// 根据 SharedCursor 指定的区间计算 Gauss 积分，写入本步累计值和所需的插值系数。
 void SharedCursorPanel() {
     NearRayOrbit o = SharedRadialPlan.Orbit;
     if (SharedCursor.Stage >= 2) o.EntryDistance = -1.0;
@@ -3251,7 +3493,8 @@ void SharedCursorPanel() {
         } else {
             value = SharedFarNode(z, SharedCursor.Rooted, sign(SharedCursor.Ra + SharedCursor.Rb), sign(SharedCursor.Rb - SharedCursor.Ra), o, Observation.Boundary);
             if (SharedCursor.Kind == 2) {
-                vec3 original = SeparatedTailValue(z, SharedCursor.Rooted, o, Observation.Boundary);
+                float timeDensity;
+                vec3 original = SeparatedTailValue(z, SharedCursor.Rooted, o, Observation.Boundary, timeDensity);
                 term = vec2(weight * original.x, weight * value.y);
             } else term = weight * value.xy;
             SharedCursor.Sum += term;
@@ -3270,8 +3513,7 @@ void SharedCursorPanel() {
 
 
 // 读出下一段供沿途绘制的端点。
-// 无显式参数；
-// 推进全局游标并更新 Observation/盘采样状态，返回是否成功取得一段。
+// 推进 SharedCursor 和 Observation。取得光段时返回 true，并写入两端的 X、协变 P 及仿射参数差。
 bool SharedCursorNext() {
     bool ready=false;
     while (!SharedCursor.Done && !ready) {
@@ -3294,12 +3536,12 @@ bool SharedCursorNext() {
             if (SharedCursor.Kind==0) {
                 float t=NearRayParameter(requestedR,o);
                 z=o.Width>0.0 ? asinh((t-o.Bottleneck)/o.Width) : t;
-            } else z=SharedCursor.Rooted ? sqrt(max(0.0,abs(requestedR)-abs(o.Root))) : 1.0/abs(requestedR);
+            } else z=SharedCursor.Rooted ? FarRootParameter(abs(requestedR), o) : 1.0 / abs(requestedR);
             x=end ? 1.0 : clamp((z-SharedCursor.Middle)/(0.5*SharedCursor.H),-1.0,1.0);
             SharedCursor.ReadR=requestedR;
         } else x=end ? 1.0 : 2.0*float(SharedCursor.Sample)/float(SharedCursor.Samples)-1.0;
 
-        // 在同一求积面板中读部分积分；到面板末尾直接采用原累计结果。
+        //刚好走到这一步末尾时直接取整步的积分
         float derivative;
         vec4 value=end ? SharedCursor.Total : Observation.Prefix+SharedQuadratureRead(SharedCursor.Panel,x,derivative);
         float gamma=Observation.StartGamma+factor*value.x;
@@ -3317,14 +3559,15 @@ bool SharedCursorNext() {
         }
         float phase = Observation.StartPhase + (SharedCursor.Kind == 0
                     ? SharedNearPhase(SharedCursor.Ra, r, integral.x, integral.y, SharedCursor.S, SharedCursor.Direction, distance, o) : integral.y);
-        float time = Observation.StartTime + integral.z - chart * (r - SharedCursor.Ra);
+        float dt = SharedCursor.Kind == 0 ? -chart * (r - SharedCursor.Ra)
+                     : FarTimeOffset(SharedCursor.Ra, r, SharedCursor.Direction, o);
+        float time = Observation.StartTime + integral.z + dt;
         if (SharedCursor.Kind == 0 && o.HasRoot && o.a != 0.0) time += (o.Root * o.Root + o.a * o.a)
             * SharedNearResidue(SharedCursor.Ra,distance,SharedCursor.S,o);
         bool finalPanel = end && SharedCursor.Index == SharedCursor.Panels - 1
                        && (abs(SharedCursor.Rb) == Observation.Boundary
                            || (SharedRadialPlan.FiniteEnd && SharedCursor.Rb==SharedRadialPlan.ExitR));
 
-        // 端点只记录 r、径向速度、Mino 时刻、相位、时间和仿射长度，不必立即恢复 X/P。
         SharedRaySample nextPoint;
         nextPoint.R=r; nextPoint.V=v;
         nextPoint.Gamma=finalPanel ? Observation.Angular.Gamma : gamma;
@@ -3332,15 +3575,11 @@ bool SharedCursorNext() {
         nextPoint.Affine=Observation.StartAffine+integral.w-abs(r-SharedCursor.Ra)/abs(o.E);
         nextPoint.Outgoing=Observation.Last.Outgoing;
 
-        // 仅绘制确实需要时发布连续段；盘可在材质内部恢复，其他内容使用端点缓存。
         if (SharedCursor.Dense) {
-            DiskRayStart=Observation.Last; DiskRayEnd=nextPoint;
-            if (DiskReadsConservedState) ready=true;
-            else {
             float beforeAffine, afterAffine;
             bool beforeValid=true;
             if (SharedCacheValid && SharedCachedGamma==Observation.Last.Gamma && SharedCachedOutgoing==Observation.Last.Outgoing) {
-                SharedX0=SharedX1; SharedP0=SharedP1; beforeAffine=SharedCachedAffine;
+                SharedX0=SharedX1; SharedP0=SharedP1; beforeAffine=SharedCachedAffine;//上一步的终点就是这一步的起点
             } else beforeValid=SharedReadSample(Observation.Last,o,SharedX0,SharedP0,beforeAffine);
             bool afterValid=SharedReadSample(nextPoint,o,SharedX1,SharedP1,afterAffine);
             ready=beforeValid && afterValid;
@@ -3349,7 +3588,6 @@ bool SharedCursorNext() {
             SharedOutgoing=nextPoint.Outgoing;
             SharedCachedGamma=nextPoint.Gamma; SharedCachedOutgoing=nextPoint.Outgoing;
             SharedCachedAffine=afterAffine; SharedCacheValid=afterValid;
-            }
         }
         if (1.0-4.0*(o.a*o.a+o.Q2)>=0.0) {
             bool inside=r<KerrHorizonRadii(o.a,o.Q2).y;
@@ -3359,7 +3597,6 @@ bool SharedCursorNext() {
             Observation.Inside=inside;
         }
 
-        // 更新读出进度与面板前缀，不改变已经确定的积分节点和球面步长。
         Observation.Last=nextPoint;
         if (end) {
             Observation.Prefix = SharedCursor.Total;
@@ -3394,9 +3631,8 @@ float SharedExitPhase;
 
 
 
-// 完成沿途重放后的逸出端点。
-// 输入/更新 X、输入空间侧 Side，输出协变 P；
-// 读取计划中的最终球面时刻和总拖拽相位。
+// 用最后的 Mino 时间和总拖拽角求光线的逸出端点。
+// 输入空间侧 Side，更新 X.xyz，输出协变动量 P。
 void SharedFinishEndpoint(inout vec4 X, out vec4 P, float Side) {
     NearRayOrbit o = SharedRadialPlan.Orbit;
     vec3 N, W;
@@ -3421,7 +3657,7 @@ void RadiusFinishEndpoint(inout vec4 X, out vec4 P, float Side) {
     vec3 N, W;
     float polar;
     if (RadiusQueriesReady && Observation.Angular.AE2 != 0.0) {
-        // 最后一个事件后只推进原 RKN 状态，出口不需要坐标时。
+        //从最后一个采样点所在的大步走到出口
         while (Observation.Angular.Index < Observation.Angular.Count - 1) {
             Observation.Angular.N = Observation.Angular.NextN;
             Observation.Angular.W = Observation.Angular.NextW;
@@ -3475,6 +3711,7 @@ int SharedRayRegion(float r, float velocity, vec2 horizons) {
 // 输入 o、r、方向、bounds、N、W、Carter，写入全局径向/球面计划及 SharedPlanReady。
 void SharedBoundedBegin(NearRayOrbit o, float r, float direction, vec2 bounds, vec3 N, vec3 W, float Carter, bool hasTermination, float termination) {
     SharedRadialPlan.Orbit = o;
+    if (MediaEnabled) StreamBounded = true;
     SharedRadialPlan.Bounded = true;
     SharedRadialPlan.StopTurns = 3;
     SharedRadialPlan.RegionReturn = SharedRegionReturn(r, direction, bounds, o.a, o.Q2,
@@ -3519,6 +3756,41 @@ void SharedBoundedBegin(NearRayOrbit o, float r, float direction, vec2 bounds, v
 }
 
 
+// X处的BL半径为r。B²-|X|²+a²(1-Y²/B²)=(B²-r²)(1+a²Y²/(B²r²))。
+// 输入KS空间坐标、|r|、a和外边界B，返回B-|r|。
+float FarBoundaryGap(vec3 X, float r, float a, float B)
+{
+    vec2 x = vec2(X.x, 0.0);
+    vec2 y = vec2(X.y, 0.0);
+    vec2 z = vec2(X.z, 0.0);
+    vec2 b = vec2(B, 0.0);
+    vec2 d = PairAdd(PairMul(b, b), -PairMul(x, x));
+    d = PairAdd(d, -PairMul(y, y));
+    d = PairAdd(d, -PairMul(z, z));
+    float c = X.y / B;
+    float k = a * c / r;
+    return (d.x + a * a * (1.0 - c * c)) / ((B + r) * (1.0 + k * k));
+}
+
+// 外包球与r=B的扁球之间是平直时空。光线错过扁球时，沿直线到球面另一端。
+// 输入协变动量P、a、B和半径差gap。只走平直段时更新事件X，返回true。
+bool CrossFlatCap(inout vec4 X, vec4 P, float a, float B, float gap)
+{
+    vec3 direction = normalize(P.xyz);
+    float b = dot(X.xyz, direction);
+    float dy = a * direction.y / B;
+    float y = a * X.y / B;
+    float along = b + dy * y;
+    float height = gap * (2.0 * B - gap) * (1.0 + y * y / ((B - gap) * (B - gap)));
+    if (along > 0.0 && along * along + (1.0 + dy * dy) * height > 0.0)
+        return false;
+
+    float distance = b + sqrt(max(0.0, b * b + height + y * y));
+    X -= max(distance, 0.0) * vec4(direction, -sign(P.w));
+    return true;
+}
+
+
 // 全程分离求积：先径向总量，再按总 Mino 时长推进球面。
 // 输入/更新 X、P、系方向和空间侧，输入度规/终止参数，输出穿越、转向次数及角向积分步数；
 // 返回 1 逸出、2 终止，其余代码交给后备路径。
@@ -3541,6 +3813,16 @@ int SeparatedFullEndpoint(inout vec4 X, inout vec4 P, inout bool Outgoing, inout
         Outgoing = false;
     }
     float r0 = SeparatedStartRadius(geo.r, a, Q2, Seed.Ready);
+    float outerGap = Boundary - abs(r0);
+    if (abs(outerGap) < 0.01 * Boundary)
+    {
+        outerGap = FarBoundaryGap(X.xyz, abs(r0), a, Boundary);
+        if (outerGap <= 0.0 && CrossFlatCap(X, P, a, Boundary, outerGap))
+        {
+            SharedRequest = false;
+            return 1;
+        }
+    }
     float radius = sqrt(r0 * r0 + a * a);
     vec3 N = vec3(X.x / radius, geo.mu, X.z / radius);
     // 提前终止判定和径向积分使用同一组相机初值。
@@ -3574,8 +3856,11 @@ int SeparatedFullEndpoint(inout vec4 X, inout vec4 P, inout bool Outgoing, inout
         Observation.Crossings=0;
         Observation.Inside=r0<KerrHorizonRadii(a,Q2).y;
     }
-    if (RadiusQueries) {
-        RadiusPrefix = vec3(0.0, 0.0, a == 0.0 ? 0.0 : X.w);
+    if (MediaEnabled)
+        StreamReset(r0, a, Q2, HasTermination, Termination);
+    if (RadiusQueries || MediaEnabled) {
+        //相机在包围球外时，X.w里已经算了从相机到球面的光行时
+        RadiusPrefix = vec3(0.0, 0.0, a == 0.0 && !MediaEnabled ? 0.0 : X.w);
         RadiusOutgoing = Outgoing;
     }
     o.L = accurate.x; o.K = accurate.z;
@@ -3589,8 +3874,24 @@ int SeparatedFullEndpoint(inout vec4 X, inout vec4 P, inout bool Outgoing, inout
     RefineRadialBarrier = abs(initialPotential) < 8e-6 * potentialScale
         && abs(initialSlope) * max(abs(r0),1e-3) < 0.01 * potentialScale;
     float lower, upper;
-    NearRayRootBounds(r0, o, max(100.0, abs(r0) + 1.0), lower, upper);
-    o.EntryR = r0; o.EntryDistance = -1.0;
+    bool simpleFar = a * a + abs(Q2) <= 100.0;
+    if (simpleFar && abs(r0) >= 100.0 && FarRadialPotential(sign(r0) * 100.0, o).x <= 0.0)
+    {
+        float root = OuterTurningRadius(o, sign(r0));
+        lower = r0 > 0.0 ? root : -1e30;
+        upper = r0 > 0.0 ? 1e30 : root;
+        o.BoundedInterval = false;
+        o.Bottleneck = 0.0;
+        o.Width = 1e30;
+    }
+    else
+    {
+        float limit = simpleFar ? 100.0 : max(100.0, abs(r0) + 1.0);
+        NearRayRootBounds(r0, o, limit, lower, upper);
+    }
+    o.FarExitDistance = -1.0;
+    o.EntryR = r0;
+    o.EntryDistance = -1.0;
     bool hasLower = lower > -1e20, hasUpper = upper < 1e20;
     if (hasLower && hasUpper) {
         // 初始标架和 quartic 的舍入可能把转向点上的相机放入禁区。
@@ -3618,8 +3919,17 @@ int SeparatedFullEndpoint(inout vec4 X, inout vec4 P, inout bool Outgoing, inout
     o.RootDerivative = 0.0;
     o.HorizonOffset = -1.0;
     RefineNearTurningPoint(o);
-    if (o.HasRoot && abs(o.Root) > 100.0) RefineFarRoot(o, r0);
-    if (abs(r0) < 100.0 && o.HasRoot && abs(r0 - o.Root) < 0.001 * max(abs(r0), 1e-3)) {
+    if (!simpleFar && o.HasRoot && abs(o.Root) > 100.0)
+        RefineFarRoot(o, r0);
+    // 擦过转向点时，由R=Σ²(ds/dλ)²还原ρ-ρt，再加上到外边界的半径差。
+    if (simpleFar && o.HasRoot && abs(r0) >= 100.0 && abs(r0 - o.Root) < 0.1 * abs(r0))
+    {
+        float v = sigma0 * Dr;
+        o.EntryDistance = v * v / FarRootQuotient(abs(r0), o, Boundary);
+        o.FarExitDistance = outerGap + o.EntryDistance;
+        o.Root = o.Side * (abs(r0) - o.EntryDistance);
+    }
+    else if (abs(r0) < 100.0 && o.HasRoot && abs(r0 - o.Root) < 0.001 * max(abs(r0), 1e-3)) {
         float velocity2 = sigma0 * sigma0 * Dr * Dr;
         float slope = o.Side * o.RootDerivative;
         float distance = velocity2 / slope;
@@ -3636,17 +3946,21 @@ int SeparatedFullEndpoint(inout vec4 X, inout vec4 P, inout bool Outgoing, inout
         }
     }
     bool turn = o.HasRoot && direction != o.Side;
-    bool FarOnly = abs(r0) > 100.0 && sign(r0) == o.Side && (!turn || abs(o.Root) >= 100.0);
+    bool FarOnly = abs(r0) >= 100.0 && sign(r0) == o.Side && (!turn || abs(o.Root) >= 100.0);
     if (FarOnly) RadiusQueries = false;
     vec2 entry = vec2(0.0);
     if (abs(r0) > 100.0 && !FarOnly) {
-        entry = FarRaySegment(r0, sign(r0) * 100.0, o, Boundary);
+        entry = FarRaySegment(r0, sign(r0) * 100.0, -sign(r0), o, Boundary);
         r0 = sign(r0) * 100.0;
     }
     float exitR = o.Side * (FarOnly ? Boundary : 100.0);
     float minimumR = turn ? min(r0, min(o.Root, exitR)) : min(r0, exitR);
     float maximumR = turn ? max(r0, max(o.Root, exitR)) : max(r0, exitR);
-    if (SharedRequest && !SharedSampleDetails(min(minimumR,o.EntryR),max(maximumR,o.EntryR))) SharedRequest=false;
+    float readoutEnd = MediaEnabled && o.Side > 0.0 ? Boundary : maximumR;
+    if (SharedRequest && !SharedSampleDetails(min(minimumR, o.EntryR), max(readoutEnd, o.EntryR))) {
+        SharedRequest = false;
+        MediaEnabled = false;
+    }
     if (HasTermination && minimumR < Termination) {
         if (!SharedRequest) return 2;
         deferredTermination = true;
@@ -3699,10 +4013,10 @@ int SeparatedFullEndpoint(inout vec4 X, inout vec4 P, inout bool Outgoing, inout
     }
 
     // 径向总 Mino 时长决定随后球面积分的区间；拖拽相位独立在径向累计。
-    vec2 integrals = FarOnly ? FarRaySegment(r0, turn ? o.Root : exitR, o, Boundary)
+    vec2 integrals = FarOnly ? FarRaySegment(r0, turn ? o.Root : exitR, direction, o, Boundary)
         : NearRaySegment(r0, turn ? o.Root : exitR, o, Steps);
     o.EntryDistance = -1.0;
-    if (turn) integrals += FarOnly ? FarRaySegment(o.Root, exitR, o, Boundary) : NearRaySegment(o.Root, exitR, o, Steps);
+    if (turn) integrals += FarOnly ? FarRaySegment(o.Root, exitR, o.Side, o, Boundary) : NearRaySegment(o.Root, exitR, o, Steps);
     float gamma = integrals.x;
     float startChart = Outgoing ? -1.0 : 1.0;
     float radialP = E * (exitR * exitR + a * a) - a * J.y;
@@ -3716,6 +4030,8 @@ int SeparatedFullEndpoint(inout vec4 X, inout vec4 P, inout bool Outgoing, inout
                    + atan(a / exitR) - startChart * atan(a / r0);
             if ((exitR < 0.0) != (r0 < 0.0))
                 phase += sign(a) * 3.141592653589793 * (exitR < 0.0 ? 1.0 : -startChart);
+            if (startChart < 0.0)
+                phase -= ChartOrigin(CONST_M, a, Q2).Phase;
         }
         vec3 tail = deferredTermination ? vec3(0.0) : SeparatedTail(o, Boundary);
         gamma += tail.x;
@@ -3781,7 +4097,10 @@ int SeparatedFullEndpoint(inout vec4 X, inout vec4 P, inout bool Outgoing, inout
     N = normalize(vec3(cs * N.x + sn * N.z, N.y, -sn * N.x + cs * N.z));
     W = vec3(cs * W.x + sn * W.z, W.y, -sn * W.x + cs * W.z);
     W -= dot(N, W) * N;
-    float v = -o.Side * sqrt(radialP * radialP - (exitR * exitR + a * a) * o.K);
+    float speed2 = o.FarExitDistance >= 0.0
+        ? o.FarExitDistance * FarRootQuotient(Boundary, o, Boundary)
+        : radialP * radialP - (exitR * exitR + a * a) * o.K;
+    float v = -o.Side * sqrt(speed2);
     float sigma = exitR * exitR + a * a * N.y * N.y;
     float radialPart = (exitR * v - a * a * N.y * W.y) / sigma;
     radius = sqrt(exitR * exitR + a * a);
@@ -4530,10 +4849,114 @@ vec3 ReddenedEmission(vec3 Emission, float T, float Reddening, float Saturation)
     return Color * (dot(Emission, vec3(1.0)) * pow(T, Exponent.g));
 }
 
+//盘和喷流的子采样，先连直线，再按两端的切向把它弯回来
+//两头的r差得多时，三次插值很难插好1/r和1/r²，所以修正项还要除以(1+u*Δr/r0)²
+struct StreamCurveState
+{
+    vec4 Left;
+    vec4 Right;
+    float RelativeRadius;
+    float InverseStep;
+    float AxialExtent;
+    float PlanarExtent;
+};
+StreamCurveState streamCurve;
+
+vec4 StreamMaterialPoint(vec4 linear, float u)
+{
+    if (!MediaEnabled) return linear;
+    float denominator = 1.0 + streamCurve.RelativeRadius * u;
+    float weight = u * (1.0 - u) / (denominator * denominator);
+    return linear + weight * mix(streamCurve.Left, streamCurve.Right, u);
+}
+
+//对上面的插值曲线求导，得到光线在采样点的切向
+vec4 StreamMaterialCovector(vec4 X, vec4 chord, float u, float pt, float r, float a, float q2, bool outgoing)
+{
+    float inv = 1.0 / (1.0 + u * streamCurve.RelativeRadius);
+    float drift = 1.0 - u * (2.0 + streamCurve.RelativeRadius);//令D=1+u*Δr/r0，则(u*(1-u)/D²)′=drift/D³
+    vec4 c = mix(streamCurve.Left, streamCurve.Right, u);
+    vec4 dc = streamCurve.Right - streamCurve.Left;
+    vec4 d = chord + inv * inv * (drift * inv * c + u * (1.0 - u) * dc);
+
+    KerrGeometry geometry;
+    vec2 fade = TransportFade(r);
+    d.xyz = RadialFrameVector(d.xyz, X.xyz, a * a, r, fade.y);
+    ComputeGeometryScalars(X.xyz, a, q2, fade.x, 1.0, outgoing, geometry);
+    return vec4(LowerIndex(d * streamCurve.InverseStep, geometry).xyz, pt);//降指标，p_t直接用守恒量-E
+}
+
+//吸积盘和喷流的子采样步长
+float MediaCellLength(vec3 x, float outer)
+{
+    float r2 = dot(x, x);
+    if (r2 >= 1.0 && r2 <= 144.0)
+        return 0.15;
+    float r = sqrt(r2);
+    if (r < 1.0)
+        return max(0.01, 0.15 * r);
+    float boundary = max(12.0, outer);
+    if (r >= 2.0 * boundary)
+        return r * (0.15 + 0.25 * min(0.5 * (0.5 * r / boundary - 1.0), 1.0));
+    float ramp = 1.0 + 0.25 * (r - 12.0);
+    if (r < boundary)
+        return 0.15 * ramp;
+    return 0.15 * ((ramp * (2.0 * boundary - r) + r * (r - boundary)) / boundary);
+}
+
+//前面已经挡掉99%以上，后面就可以采稀一点了
+float LegacyTailStepRatio(float transmission)
+{
+    if (!MediaEnabled || transmission >= 0.01)
+        return 1.0;
+    float depth = -log(max(transmission, 1e-38));
+    return mix(1.0, 16.0, smoothstep(4.605170186, 9.210340372, depth));
+}
+
+vec4 LegacyTailTransfer(vec4 sampleColor, float baseStep, float ratio, out float survival)
+{
+    vec4 base = sampleColor * baseStep;
+    float opacity = max(base.a, 0.0);
+    //alpha超过0.5以后，用-log(1-alpha)在0.5处的切线算光学深度
+    float depth = opacity < 0.5 ? -log(1.0 - opacity)
+        : 0.69314718056 + 2.0 * (opacity - 0.5);
+    survival = exp(-depth * ratio);
+    float cellAbsorption = 1.0 - exp(-depth);
+    float integral = cellAbsorption > 1e-5 ? (1.0 - survival) / cellAbsorption : ratio;//把这几小步的发光量按透射率等比求和
+    return vec4(base.rgb * integral, 1.0 - survival);
+}
+
+//密度波悬臂用一层噪声，厚度扰动和螺线内流云用两层
+//起始层数有小数时，头尾两层各取一部分
+float OneOctaveNoise(vec3 position, float start, float end, float contrast)
+{
+    float lo = floor(start);
+    float hi = ceil(end) - 1.0;
+    float a = PerlinNoise(pow(3.0, lo) * position);
+    float b = PerlinNoise(pow(3.0, hi) * position);
+    float first = 1.0 + 0.1 * a * (lo + 1.0 - start);
+    float last = 1.0 + 0.1 * b * (hi > lo ? (end - hi) : 0.0);
+    float value = 10.0 * first;
+    return log(1.0 + pow(0.1 * (value * last), contrast));
+}
+
+float TwoOctaveNoise(vec3 position, float start, float end, float contrast)
+{
+    float lo = floor(start);
+    float hi = ceil(end) - 1.0;
+    float a = PerlinNoise(pow(3.0, lo) * position);
+    float b = PerlinNoise(pow(3.0, hi) * position);
+    float first = 1.0 + 0.1 * a * (lo + 1.0 - start);
+    float last = 1.0 + 0.1 * b * (hi > lo ? (end - hi) : 0.0);
+    float value = 10.0 * first;
+    if (lo + 1.0 < hi)
+        value *= 1.0 + 0.1 * PerlinNoise(pow(3.0, lo + 1.0) * position);
+    return log(1.0 + pow(0.1 * (value * last), contrast));
+}
+
 // 沿光路段累计有噪声的吸积盘辐射与吸收。
 // 输入已有辐亮度和透射率、两端 X/P、观者能量、盘形状/温度/颜色参数、a/Q²/系方向及相机偏振常数；
-// 返回辐亮度和剩余透射率，并更新环绕增亮 ThetaInShell、采样相位和 StokesQU。
-// 守恒量读出启用时由全局盘端点替代输入 X/P，材质内部按需恢复。
+// 返回辐亮度和剩余透射率，并更新采样相位和 StokesQU。
 RayColor DiskColor(RayColor BaseColor, vec4 RayPos, vec4 LastRayPos,
                vec4 iP_cov, vec4 lastiP_cov, float iE_obs, RayReceiver Receiver,
                float InterRadius, float OuterRadius, float Thin, float Hopper, float Brightmut, float Darkmut, float Reddening, float Saturation, float DiskTemperatureArgument,
@@ -4541,54 +4964,37 @@ RayColor DiskColor(RayColor BaseColor, vec4 RayPos, vec4 LastRayPos,
                float PeakTemperature, float ShiftMax, 
                float PhysicalSpinA, 
                float PhysicalQ2, bool isoutgoing,
-               inout float ThetaInShell,
+               float ThetaInShell,
                inout float RayMarchPhase,
                vec2 WP_CamX, vec2 WP_CamY, inout vec2 StokesQU
                ) 
 {
     RayColor CurrentResult = BaseColor;
 
-    // 先恢复空间剔除需要的位置；动量、频移与方向只在后面的材质采样需要时计算。
-    if (DiskReadsConservedState) {
-        ReadConservedPosition(DiskRayStart,SharedRadialPlan.Orbit,LastRayPos,DiskAngularStart);
-        ReadConservedPosition(DiskRayEnd,SharedRadialPlan.Orbit,RayPos,DiskAngularEnd);
-    }
-    if (DiskReadsConservedState) {
-        vec4 x0=LastRayPos,x1=RayPos,dummy=vec4(0.0);
-        if (isoutgoing) {
-            TransportChart(x0,sign(DiskRayStart.R),dummy,CONST_M,PhysicalSpinA,PhysicalQ2,true);
-            TransportChart(x1,sign(DiskRayEnd.R),dummy,CONST_M,PhysicalSpinA,PhysicalQ2,true);
-        }
-        vec3 dx=x1.xyz-x0.xyz;
-        float ds=length(dx),drdl=(DiskRayEnd.R-DiskRayStart.R)/max(ds,1e-9);
-        if (ds > 0.0 && DiskRayStart.R * DiskRayEnd.R > 0.0 && length(x1.xz) > 0.0
-            && DiskRayStart.R < 1.6 + pow(abs(iSpin), 0.666666)) {
-            float rot=clamp(1.0+iBoostRot*dot(-dx,vec3(x1.z,0.0,-x1.x))/ds/length(x1.xz)*clamp(iSpin,-1.0,1.0),0.0,2.0);
-            ThetaInShell+=ds/(0.5*(DiskRayStart.R+DiskRayEnd.R))/(1.0+1000.0*drdl*drdl)*rot*clamp(11.0-10.0*(iSpin*iSpin+iQ2),0.0,1.0);
-        }
-    }
-    //第一次剔除
-    float MaxDiskHalfHeight = Thin + max(0.0, Hopper * OuterRadius) + 2.0; 
+    //用直线剔除的时候要给光线弯曲留余地
+    float MaxDiskHalfHeight = Thin + max(0.0, Hopper * OuterRadius) + 2.0 + streamCurve.AxialExtent;
     if (LastRayPos.y > MaxDiskHalfHeight && RayPos.y > MaxDiskHalfHeight) return BaseColor;//从盘面上下掠过
     if (LastRayPos.y < -MaxDiskHalfHeight && RayPos.y < -MaxDiskHalfHeight) return BaseColor;
 
+    float R_Start = KerrSchildRadius(LastRayPos.xyz, PhysicalSpinA, 1.0);
+    float R_End = KerrSchildRadius(RayPos.xyz, PhysicalSpinA, 1.0);
+    if (max(R_Start, R_End) < InterRadius * 0.9) return BaseColor;
     vec2 P0 = LastRayPos.xz;
     vec2 P1 = RayPos.xz;
     vec2 V  = P1 - P0;
     float LenSq = dot(V, V);
     float t_closest = (LenSq > 1e-8) ? clamp(-dot(P0, V) / LenSq, 0.0, 1.0) : 0.0;
     vec2 ClosestPoint = P0 + V * t_closest;
-    if (dot(ClosestPoint, ClosestPoint) > (OuterRadius * 1.1) * (OuterRadius * 1.1)) return BaseColor;//与赤道交点过远
+    float outerLimit = OuterRadius * 1.1 + streamCurve.PlanarExtent;
+    if (dot(ClosestPoint, ClosestPoint) > outerLimit * outerLimit) return BaseColor;
 
-    vec3 StartPos = LastRayPos.xyz; 
+    vec3 StartPos = LastRayPos.xyz;
     vec3 EndPos   = RayPos.xyz;
     vec3 ChordDelta = EndPos - StartPos;
-    vec3 ChordDir = length(ChordDelta) > 1e-8 ? normalize(ChordDelta) : vec3(0.0, 1.0, 0.0);
-    
-    // --- 【新增：利用局域度规计算空间固有距离（Proper Distance）】 ---
+
+    //用大步中点的度规估算固有长度
     vec3 MidPos = 0.5 * (StartPos + EndPos);
     KerrGeometry geo_mid;
-    // 使用原始输入系下的 Geometry 评估中点度规项
     ComputeGeometryScalars(MidPos, PhysicalSpinA, PhysicalQ2, 1.0, 1.0, isoutgoing, geo_mid);
     float l_dot_dx = dot(geo_mid.l_down.xyz, ChordDelta);
     // dl = sqrt( |dx|^2 + f * (l . dx)^2 )
@@ -4597,135 +5003,131 @@ RayColor DiskColor(RayColor BaseColor, vec4 RayPos, vec4 LastRayPos,
     float StartTimeLag = LastRayPos.w;
     float EndTimeLag   = RayPos.w;
 
-    float R_Start = KerrSchildRadius(StartPos, PhysicalSpinA, 1.0);
-    float R_End   = KerrSchildRadius(RayPos.xyz, PhysicalSpinA, 1.0);
-    if (max(R_Start, R_End) < InterRadius * 0.9) return BaseColor;
-
-    // 将原本的 StepLength 依赖彻底替换为计算出的物理固有距离
-    float TotalDist = proper_dist; 
+    float TotalDist = proper_dist;
     float TraveledDist = 0.0;
-    
+    vec2 occupied = vec2(0.0, TotalDist);
+    //1到12Rs之间步长是定的，盘外可以一口气跳过好几步
+    if (MediaEnabled && dot(ClosestPoint, ClosestPoint) >= 1.0
+        && max(dot(StartPos, StartPos), dot(EndPos, EndPos)) <= 144.0)
+    {
+        float rho = Hopper >= 0.0 ? sqrt(max(dot(P0,P0), dot(P1,P1))) : length(ClosestPoint);
+        float height = max(1e-6, Thin + max(0.0, (rho - 3.0) * Hopper))
+                     + streamCurve.AxialExtent + abs(Hopper) * streamCurve.PlanarExtent;
+        if (ChordDelta.y != 0.0)
+        {
+            vec2 cut = (vec2(-height, height) - StartPos.y) / ChordDelta.y;
+            occupied = clamp(vec2(min(cut.x,cut.y),max(cut.x,cut.y)),0.0,1.0) * TotalDist;
+        }
+        else if (abs(StartPos.y) > height) occupied = vec2(TotalDist);
+    }
+
+    //估算盘面最高能到哪，令u=EffectiveRadius，b=min(10,width)，则r-r_in=b*u+(width-b)*u²
+    //u*Shape和u²*Shape的最大值往上取到0.475和0.291，二者相差0.184
+    float width = max(1e-6, OuterRadius - InterRadius);
+    float baseHeight = max(0.0, Thin) + max(max(0.0, -3.0 * Hopper),
+        Hopper * (InterRadius + abs(PhysicalSpinA) - 3.0));
+    float rise = 0.291 * width + 0.184 * min(10.0, width);
+    float maxHeight = max(1e-6, baseHeight + max(0.0, Hopper) * rise);
+    float roof = (maxHeight + streamCurve.AxialExtent) * 1.0001;
+
     int SafetyLoopCount = 0;
-    const int MaxLoops = 114514; 
-    
+    const int MaxLoops = 114514;
+
     while (TraveledDist < TotalDist && SafetyLoopCount < MaxLoops)
     {
         if (CurrentResult.Transmission <= 0.0) break;
         SafetyLoopCount++;
 
         vec3 CurrentPos = mix(StartPos, EndPos, clamp(TraveledDist / max(1e-9, TotalDist), 0.0, 1.0));
-        float DistanceToBlackHole = length(CurrentPos); 
-        
-        float SmallStepBoundary = max(OuterRadius, 12.0);
-        float StepSize = 1.0; 
-        //吸积盘的噪声频率越中心越高，这需要子采样步长越中心越小
-        StepSize *= 0.15 + 0.25 * min(max(0.0, 0.5 * (0.5 * DistanceToBlackHole / max(10.0 , SmallStepBoundary) - 1.0)), 1.0);
-        if ((DistanceToBlackHole) >= 2.0 * SmallStepBoundary) StepSize *= DistanceToBlackHole;
-        else if ((DistanceToBlackHole) >= 1.0 * SmallStepBoundary) StepSize *= ((1.0 + 0.25 * max(DistanceToBlackHole - 12.0, 0.0)) * (2.0 * SmallStepBoundary - DistanceToBlackHole) + DistanceToBlackHole * (DistanceToBlackHole - SmallStepBoundary)) / SmallStepBoundary;
-        else StepSize *= min(1.0 + 0.25 * max(DistanceToBlackHole - 12.0, 0.0), DistanceToBlackHole);
-        
-        StepSize = max(0.01, StepSize); 
+        float StepSize = MediaCellLength(CurrentPos, OuterRadius);
+        float BaseStepSize = StepSize;
+        float TailStepRatio = LegacyTailStepRatio(CurrentResult.Transmission);
+        StepSize *= TailStepRatio;
 
         float DistToNextSample = RayMarchPhase * StepSize;
         float NextTarget = min(TotalDist, TraveledDist + DistToNextSample);
-
-        vec3 PosPrev = mix(StartPos, EndPos, clamp(TraveledDist / max(1e-9, TotalDist), 0.0, 1.0));//关于系和插值，一定要先插值后换到ingoing系，因为原始大步所在系的自适应，传入大步曲线一定在原系更接近直线
-        vec3 PosNext = mix(StartPos, EndPos, clamp(NextTarget / max(1e-9, TotalDist), 0.0, 1.0));
-
-        bool crossed = (PosPrev.y * PosNext.y < 0.0);
-        bool shouldSample = false;
-        vec3 SamplePos = PosNext;
-        crossed = false;
-        //子步进相位通过RayMarchPhase跨大步传递
-        //这里是薄盘优化
-        if (crossed)
+        float emptyEnd = TraveledDist < occupied.x ? occupied.x
+            : TraveledDist >= occupied.y ? TotalDist : TraveledDist;
+        if (NextTarget + StepSize < emptyEnd)
         {
-            float t_cross = abs(PosPrev.y) / max(1e-9, abs(PosPrev.y) + abs(PosNext.y));
-            vec3 CPoint = mix(PosPrev, PosNext, t_cross);
-            
-            SamplePos = CPoint + min(Thin, length(CPoint - PosPrev)) * ChordDir * (-1.0 + 2.0 * RandomStep(10000.0 * (CPoint.zx / OuterRadius), fract(iTime * 1.0 + 0.5)));
-            shouldSample = true;
-            
+            //按整步跳，进盘时子采样的位置才对得上
+            float cells = ceil((emptyEnd - NextTarget) / StepSize) - 1.0;
+            TraveledDist = NextTarget + cells * StepSize;
             RayMarchPhase = 1.0;
-            TraveledDist = NextTarget; 
+            continue;
+        }
+
+        bool shouldSample = NextTarget < TotalDist;
+        vec3 SamplePos = mix(StartPos, EndPos, NextTarget / TotalDist);
+        if (shouldSample)
+        {
+            RayMarchPhase = 1.0;
+            TraveledDist = NextTarget;
         }
         else
         {
-            if (NextTarget < TotalDist)
-            {
-                SamplePos = PosNext;
-                shouldSample = true;
-                RayMarchPhase = 1.0;
-                TraveledDist = NextTarget;
-            }
-            else
-            {
-                float DistanceTraveled = TotalDist - TraveledDist;
-                RayMarchPhase -= DistanceTraveled / StepSize;
-                if (RayMarchPhase < 0.0) RayMarchPhase = 0.0;
-                TraveledDist = TotalDist;
-            }
+            RayMarchPhase = max(0.0, RayMarchPhase - (TotalDist - TraveledDist) / StepSize);//子步进相位通过RayMarchPhase跨大步传递
+            TraveledDist = TotalDist;
         }
 
-        if (shouldSample)
+        if (shouldSample && (!MediaEnabled || abs(SamplePos.y) <= roof))
         {
             float TimeInterpolant = min(1.0, TraveledDist / max(1e-9, TotalDist));
             float CurrentRayTimeLag = mix(StartTimeLag, EndTimeLag, TimeInterpolant);
-            //子采样的插值是线性的
-            vec4 Sample_X = vec4(SamplePos, CurrentRayTimeLag);
-            vec4 OriginalSampleX=Sample_X;
-            vec4 RawP=mix(lastiP_cov,iP_cov,TimeInterpolant);
-            vec4 Sample_P_cov=RawP;
-            
-            if (isoutgoing) {//吸积盘位置定义在ingoing系，插值坐标需要换到ingoing系
-                TransportChart(Sample_X, 1.0, Sample_P_cov, 0.5, PhysicalSpinA, PhysicalQ2, true);
-            }
-            
+            //先在大步所在系插值，再换到ingoing系
+            vec4 Sample_X = StreamMaterialPoint(vec4(SamplePos, CurrentRayTimeLag), TimeInterpolant);
+            //换系前后r、y和柱半径都一样，先拿来剔除
             SamplePos = Sample_X.xyz;
-            float EmissionTime = iBlackHoleTime + Sample_X.w;
-
             float PosR = KerrSchildRadius(SamplePos, PhysicalSpinA, 1.0);
             float PosY = SamplePos.y;
-            
+
             float GeometricThin = Thin + max(0.0, (length(SamplePos.xz) - 3.0) * Hopper);//漏斗形状大致轮廓
-            float InterCloudEffectiveRadius = (PosR - InterRadius) / min(OuterRadius - InterRadius, 12.0);//内层整体自转云轮廓
-            float InnerCloudBound = max(GeometricThin, Thin * 1.0) * max(0.0, 1.0 - 5.0 * pow(InterCloudEffectiveRadius, 2.0));
-            float UnionBound = max(GeometricThin * 1.5, max(0.0, InnerCloudBound));//1.5为厚度扰动留余地
+            float UnionBound = max(GeometricThin * 1.5, 0.0);//1.5为厚度扰动留余地
 
             if (abs(PosY) < UnionBound && PosR < OuterRadius && PosR > InterRadius)//再剔除
             {
-                 
 
                  float NoiseLevel = max(0.0, 2.0 - 0.6 * GeometricThin);
                  float x = (PosR - InterRadius) / max(1e-6, OuterRadius - InterRadius);
                  float a_param = max(1.0, (OuterRadius - InterRadius) / 10.0);
-                 float EffectiveRadius = (-1.0 + sqrt(max(0.0, 1.0 + 4.0 * a_param * a_param * x - 4.0 * x * a_param))) / (2.0 * a_param - 2.0);
-                 if(a_param == 1.0) EffectiveRadius = x;
-                 
-                 float DenAndThiFactor = Shape(EffectiveRadius, 0.9, 1.5);//这个曲线在漏斗基础上控制形状曲线
+                 float EffectiveRadius = (2.0 * a_param * x)
+                     / (1.0 + sqrt(1.0 + 4.0 * a_param * (a_param - 1.0) * x));
+
+                 //厚度扰动只会让盘变薄，内层还有一团整体自转的云
+                 float DenAndThiFactor = Shape(EffectiveRadius, 0.9, 1.5);
+                 float InterCloudEffectiveRadius = (PosR - InterRadius) / min(OuterRadius - InterRadius, 12.0);
+                 float InnerCloudBound = max(GeometricThin, Thin * 1.0)
+                     * max(0.0, 1.0 - 5.0 * pow(InterCloudEffectiveRadius, 2.0));
                  float ThicknessCap = max(1e-6, GeometricThin * DenAndThiFactor);
                  if (abs(PosY) < max(ThicknessCap, InnerCloudBound)) {
-                     KerrGeometry geo_emit;
-                     ComputeGeometryScalars(SamplePos, PhysicalSpinA, PhysicalQ2, 1.0, 1.0, false, geo_emit);
-                     if (DiskReadsConservedState) {
-                         vec3 p0=ConservedSpatialMomentum(LastRayPos,DiskAngularStart,DiskRayStart.R,DiskRayStart.V,isoutgoing,SharedRadialPlan.Orbit);
-                         vec3 p1=ConservedSpatialMomentum(RayPos,DiskAngularEnd,DiskRayEnd.R,DiskRayEnd.V,isoutgoing,SharedRadialPlan.Orbit);
-                         RawP=vec4(mix(p0,p1,TimeInterpolant),-iE_obs);
-                         Sample_P_cov=RawP;
-                         if (isoutgoing) {
-                             vec4 tempX=OriginalSampleX;
-                             TransportChart(tempX,1.0,Sample_P_cov,CONST_M,PhysicalSpinA,PhysicalQ2,true);
-                         }
-                     }
-                     vec4 Sample_P_up = RaiseIndex(Sample_P_cov, geo_emit);
-                     vec3 local_Dir = normalize(Sample_P_up.xyz);
+                     vec4 OriginalSampleX = Sample_X;
+                     vec4 RawP = MediaEnabled
+                         ? StreamMaterialCovector(Sample_X, RayPos - LastRayPos, TimeInterpolant,
+                                           iP_cov.w, PosR, PhysicalSpinA, PhysicalQ2, isoutgoing)
+                         : mix(lastiP_cov, iP_cov, TimeInterpolant);
+                     vec4 Sample_P_cov = RawP;
+                     if (isoutgoing)
+                         TransportChart(Sample_X, 1.0, Sample_P_cov, CONST_M, PhysicalSpinA, PhysicalQ2, true);
+                     SamplePos = Sample_X.xyz;
+                     float EmissionTime = iBlackHoleTime + Sample_X.w;//盘在ingoing系下自转，时间要取光子经过这里的时候
                      float RotPosR_ForThick = PosR + 0.25 / 3.0 * EmissionTime;
                      float PosLogTheta_ForThick = Vec2ToTheta(SamplePos.zx, vec2(cos(-2.0 * log(max(1e-6, PosR))), sin(-2.0 * log(max(1e-6, PosR)))));
-                     float ThickNoise = GenerateAccretionDiskNoise(vec3(1.5 * PosLogTheta_ForThick, RotPosR_ForThick, 0.0), -0.7 + NoiseLevel, 1.3 + NoiseLevel, 80.0);//噪声层级是对数增长的
+                     float ThickNoise = 0.0;
+                     //只碰到内层云时，盘厚只影响顶视增亮
+                     //GeometricThin<=1时混合权重为0.3，>=2且Density>=1e-6时为0，这两头可以省掉厚度噪声
+                     bool needsThickness = abs(PosY) < ThicknessCap ||
+                         (GeometricThin > 1.0 && (GeometricThin < 2.0 || DenAndThiFactor < 1e-6));
+                     if (GeometricThin < 3.0 && needsThickness)
+                         ThickNoise = TwoOctaveNoise(vec3(1.5 * PosLogTheta_ForThick, RotPosR_ForThick, 0.0),
+                                                     -0.7 + NoiseLevel, 1.3 + NoiseLevel, 80.0);
                      float PerturbedThickness = max(1e-6, GeometricThin * DenAndThiFactor * (0.4 + 0.6 * clamp(GeometricThin - 0.5, 0.0, 2.5) / 2.5 + (1.0 - (0.4 + 0.6 * clamp(GeometricThin - 0.5, 0.0, 2.5) / 2.5)) * SoftSaturate(ThickNoise)));//扰动厚度让薄盘好看
                      
                      if ((abs(PosY) < PerturbedThickness) || (abs(PosY) < InnerCloudBound))//再剔除
                      {
+                         KerrGeometry geo_emit;
+                         ComputeGeometryScalars(SamplePos, PhysicalSpinA, PhysicalQ2, 1.0, 1.0, false, geo_emit);
+                         vec4 Sample_P_up = RaiseIndex(Sample_P_cov, geo_emit);
+                         vec3 local_Dir = normalize(Sample_P_up.xyz);
                          float AngularVelocity = GetKeplerianAngularVelocity(max(InterRadius, PosR), 1.0, PhysicalSpinA, PhysicalQ2);//切向始终按照圆轨道角速度
                          //为防止拧紧，这里的处理方式是沿特定螺线下落，但是这在远处退化为径向下落，所以后文在远处叠加了整体自转密度波悬臂，后续可能学se在远处换成分层自转过渡。下面的螺线使得恒定径向速度下切向始终是当地圆轨道速度
                          float u = sqrt(max(1e-6, PosR));
@@ -4754,16 +5156,9 @@ RayColor DiskColor(RayColor BaseColor, vec4 RayPos, vec4 LastRayPos,
                          float min_norm = -0.01; 
                          float u_t = inversesqrt(max(abs(min_norm), -norm_metric));
                          
-                         float P_phi = - SamplePos.x * Sample_P_cov.z + SamplePos.z * Sample_P_cov.x;
                          // 圆周流动的四速直接写在光线当前系中，频移仍用任意四速收缩。
                          vec4 emitter = u_t * vec4(AngularVelocity * vec3(OriginalSampleX.z, 0.0, -OriginalSampleX.x), 1.0);
-                         float E_emit;
-                         if (DiskReadsConservedState) {
-                             float e0=ConservedEmitterEnergy(LastRayPos,DiskAngularStart,DiskRayStart.R,DiskRayStart.V,isoutgoing,SharedRadialPlan.Orbit,emitter);
-                             float e1=ConservedEmitterEnergy(RayPos,DiskAngularEnd,DiskRayEnd.R,DiskRayEnd.V,isoutgoing,SharedRadialPlan.Orbit,emitter);
-                             E_emit=mix(e0,e1,TimeInterpolant);
-                         } else
-                         E_emit=-dot(RawP,emitter);
+                         float E_emit = -dot(RawP, emitter);
                          float FreqRatio = CameraFrequencyRatio(Receiver.Energy, E_emit, 1e-6); // 对于圆轨道可以解析计算频移
                      
                          float DiskTemperature = pow(DiskTemperatureArgument * pow(1.0 / max(1e-6, PosR), 3.0) * max(1.0 - sqrt(InterRadius / max(1e-6, PosR)), 0.000001), 0.25);//标准薄盘温度
@@ -4780,19 +5175,35 @@ RayColor DiskColor(RayColor BaseColor, vec4 RayPos, vec4 LastRayPos,
                              float Levelmut = 0.91 * log(1.0 + (0.06 / 0.91 * max(0.0, min(1000.0, PosR) - 10.0)));
                              float Conmut = 80.0 * log(1.0 + (0.1 * 0.06 * max(0.0, min(1000000.0, PosR) - 10.0)));
                              
-                             SampleColor = vec4(GenerateAccretionDiskNoise(vec3(0.1 * RotPosR, 0.1 * PosY, 0.02 * pow(OuterRadius, 0.7) * PosTheta), NoiseLevel + 2.0 - Levelmut, NoiseLevel + 4.0 - Levelmut, 80.0 - Conmut)); //基本的螺线内流云
-                             
-                             if(PosTheta + kPi < 0.1 * kPi) {//环向缝合
-                                 SampleColor *= (PosTheta + kPi) / (0.1 * kPi);
-                                 SampleColor += (1.0 - ((PosTheta + kPi) / (0.1 * kPi))) * vec4(GenerateAccretionDiskNoise(vec3(0.1 * RotPosR, 0.1 * PosY, 0.02 * pow(OuterRadius, 0.7) * (PosTheta + 2.0 * kPi)), NoiseLevel + 2.0 - Levelmut, NoiseLevel + 4.0 - Levelmut, 80.0 - Conmut));
+                             float level = NoiseLevel + 2.0 - Levelmut;
+                             float spiralEnd = NoiseLevel + 4.0 - Levelmut;
+                             float contrast = 80.0 - Conmut;
+                             float scale = 0.02 * pow(OuterRadius, 0.7);
+
+                             vec3 spiral = vec3(0.1 * RotPosR, 0.1 * PosY, scale * PosTheta);
+                             SampleColor = vec4(TwoOctaveNoise(spiral, level, spiralEnd, contrast));//基本的螺线内流云
+                             if (PosTheta + kPi < 0.1 * kPi) {//环向缝合
+                                 float seam = (PosTheta + kPi) / (0.1 * kPi);
+                                 spiral.z = scale * (PosTheta + 2.0 * kPi);
+                                 SampleColor *= seam;
+                                 SampleColor += (1.0 - seam)
+                                     * vec4(TwoOctaveNoise(spiral, level, spiralEnd, contrast));
                              }
-                             
-                             if(PosR > max(0.15379 * OuterRadius, 0.15379 * 64.0)) {//密度波悬臂，整体自转
-                                 float TimeShiftedRadiusTerm = PosR * (4.65114e-6) - 0.1 / 3.0 * EmissionTime;
-                                 float Spir = (GenerateAccretionDiskNoise(vec3(0.1 * (TimeShiftedRadiusTerm - 0.08 * OuterRadius * PosLogarithmicTheta), 0.1 * PosY, 0.02 * pow(OuterRadius, 0.7) * PosLogarithmicTheta), NoiseLevel + 2.0 - Levelmut, NoiseLevel + 3.0 - Levelmut, 80.0 - Conmut)); 
-                                 if(PosLogarithmicTheta + kPi < 0.1 * kPi) {
-                                     Spir *= (PosLogarithmicTheta + kPi) / (0.1 * kPi);
-                                     Spir += (1.0 - ((PosLogarithmicTheta + kPi) / (0.1 * kPi))) * (GenerateAccretionDiskNoise(vec3(0.1 * (TimeShiftedRadiusTerm - 0.08 * OuterRadius * (PosLogarithmicTheta + 2.0 * kPi)), 0.1 * PosY, 0.02 * pow(OuterRadius, 0.7) * (PosLogarithmicTheta + 2.0 * kPi)), NoiseLevel + 2.0 - Levelmut, NoiseLevel + 3.0 - Levelmut, 80.0 - Conmut));
+
+                             if (PosR > max(0.15379 * OuterRadius, 0.15379 * 64.0)) {//密度波悬臂，整体自转
+                                 float radius = PosR * 4.65114e-6 - 0.1 / 3.0 * EmissionTime;
+                                 float armEnd = NoiseLevel + 3.0 - Levelmut;
+                                 float theta = PosLogarithmicTheta;
+                                 vec3 arm = vec3(0.1 * (radius - 0.08 * OuterRadius * theta),
+                                                  0.1 * PosY, scale * theta);
+                                 float Spir = OneOctaveNoise(arm, level, armEnd, contrast);
+                                 if (theta + kPi < 0.1 * kPi) {
+                                     float seam = (theta + kPi) / (0.1 * kPi);
+                                     theta += 2.0 * kPi;
+                                     arm.x = 0.1 * (radius - 0.08 * OuterRadius * theta);
+                                     arm.z = scale * theta;
+                                     Spir *= seam;
+                                     Spir += (1.0 - seam) * OneOctaveNoise(arm, level, armEnd, contrast);
                                  }
                                  SampleColor *= (mix(1.0, clamp(0.7 * Spir * 1.5 - 0.5, 0.0, 3.0), 0.5 + 0.5 * max(-1.0, 1.0 - exp(-1.5 * 0.1 * (100.0 * PosR / max(OuterRadius, 64.0) - 20.0)))));
                              }
@@ -4865,7 +5276,10 @@ RayColor DiskColor(RayColor BaseColor, vec4 RayPos, vec4 LastRayPos,
                          
                          ApplyEmissionSign(SampleColor, E_emit, Receiver.Energy);
                      
-                         vec4 StepColor = SampleColor * StepSize;
+                         float SegmentSurvival = 1.0;
+                         vec4 StepColor = TailStepRatio > 1.0
+                             ? LegacyTailTransfer(SampleColor, BaseStepSize, TailStepRatio, SegmentSurvival)
+                             : SampleColor * StepSize;
                      
                          if (Receiver.Polarization != 0) {//计算偏振
                              float chi = -0.7; 
@@ -4895,14 +5309,15 @@ RayColor DiskColor(RayColor BaseColor, vec4 RayPos, vec4 LastRayPos,
                              
                              vec2 ScreenAmps = SolvePolarization(WP_emit, WP_CamX, WP_CamY);
                              
-                             float weight = (SampleColor.r + SampleColor.g + SampleColor.b) * StepSize * CurrentResult.Transmission;
+                             float weight = (StepColor.r + StepColor.g + StepColor.b) * CurrentResult.Transmission;
                              StokesQU.x += (ScreenAmps.x * ScreenAmps.x - ScreenAmps.y * ScreenAmps.y) * weight;
                              StokesQU.y += (2.0 * ScreenAmps.x * ScreenAmps.y) * weight;
                          }
                      
                          CurrentResult.Radiance += ReddenedEmission(StepColor.rgb, CurrentResult.Transmission,
                                                                     Reddening, Saturation);
-                         CurrentResult.Transmission *= 1.0 - clamp(StepColor.a, 0.0, 1.0);
+                         CurrentResult.Transmission *= TailStepRatio > 1.0
+                             ? SegmentSurvival : 1.0 - clamp(StepColor.a, 0.0, 1.0);
                      }
                  }
             }
@@ -5613,8 +6028,56 @@ RayColor DiskColortoBlue(RayColor BaseColor, float StepLength, vec4 RayPos, vec4
 }
 
 
+//把直线代入喷流的锥面方程，ρ²-R(y)²是个二次函数，极值在两端或顶点
+vec2 JetConeRange(vec3 start, vec3 end, float intercept, float slope)
+{
+    vec3 delta = end - start;
+    float radius = intercept + slope * abs(start.y);
+    float radiusDelta = slope * (abs(end.y) - abs(start.y));
+    float a = dot(delta.xz, delta.xz) - radiusDelta * radiusDelta;
+    float b = 2.0 * (dot(start.xz, delta.xz) - radius * radiusDelta);
+    float c = dot(start.xz, start.xz) - radius * radius;
+    vec2 range = vec2(min(c, a + b + c), max(c, a + b + c));
+    if (a != 0.0)
+    {
+        float t = clamp(-0.5 * b / a, 0.0, 1.0);
+        float value = (a * t + b) * t + c;
+        range = vec2(min(range.x, value), max(range.y, value));
+    }
+    return range;
+}
+
+bool JetHalfSegmentTouches(vec3 start, vec3 end, float inner)
+{
+    vec2 outerRange = JetConeRange(start, end,
+        1.3 * inner + streamCurve.PlanarExtent + 0.25 * streamCurve.AxialExtent, 0.25);//外锥放大，内锥缩小，给光线弯曲留余地
+    vec2 innerRange = JetConeRange(start, end,
+        max(0.0, 0.7 * inner - streamCurve.PlanarExtent - 0.15 * streamCurve.AxialExtent), 0.15);
+    float roundoff = 2e-6 * max(1.0, max(dot(start, start), dot(end, end)));
+    return outerRange.x <= roundoff && innerRange.y >= -roundoff;
+}
+
+bool JetSegmentTouches(vec3 start, vec3 end, float inner, float spin)
+{
+    if (!(inner > 0.0)) return false;
+    float limit = 30.0 * inner + streamCurve.PlanarExtent + streamCurve.AxialExtent;
+    vec3 scale = vec3(inversesqrt(limit * limit + spin * spin), 1.0 / limit,
+                      inversesqrt(limit * limit + spin * spin));
+    vec3 origin = scale * start, delta = scale * (end - start);
+    float t = dot(delta, delta) > 0.0 ? clamp(-dot(origin, delta) / dot(delta, delta), 0.0, 1.0) : 0.0;
+    vec3 closest = origin + t * delta;
+    if (dot(closest, closest) > 1.000002) return false;
+    if (start.y * end.y < 0.0)
+    {
+        vec3 middle = mix(start, end, start.y / (start.y - end.y));
+        return JetHalfSegmentTouches(start, middle, inner) || JetHalfSegmentTouches(middle, end, inner);
+    }
+    return JetHalfSegmentTouches(start, end, inner);
+}
+
 // 沿一段光路累计喷流辐射与吸收。
-// 输入 BaseColor、两端事件/协变动量、观者能量、喷流形状/频移/亮度参数、KN 参数和系方向，返回辐亮度和剩余透射率 并更新 RayMarchPhase。
+// 输入 BaseColor、两端事件和协变动量、观者能量、喷流形状、频移、亮度、KN 参数和系方向。
+// 返回辐亮度和剩余透射率，更新 RayMarchPhase。
 RayColor JetColor(RayColor BaseColor, vec4 RayPos, vec4 LastRayPos,
               vec4 iP_cov, vec4 lastiP_cov, float iE_obs, RayReceiver Receiver,
               float InterRadius, float OuterRadius, float JetRedShiftIntensityExponent, float JetBrightmut, float JetReddening, float JetSaturation, float AccretionRate, float JetShiftMax, 
@@ -5628,8 +6091,9 @@ RayColor JetColor(RayColor BaseColor, vec4 RayPos, vec4 LastRayPos,
     vec3 EndPos   = RayPos.xyz;
     
     if (any(isnan(StartPos)) || any(isinf(StartPos))) return BaseColor;
+    if (MediaEnabled && !JetSegmentTouches(StartPos, EndPos, InterRadius, PhysicalSpinA)) return BaseColor;
 
-    // --- 1. 计算局域度规并提取固有空间距离 ---
+    //和吸积盘一样，用大步中点的度规估算固有长度
     vec3 ChordDelta = EndPos - StartPos;
     vec3 MidPos = 0.5 * (StartPos + EndPos);
     KerrGeometry geo_mid;
@@ -5641,7 +6105,7 @@ RayColor JetColor(RayColor BaseColor, vec4 RayPos, vec4 LastRayPos,
     float StartTimeLag = LastRayPos.w;
     float EndTimeLag   = RayPos.w;
 
-    float TotalDist = proper_dist; // 彻底替换旧的 StepLength
+    float TotalDist = proper_dist;
     float TraveledDist = 0.0;
     
     float R_Start = length(StartPos.xz);
@@ -5649,7 +6113,7 @@ RayColor JetColor(RayColor BaseColor, vec4 RayPos, vec4 LastRayPos,
     float MaxR_XZ = max(R_Start, R_End);
     float MaxY    = max(abs(StartPos.y), abs(RayPos.y));
     
-    if (MaxR_XZ > OuterRadius * 1.5 && MaxY < OuterRadius) return BaseColor;
+    if (!MediaEnabled && MaxR_XZ > OuterRadius * 1.5 && MaxY < OuterRadius) return BaseColor;
 
     int SafetyLoopCount = 0;
     const int MaxLoops = 114514; 
@@ -5659,20 +6123,9 @@ RayColor JetColor(RayColor BaseColor, vec4 RayPos, vec4 LastRayPos,
         if (CurrentResult.Transmission <= 0.0) break;
         SafetyLoopCount++;
 
-        // 利用插值比例计算当前检查点位置
         vec3 CurrentPos = mix(StartPos, EndPos, clamp(TraveledDist / max(1e-9, TotalDist), 0.0, 1.0));
-        float DistanceToBlackHole = length(CurrentPos); 
-        
-        float SmallStepBoundary = max(OuterRadius, 12.0);
-        float StepSize = 1.0; 
-        
-        StepSize *= 0.15 + 0.25 * min(max(0.0, 0.5 * (0.5 * DistanceToBlackHole / max(10.0 , SmallStepBoundary) - 1.0)), 1.0);
-        if ((DistanceToBlackHole) >= 2.0 * SmallStepBoundary) StepSize *= DistanceToBlackHole;
-        else if ((DistanceToBlackHole) >= 1.0 * SmallStepBoundary) StepSize *= ((1.0 + 0.25 * max(DistanceToBlackHole - 12.0, 0.0)) * (2.0 * SmallStepBoundary - DistanceToBlackHole) + DistanceToBlackHole * (DistanceToBlackHole - SmallStepBoundary)) / SmallStepBoundary;
-        else StepSize *= min(1.0 + 0.25 * max(DistanceToBlackHole - 12.0, 0.0), DistanceToBlackHole);
-        
-        StepSize = max(0.01, StepSize); 
-
+        float StepSize = MediaCellLength(CurrentPos, OuterRadius)
+                       * LegacyTailStepRatio(CurrentResult.Transmission);
         float DistToNextSample = RayMarchPhase * StepSize;
         float NextTarget = min(TotalDist, TraveledDist + DistToNextSample);
 
@@ -5693,29 +6146,16 @@ RayColor JetColor(RayColor BaseColor, vec4 RayPos, vec4 LastRayPos,
 
         if (shouldSample)
         {
-            // --- 2. 在原始坐标系下进行物理量插值 ---
+            //先插值后换系
             float TimeInterpolant = min(1.0, TraveledDist / max(1e-9, TotalDist));
             vec3 OrigSamplePos = mix(StartPos, EndPos, TimeInterpolant);
             float CurrentRayTimeLag = mix(StartTimeLag, EndTimeLag, TimeInterpolant);
             
-            vec4 Sample_X = vec4(OrigSamplePos, CurrentRayTimeLag);
-            vec4 Sample_P_cov = mix(lastiP_cov, iP_cov, TimeInterpolant);
-
-            // --- 3. 统一转换到 Ingoing 坐标系 ---
-            if (isoutgoing) {
-                TransportChart(Sample_X, 1.0, Sample_P_cov, 0.5, PhysicalSpinA, PhysicalQ2, true);
-            }
-            
-            vec3 SamplePos = Sample_X.xyz;
-            float EmissionTime = iBlackHoleTime + Sample_X.w;
-
-            float PosR = KerrSchildRadius(SamplePos, PhysicalSpinA, 1.0);
-            float PosY = SamplePos.y;
-            float RhoSq = dot(SamplePos.xz, SamplePos.xz);
+            vec4 Sample_X = StreamMaterialPoint(vec4(OrigSamplePos, CurrentRayTimeLag), TimeInterpolant);
+            float PosY = Sample_X.y;
+            float RhoSq = dot(Sample_X.xz, Sample_X.xz);
             float Rho = sqrt(RhoSq);
-            
             vec4 AccumColor = vec4(0.0);
-            bool InJet = false;
 
             //// 内部喷流核心
             //if (RhoSq < 2.0 * InterRadius * InterRadius + 0.03 * 0.03 * PosY * PosY && PosR < sqrt(2.0) * OuterRadius)
@@ -5736,9 +6176,19 @@ RayColor JetColor(RayColor BaseColor, vec4 RayPos, vec4 LastRayPos,
             //
             // 外围扭转喷流壳
             float Wid = abs(PosY);
-            if (Rho < 1.3 * InterRadius + 0.25 * Wid && Rho > 0.7 * InterRadius + 0.15 * Wid && PosR < 30.0 * InterRadius)
+            if (Rho < 1.3 * InterRadius + 0.25 * Wid && Rho > 0.7 * InterRadius + 0.15 * Wid)
             {
-                InJet = true;
+                float PosR = KerrSchildRadius(Sample_X.xyz, PhysicalSpinA, 1.0);
+                if (!(PosR < 30.0 * InterRadius)) continue;
+                vec4 Sample_P_cov = MediaEnabled
+                    ? StreamMaterialCovector(Sample_X, RayPos - LastRayPos, TimeInterpolant,
+                                      iP_cov.w, PosR, PhysicalSpinA, PhysicalQ2, isoutgoing)
+                    : mix(lastiP_cov, iP_cov, TimeInterpolant);
+
+                if (isoutgoing)
+                    TransportChart(Sample_X, 1.0, Sample_P_cov, CONST_M, PhysicalSpinA, PhysicalQ2, true);
+                vec3 SamplePos = Sample_X.xyz;
+                float EmissionTime = iBlackHoleTime + Sample_X.w;
                 float InnerTheta = 2.0 * GetKeplerianAngularVelocity(InterRadius, 1.0, PhysicalSpinA, PhysicalQ2) * (EmissionTime - 1.0 / 0.8 * abs(PosY));
                 float ShapeVal = 1.0 / max(1e-9, (InterRadius + 0.2 * Wid));
                 
@@ -5751,10 +6201,7 @@ RayColor JetColor(RayColor BaseColor, vec4 RayPos, vec4 LastRayPos,
                 Col *= 0.5;
                 
                 AccumColor += Col * StepSize; 
-            }
 
-            if (InJet)
-            {
                 // --- 4. 使用转换到 Ingoing 系后的物理计算 ---
                 KerrGeometry geo_sample;
                 // 注意：isoutgoing 必须填 false，因为我们已经在上文将其统一转换为了 Ingoing 坐标
@@ -5780,6 +6227,7 @@ RayColor JetColor(RayColor BaseColor, vec4 RayPos, vec4 LastRayPos,
                     if (A < 0.0) {
                         U_spatial *= 0.5; 
                     } else {
+                        ComputeRadialGradient(SamplePos, geo_sample);
                         U_spatial = -1.5 * geo_sample.grad_r; 
                     }
                     l_dot_u_sp = dot(geo_sample.l_down.xyz, U_spatial);
@@ -8227,6 +8675,454 @@ TraceResult FinishRay(RayColor Result, RayReceiver Receiver, vec2 StokesQU, bool
 
 
 
+struct MediaState
+{
+    RayReceiver Receiver;
+    float DiskPhase;
+    float JetPhase;
+    float DiskArgument;
+    float PeakTemperature;
+    float ShellAngle;
+    bool Disk;
+    bool Jet;
+    vec2 PolarizationX;
+    vec2 PolarizationY;
+    vec2 Stokes;
+};
+MediaState media;
+
+vec2 MediaBounds()
+{
+    vec2 bounds = media.Disk ? vec2(iInterRadiusRs, iOuterRadiusRs) : vec2(0.0);
+    if (media.Jet)
+    {
+        float a = 0.5 * iSpin;
+        float rho = 0.7 * iInterRadiusRs;
+        float inner = sqrt(max(0.0, rho * rho - a * a));//喷流内壁的柱半径至少是0.7倍盘内径，又有ρ²<=r²+a²
+        float outer = 30.0 * max(iInterRadiusRs, 0.0);
+        bounds = vec2(media.Disk ? min(bounds.x, inner) : inner, max(bounds.y, outer));
+    }
+    //光子环增亮还要算光线在盘内缘以内绕过的角度
+    if (media.Disk && (iPhotonRingBoost > 0.0 || iPhotonRingColorTempBoost > 0.0))
+        bounds.x = 0.0;
+    bounds.x = max(0.0, bounds.x);
+    return bounds;
+}
+
+void BeginMedia()
+{
+    media.Disk = IsAccretionDiskVisible(iInterRadiusRs, iOuterRadiusRs, iThinRs, iHopper,
+                                        iBrightmut, iDarkmut);
+    media.Jet = IsJetVisible(iAccretionRate, iJetBrightmut);
+    //有网格、图片盘或致密星表面时，要逐段判断谁挡住谁
+    MediaEnabled = iGrid == 0 && iUseImageDisk == 0 && iDensestarsurfaceR == 0.0
+                && iBlackHoleMassSol > 0.0 && (media.Disk || media.Jet);
+    MediaRange = MediaBounds();
+    streamCurve.AxialExtent = 0.0;
+    streamCurve.PlanarExtent = 0.0;
+}
+
+void ShadeMedia(inout RayColor color, vec4 x0, vec4 p0, vec4 x1, vec4 p1,
+                float r0, float r1, bool outgoing, int crossings)
+{
+    if (max(r0, r1) <= 0.0 || !MediaUniverse(crossings) || color.Transmission <= 0.0)
+        return;
+    float a = iSpin * CONST_M;
+    float q2 = iQ2 * CONST_M * CONST_M;
+    if (media.Disk)
+    {
+        if ((iPhotonRingBoost > 0.0 || iPhotonRingColorTempBoost > 0.0)
+            && r1 < 1.6 + pow(abs(iSpin), 0.666666) && min(r0, r1) > 0.0)
+        {
+            //和吸积盘一样，在ingoing系下算转过的角度
+            vec4 start = x0, end = x1;
+            if (outgoing)
+            {
+                vec4 startP = p0, endP = p1;
+                TransportChart(start, 1.0, startP, CONST_M, a, q2, true);
+                TransportChart(end, 1.0, endP, CONST_M, a, q2, true);
+            }
+            vec3 chord = end.xyz - start.xyz;
+            float distance = length(chord);
+            float scale = distance * length(end.xz);
+            float rotation = scale > 0.0 ? dot(-chord.xz, vec2(end.z, -end.x)) / scale : 0.0;
+            float rot = clamp(1.0 + iBoostRot * rotation * clamp(iSpin, -1.0, 1.0), 0.0, 2.0);
+            float slope = distance > 0.0 ? (r1 - r0) / distance : 0.0;
+            media.ShellAngle += distance / (0.5 * (r0 + r1)) / (1.0 + 1000.0 * slope * slope)
+                * rot * clamp(11.0 - 10.0 * (iSpin * iSpin + iQ2), 0.0, 1.0);
+        }
+        color = DiskColor(color, x1, x0, p1, p0, -p0.w, media.Receiver,
+            iInterRadiusRs, iOuterRadiusRs, iThinRs, iHopper, iBrightmut, iDarkmut,
+            iReddening, iSaturation, media.DiskArgument, iBlackbodyIntensityExponent,
+            iRedShiftColorExponent, iRedShiftIntensityExponent, media.PeakTemperature, 1.0,
+            a, q2, outgoing, media.ShellAngle, media.DiskPhase,
+            media.PolarizationX, media.PolarizationY, media.Stokes);
+    }
+    if (media.Jet)
+    {
+        color = JetColor(color, x1, x0, p1, p0, -p0.w, media.Receiver,
+            iInterRadiusRs, iOuterRadiusRs, iJetRedShiftIntensityExponent, iJetBrightmut,
+            iReddening, iJetSaturation, iAccretionRate, iJetShiftMax, a, q2, outgoing, media.JetPhase);
+    }
+}
+
+//令y/r=b*sinχ，下面用χ/π算，恰好为整数时光线过赤道
+struct MediaEnvelope
+{
+    float Height;
+    float Start;
+    float MinRate;
+    float MaxRate;
+};
+MediaEnvelope mediaEnvelope;
+
+void StreamAngularInit()
+{
+    mediaEnvelope.Height = 0.0;
+    float y = Observation.Angular.N.y;
+    float w = Observation.Angular.W.y;
+    float a2e2 = Observation.Angular.AE2;
+    float d = Observation.Angular.Norm - a2e2;
+    float carter = w * w + y * y * (d + a2e2 * y * y);
+    if (d <= 0.0 || carter <= 0.0)
+        return;
+
+    float omega2 = 0.5 * (d + sqrt(d * d + 4.0 * a2e2 * carter));
+    float b2 = carter / omega2;
+    mediaEnvelope.Height = sqrt(b2);
+    mediaEnvelope.Start = atan(y * sqrt(omega2 + a2e2 * y * y), w) / kPi;
+    mediaEnvelope.MinRate = sqrt(omega2) / kPi;
+    mediaEnvelope.MaxRate = sqrt(omega2 + a2e2 * b2) / kPi;
+}
+
+struct RayCoordinates
+{
+    vec4 Position;
+    vec4 Covector;
+    vec4 Tangent;
+};
+
+struct StreamKnot
+{
+    vec4 Point; //r，γ，绕y轴转过的角度，坐标时的径向部分
+    float V; //ds/dγ
+    float F; //l^μ p_μ
+};
+
+// 由径向积分的记录点 point、KS 系 chart 和径向分支 inward 求 ds/dγ 和 l^μ p_μ。
+StreamKnot StreamKnotAt(vec4 point, float chart, bool inward)
+{
+    NearRayOrbit o = SharedRadialPlan.Orbit;
+    float r = point.x;
+    float rr = r * r + o.a * o.a;
+    float mass = (r - o.Q2) * (abs(r) <= 100.0 ? 1.0 : TransportFade(r).x);
+    float p = fma(o.E, r * r, o.a * fma(o.a, o.E, -o.L));
+    float delta = rr - mass;
+    float potential = fma(-delta, o.K, p * p);
+    if (!StreamBounded && o.HasRoot && abs(r) <= 100.0)
+    {
+        float x = o.Side * (r - o.Root);
+        p = fma(o.E * (r - o.Root), r + o.Root, o.RootP);
+        potential = x * (o.Side * o.RootDerivative + x * (6.0 * o.E * o.E * o.Root * o.Root + o.B +
+                         x * (4.0 * o.Side * o.E * o.E * o.Root + o.E * o.E * x)));
+    }
+    if (StreamBounded && (r == SharedRadialPlan.Bounds.x || r == SharedRadialPlan.Bounds.y))
+        potential = 0.0;
+    // 反向追光时γ在减小，往里走时ds/dγ为正。
+    float v = (inward ? 1.0 : -1.0) * sqrt(max(0.0, potential));
+    float f = abs(p - chart * v) > abs(p + chart * v) ? o.K / (p - chart * v) : (p + chart * v) / delta;
+    return StreamKnot(point, v, f);
+}
+
+// 由径向和球面积分恢复 KS 系下的事件、协变动量和切向。
+// 输入 knot 和 chart，返回 RayCoordinates，另由 polar 输出极向积分。
+RayCoordinates StreamCoordinates(StreamKnot knot, float chart, out float polar)
+{
+    NearRayOrbit o = SharedRadialPlan.Orbit;
+    float r = knot.Point.x;
+    float rr = r * r + o.a * o.a;
+    float rho = sqrt(rr);
+    vec3 n, w;
+    SharedAngularSample(Observation.Angular, knot.Point.y, n, w, polar);
+    float cs = cos(knot.Point.z), sn = sin(knot.Point.z);//N和W还要绕y轴转过径向积分算出来的角度
+    n = normalize(vec3(cs * n.x + sn * n.z, n.y, -sn * n.x + cs * n.z));
+    w = vec3(cs * w.x + sn * w.z, w.y, -sn * w.x + cs * w.z);
+    w -= dot(n, w) * n;
+
+    float sigma = r * r + o.a * o.a * n.y * n.y;
+    float p = fma(o.E, r * r, o.a * fma(o.a, o.E, -o.L));
+    float pr = chart * (rr * knot.F - p);
+    float radial = (r * pr - o.a * o.a * n.y * w.y) / sigma;
+    vec4 P = vec4((w.x + radial * n.x) / rho, (r * w.y + pr * n.y) / sigma, (w.z + radial * n.z) / rho, -o.E);
+    vec4 X = vec4(vec3(rho, r, rho) * n, knot.Point.w + o.a * o.a * o.E * polar);
+    vec3 l = vec3((chart * r * n.x - o.a * n.z) / rho, chart * n.y, (chart * r * n.z + o.a * n.x) / rho);
+    vec2 fade = TransportFade(r);
+    float mass = (r - o.Q2) * fade.x;
+    vec4 K = vec4(P.xyz, o.E) - (mass * knot.F / sigma) * vec4(l, -1.0);
+
+    // 位置插值用坐标切线，径向速度从ds/dλ换回dr/dλ。
+    vec3 radialAxis = vec3(r * n.x / rho, n.y, r * n.z / rho);
+    K.xyz -= (fade.y / (2.0 + fade.y) * knot.V / sigma) * radialAxis;
+    return RayCoordinates(X, P, K);
+}
+
+vec4 StreamHermite(vec4 a, vec4 b, vec4 da, vec4 db, float u)
+{
+    vec4 chord = b - a;
+    return mix(a, b, u) + u * (1.0 - u) * mix(da - chord, chord - db, u);
+}
+
+// 取s=r+(w-1)/2，100Rs以内s=r。插值前先从坐标时中消掉随s线性变化的部分。
+float StreamRadialLength(float r)
+{
+    return r + 0.5 * (TransportFade(r).x - 1.0);
+}
+
+// 径向插值的一阶导数。输入节点、KS系和是否用1/r。
+// 返回(r或1/r，γ，方位角，径向坐标时+chart*s)对γ的导数。
+vec4 StreamSlope(StreamKnot knot, float chart, bool inverseR)
+{
+    NearRayOrbit o = SharedRadialPlan.Orbit;
+    float r = knot.Point.x;
+    float rr = r * r + o.a * o.a;
+    vec2 fade = TransportFade(r);
+    float mass = (r - o.Q2) * fade.x;
+    float dr = knot.V / (1.0 + 0.5 * fade.y);
+    float dphi = o.a * (mass * knot.F - o.a * o.L) / rr;
+    float dt = rr * knot.F + o.a * o.L - o.a * o.a * o.E;
+    return vec4(inverseR ? -dr / (r * r) : dr, 1.0, dphi, dt);
+}
+
+// 同一组量对γ的二阶导数。令G=ds/dr，v=ds/dγ，F=(P+chart*v)/Δ。
+// v²=R，故G·dv/dγ=2ErP-KΔ′/2。代入F得G·dF/dγ=chart*F*(2Er-Δ′F/2)。
+// 下面的vSlope和fSlope都含这个G，最后再除。
+vec4 StreamSecond(StreamKnot knot, float chart, bool inverseR)
+{
+    NearRayOrbit o = SharedRadialPlan.Orbit;
+    float r = knot.Point.x;
+    float rr = r * r + o.a * o.a;
+    vec2 fade = abs(r) <= 100.0 ? vec2(1.0, 0.0) : TransportFade(r);
+    float mass = (r - o.Q2) * fade.x;
+    float massSlope = fade.x + (r - o.Q2) * fade.y;
+
+    float deltaHalfSlope = r - 0.5 * massSlope;
+    float p = fma(o.E, rr, -o.a * o.L);
+    float vSlope = fma(2.0 * o.E * r, p, -deltaHalfSlope * o.K);
+    float fSlope = chart * knot.F * fma(-deltaHalfSlope, knot.F, 2.0 * o.E * r);
+    float dphi = o.a * (mass * knot.F - o.a * o.L) / rr;
+    float d2phi = (o.a * (massSlope * knot.V * knot.F + mass * fSlope) - 2.0 * r * knot.V * dphi) / rr;
+    float d2time = 2.0 * r * knot.V * knot.F + rr * fSlope;
+    float g = 1.0 + 0.5 * fade.y;
+    float dg = 0.5 * RadialFadeSecond(abs(r), TransportBoundary());
+    float dr = knot.V / g;
+    float d2r = (vSlope - dg * knot.V * dr) / (g * g);
+    if (inverseR)
+        d2r = (2.0 * dr * dr / r - d2r) / (r * r);
+    return vec4(d2r, 0.0, d2phi / g, d2time / g);
+}
+
+// 输入两端节点a、b，KS系chart，径向分支inward和步内比例u，返回插值处的节点。
+StreamKnot StreamInsidePanel(StreamKnot a, StreamKnot b, float chart, bool inward, float u)
+{
+    bool inverseR = min(a.Point.x, b.Point.x) > 0.0;//远处r随γ变得太快，改插1/r
+    vec4 p = a.Point, q = b.Point;
+    p.w += chart * StreamRadialLength(p.x);
+    q.w += chart * StreamRadialLength(q.x);
+    if (inverseR)
+    {
+        p.x = 1.0 / p.x;
+        q.x = 1.0 / q.x;
+    }
+    float h = q.y - p.y;
+    vec4 d0 = h * StreamSlope(a, chart, inverseR);
+    vec4 d1 = h * StreamSlope(b, chart, inverseR);
+    vec4 a0 = 0.5 * h * h * StreamSecond(a, chart, inverseR);
+    vec4 a1 = 0.5 * h * h * StreamSecond(b, chart, inverseR);
+
+    //用两端的二阶导数把三次Hermite插值补到五次
+    vec4 correction = 3.0 * (q - p) - d0 - d1;
+    float weight = u * (1.0 - u);
+    vec4 point = StreamHermite(p, q, d0, d1, u) + weight * weight * mix(a0 + d0 - correction,
+                                                                       a1 - d1 + correction, u);
+    if (inverseR)
+        point.x = 1.0 / point.x;
+    point.w -= chart * StreamRadialLength(point.x);
+    return StreamKnotAt(point, chart, inward);
+}
+
+//算两点间的仿射参数差。u=1/r满足u″=-κu，另取同一个方程的解G，G(0)=0，G′(0)=1
+//这样(G/u)′=u0/u²，两边从0积到h就有∫r²dγ=r0*r1*G(h)
+float AngularAffine(StreamKnot start, StreamKnot end, float polarDifference)
+{
+    NearRayOrbit o = SharedRadialPlan.Orbit;
+    float h = end.Point.y - start.Point.y;
+    vec2 u = 1.0 / vec2(start.Point.x, end.Point.x);
+    vec2 kappa = -o.B - u * (1.5 * o.K + 2.0 * o.C * u);
+    vec2 dk = (1.5 * o.K + 4.0 * o.C * u) * u * u * vec2(start.V, end.V);
+    float x = h * h * (0.5 * (kappa.x + kappa.y) + 0.1 * h * (dk.x - dk.y));//κ按6t(1-t)加权平均再乘h²，t从0到1
+    float g = h * (1.0 - x * (1.0 / 6.0 - x * (1.0 / 120.0 - x / 5040.0)));//G(h)近似为h*sinc(√x)
+    return -start.Point.x * end.Point.x * g - o.a * o.a * polarDifference;
+}
+
+void StreamDraw(inout RayColor color, RayCoordinates a, RayCoordinates b, StreamKnot start, StreamKnot end,
+                float polarDifference, bool outgoing, int crossings)
+{
+    vec4 delta = b.Position - a.Position;
+    float r0 = start.Point.x;
+    float r1 = end.Point.x;
+    float ratio = 1.0;
+    float affine;
+
+    if (min(r0, r1) > 1.0 && max(r0, r1) <= 100.0 && SharedRadialPlan.Orbit.E != 0.0)
+    {
+        affine = AngularAffine(start, end, polarDifference);
+        ratio = r1 / r0;
+    }
+    else
+    {
+        //用弦长和两端的切向估算仿射参数差
+        vec3 change = b.Tangent.xyz - a.Tangent.xyz;
+        float distance2 = dot(delta.xyz, delta.xyz);
+        float average2 = 0.5 * (dot(a.Tangent.xyz, a.Tangent.xyz) + dot(b.Tangent.xyz, b.Tangent.xyz));
+        affine = sqrt(distance2 / (average2 - dot(change, change) / 12.0));
+    }
+
+    vec4 left = -affine * a.Tangent - delta;
+    vec4 right = delta + affine * b.Tangent;
+    if (affine == 0.0)
+        return;
+    streamCurve.InverseStep = -1.0 / affine;
+    streamCurve.Left = left;
+    streamCurve.Right = right * (ratio * ratio);
+    streamCurve.RelativeRadius = ratio - 1.0;
+
+    //估算光线最多能弯出去多远。令k=u*(1-u)，R=mix(r0,r1,u)，则k*mix(r0²,r1²,u)/R²=k+(k*Δr/R)²
+    float s = sqrt(ratio);
+    float extra = (s - 1.0) / (s + 1.0);//|k*Δr/R|在u=1/(1+s)时最大
+    vec3 extent = (0.25 + extra * extra) * max(abs(left.xyz), abs(right.xyz));
+    streamCurve.AxialExtent = extent.y;
+    streamCurve.PlanarExtent = length(extent.xz);
+    ShadeMedia(color, a.Position, a.Covector, b.Position, b.Covector, r0, r1, outgoing, crossings);
+}
+
+//给定|y/r|，漏斗盘的半高除以r是1/r的凸函数，所以看两端就行
+bool AngularDiskAt(float r, float n, float spin)
+{
+    float excess = r * n - iThinRs;
+    if (iHopper <= 0.0)
+        return excess <= -3.0 * iHopper;
+    float threshold = excess + 3.0 * iHopper;
+    return excess <= 0.0 ||
+           threshold * threshold <= iHopper * iHopper * (r * r + spin * spin) * (1.0 - n * n);
+}
+
+bool AngularSupport(vec4 start, vec4 end)
+{
+    float lo = min(start.x, end.x);
+    float hi = max(start.x, end.x);
+    if (lo <= 0.0 || mediaEnvelope.Height == 0.0)
+        return true;
+    if (media.Disk && (iPhotonRingBoost > 0.0 || iPhotonRingColorTempBoost > 0.0)
+        && lo < 1.6 + pow(abs(iSpin), 2.0 / 3.0))
+        return true;
+
+    //反向追光时γ为负，转得越快χ越小
+    float upper = start.y * mediaEnvelope.MinRate;
+    float lower = end.y * mediaEnvelope.MaxRate;
+    float mid = mediaEnvelope.Start + 0.5 * (lower + upper);
+    float halfSpan = 0.5 * (upper - lower);
+    float distance = abs(mid - round(mid));//和最近一次过赤道相差的相位，以π为单位
+    float spin = SharedRadialPlan.Orbit.a;
+    float margin = 1.0 / 64.0;
+    float minimum = mediaEnvelope.Height * sin(kPi * max(0.0, distance - halfSpan));
+    if (media.Jet && lo <= (30.0 * max(iInterRadiusRs, 0.0)) + margin)
+    {
+        float maximum = mediaEnvelope.Height * sin(kPi * min(0.5, distance + halfSpan));
+        //喷流在内外两个锥面之间，柱半径ρ²=(r²+a²)*(1-Ny²)
+        float radialLower = lo * sqrt(max(0.0, 1.0 - maximum * maximum));
+        float radialUpper = sqrt(max(0.0, (hi * hi + spin * spin) * (1.0 - minimum * minimum)));
+        if (radialLower <= 1.3 * iInterRadiusRs + 0.25 * lo * maximum + 1.25 * margin &&
+            radialUpper >= 0.7 * iInterRadiusRs + 0.15 * lo * minimum - 1.15 * margin)
+            return true;
+    }
+    if (!media.Disk)
+        return false;
+    lo = max(lo, iInterRadiusRs);
+    hi = min(hi, iOuterRadiusRs);
+    if (lo > hi)
+        return false;
+
+    float n = max(0.0, minimum - margin / lo);
+    return AngularDiskAt(lo, n, spin) || AngularDiskAt(hi, n, spin);
+}
+
+void ReadMedia(inout RayColor color)
+{
+    if (StreamPieceIndex == 0)
+        return;
+
+    StreamAngularInit();
+    float speed = sqrt(max(0.0, Observation.Angular.Norm + Observation.Angular.AE2));
+    int first = 0;
+    for (int piece = 0; piece < StreamPieceIndex && color.Transmission > 0.0; ++piece)
+    {
+        uint tag = StreamPieces[piece];
+        int last = int(tag & 255u);
+        int crossings = int(tag >> 10);
+        bool outgoing = (tag & 256u) != 0u;
+        bool inward = (tag & 512u) != 0u;
+        float chart = outgoing ? -1.0 : 1.0;
+        bool live = false;
+        StreamKnot start;
+        RayCoordinates a;
+        float polarStart;
+        vec4 begin = StreamPoints[first];
+        for (int i = first + 1; i < last && color.Transmission > 0.0; ++i)
+        {
+            vec4 finish = StreamPoints[i];
+            if (!AngularSupport(begin, finish))
+            {
+                begin = finish;
+                live = false;
+                continue;
+            }
+            if (!live)
+                start = StreamKnotAt(begin, chart, inward);
+            StreamKnot end = StreamKnotAt(finish, chart, inward);
+            float angle = abs(finish.y - begin.y) * speed + abs(finish.z - begin.z);
+            float ratio = min(begin.x, finish.x) > 1.0 ? finish.x / begin.x : 1.0;
+            //弯得厉害或两头的r差得多，就在中间多插几个点
+            float effort = max(angle * 2.65, 0.75 * abs(log2(ratio)));
+            int blocks = max(1, int(ceil(effort)));
+
+            StreamKnot previous = start;//两段挨着时，上一段的终点就是这一段的第0个点
+            for (int j = live ? 1 : 0; j <= blocks && color.Transmission > 0.0; ++j)
+            {
+                StreamKnot knot = end;
+                if (j == 0)
+                    knot = start;
+                else if (j < blocks)
+                {
+                    float s = float(j) * sqrt(ratio);
+                    float u = s / (float(blocks - j) + s);
+                    knot = StreamInsidePanel(start, end, chart, inward, u);
+                }
+                float polar;
+                RayCoordinates b = StreamCoordinates(knot, chart, polar);
+                if (j != 0)
+                    StreamDraw(color, a, b, previous, knot, polar - polarStart, outgoing, crossings);
+                a = b;
+                previous = knot;
+                polarStart = polar;
+            }
+            live = true;
+            start = end;
+            begin = finish;
+        }
+        first = last;
+    }
+}
+
 // 从像素反向追光并沿途累计辐射。
 // 输入 FragUv、Resolution，场景与相机取自 uniform；
 // 返回逸出方向、频移、区域状态、累计 RGBA、剩余透射率、观者类型和空间侧。
@@ -8282,8 +9178,8 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
     float InnerHorizonR = HorizonRadii.y;
     bool  bIsNakedSingularity = HorizonDiscrim < 0.0;
 
-    // 包围球
-    float RaymarchingBoundary = max(max(iOuterRadiusRs + 1.0, 501.0),iSpin*2.0);
+    // BL半径等值面是扁球面，取赤道半径作包围球半径。
+    float RaymarchingBoundary = length(vec2(TransportBoundary(), PhysicalSpinA));
     float BackgroundShiftMax = 2.0;
     float ShiftMax = 1.0; //吸积盘亮度最大值
     float CurrentUniverseSign = iUniverseSign;
@@ -8324,12 +9220,10 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
     }
 
     float DistanceToBlackHole = length(RayPosLocal);
-    float GravityFade = TransportFade(KerrSchildRadius(RayPosLocal, PhysicalSpinA, CurrentUniverseSign)).x;
 
     // 先在相机事件处判定 U 的因果类型，再选取针孔或双曲视场。
     KerrGeometry CameraGeo;
-    ComputeGeometryScalars(RayPosLocal, PhysicalSpinA, PhysicalQ2, GravityFade,
-                           CurrentUniverseSign, isoutgoing, CameraGeo);
+    ComputeRayGeometry(RayPosLocal, PhysicalSpinA, PhysicalQ2, CurrentUniverseSign, isoutgoing, CameraGeo);
 
     // 在相机处构造标架。沿途计算频移和偏振只需传递接收端的量。
     mat4 CameraFrame_up;
@@ -8369,16 +9263,14 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
     bool FarCamera = DistanceToBlackHole > RaymarchingBoundary;
     if (FarCamera) {
         P_cov = GetInitialMomentum(ViewDirLocal, CameraToLocal, Lens, CameraGeo, CameraFrame_up,
-                                   RayPosLocal, PhysicalSpinA, PhysicalQ2,
-                                   GravityFade, CurrentUniverseSign, isoutgoing, Receiver, Seed);
+                                   Receiver, Seed);
         vec4 Tangent = RaiseIndex(P_cov, CameraGeo);
         float Speed = length(Tangent.xyz);
         RayDir = -Tangent.xyz / Speed;
 
-        float Radius = RaymarchingBoundary - 1.0;
         float b = dot(RayPosLocal, RayDir);
         vec3 Closest = RayPosLocal - b * RayDir;
-        float Delta = Radius * Radius - dot(Closest, Closest);
+        float Delta = RaymarchingBoundary * RaymarchingBoundary - dot(Closest, Closest);
         if (Delta < 0.0 || b >= 0.0) {
             bShouldContinueMarchRay = false;
             bWaitCalBack = true;
@@ -8386,7 +9278,6 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
             float HalfChord = sqrt(Delta);
             RayPosLocal = Closest - HalfChord * RayDir;
             X = vec4(RayPosLocal, (b + HalfChord) * Tangent.w / Speed);
-            GravityFade = TransportFade(KerrSchildRadius(RayPosLocal, PhysicalSpinA, CurrentUniverseSign)).x;
         }
     }
 
@@ -8542,8 +9433,7 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
     
     if (!FarCamera) {
         P_cov = GetInitialMomentum(ViewDirLocal, CameraToLocal, Lens, CameraGeo, CameraFrame_up,
-                                   RayPosLocal, PhysicalSpinA, PhysicalQ2,
-                                   GravityFade, CurrentUniverseSign, isoutgoing, Receiver, Seed);
+                                   Receiver, Seed);
     }
 
     // -------------------------------------------------------------------------
@@ -8573,12 +9463,6 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
         }
 
         if (HasCausalCamera()) {
-            // 机身按严格 KN 传入，先映到与光子相同的淡出度规。
-            float PhysicalF = (CameraGeo.r - PhysicalQ2) * CameraGeo.inv_sigma;
-            for (int j = 0; j < 3; ++j) {
-                Body[j] += 0.5 * (PhysicalF - CameraGeo.f) * dot(CameraGeo.l_down, Body[j]) * CameraGeo.l_up;
-            }
-
             // iCameraView 乘的是 (1,-x,-y,z)。时间定向反转时，D 也要随之反转。
             Screen = mat3(iCameraView[1].yzw, iCameraView[2].yzw, -iCameraView[3].yzw);
             TimeSign = iCameraView[0].x;
@@ -8621,6 +9505,15 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
         res.AccumColor.a = 1.0;
         return res;
     }
+    if (isoutgoing && iObserverMode == -1)
+    {
+        // 以正r外边界为零点。时间平移，方位角连同动量一起旋转。
+        ChartShift origin = CameraChartOrigin(PhysicalSpinA, PhysicalQ2);
+        X.w += origin.Time;
+        X.xyz = RotateChartDirection(X.xyz, origin.Phase);
+        P_cov.xyz = RotateChartDirection(P_cov.xyz, origin.Phase);
+        if (Seed.Ready) Seed.W = RotateChartDirection(Seed.W, origin.Phase);
+    }
     float E_conserved = -P_cov.w;
 
     // -------------------------------------------------------------------------
@@ -8646,12 +9539,13 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
     // 阴影剔除逻辑
     // -------------------------------------------------------------------------
 
-    if (!bIsNakedSingularity && CurrentUniverseSign > 0.0 && bShouldContinueMarchRay
+    BeginMedia();
+    if (!MediaEnabled && !bIsNakedSingularity && CurrentUniverseSign > 0.0 && bShouldContinueMarchRay
         && iGrid == 0 && iWhitehole == 0 && iEnableShadowCulling == 1
         && IsCapturedByHorizon(X, P_cov, E_conserved, PhysicalSpinA, PhysicalQ2,
                                EventHorizonR, isoutgoing, Seed)) {
-        bool HasDisk = IsAccretionDiskVisible(iInterRadiusRs, iOuterRadiusRs, iThinRs, iHopper, iBrightmut, iDarkmut);
-        bool HasJet = IsJetVisible(iAccretionRate, iJetBrightmut);
+        bool HasDisk = media.Disk;
+        bool HasJet = media.Jet;
         bool HasSurface = iDensestarsurfaceR != 0.0 || iUseImageDisk != 0;
         if (!HasDisk && !HasJet && !HasSurface) {
             // 提前剔除的光线没有执行积分，步数图取蓝色端点。
@@ -8702,7 +9596,7 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
     vec4 LastP_cov_ingoing = P_cov_ingoing;
     // ----------------------------------------
     KerrGeometry geo;
-    ComputeGeometryScalars(X.xyz, PhysicalSpinA, PhysicalQ2, GravityFade, CurrentUniverseSign, isoutgoing, geo);
+    ComputeRayGeometry(X.xyz, PhysicalSpinA, PhysicalQ2, CurrentUniverseSign, isoutgoing, geo);
     bool RestoreCameraConstants = geo.f <= 1.0 && !Seed.Ready && abs(iSpin) >= 0.5
         && iSpin * iSpin + iQ2 <= 1.0 && iSpin * iSpin + iQ2 >= 0.98
         && iEnableHeatHaze == 0 && iObserverMode == -1 && CameraStartR > 0.25 && CameraStartR < 0.9;
@@ -8723,10 +9617,9 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
     float IntegrationTolerance = max(1e-5 / pow(max(iQuality, 1.0), 4.0), 2e-8);
 
 
-    // 内容开关决定读出/剔除，整段计划仍先按同一套分离方程建立。
+    //沿途有没有东西要画
     bool OrbitHasContent = iGrid == 1 || iUseImageDisk != 0 || iDensestarsurfaceR != 0.0
-        || IsAccretionDiskVisible(iInterRadiusRs, iOuterRadiusRs, iThinRs, iHopper, iBrightmut, iDarkmut)
-        || IsJetVisible(iAccretionRate, iJetBrightmut);
+        || media.Disk || media.Jet;
     bool SharedActive = false;
     int SharedOutcome = 0, SharedCrossings = 0;
     float SharedEndSide = CurrentUniverseSign;
@@ -8739,9 +9632,9 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
         int Crossings, Turns, AngularSteps;
         int Outcome = SeparatedFullEndpoint(EndX, EndP, EndOutgoing, EndSide,
             PhysicalSpinA, PhysicalQ2, E_conserved, geo, dot(geo.grad_r, RayTangent.xyz),
-            HasTerminationR, TerminationR, RaymarchingBoundary, Seed, Crossings, Turns, AngularSteps);
+            HasTerminationR, TerminationR, TransportBoundary(), Seed, Crossings, Turns, AngularSteps);
 
-        // 纯光路和沿途读出共用角向积分步数，球对称的解析旋转计 0 步。
+        //看球面积分步数，球对称时有解析解，算0步
         if (iDEBUG == 3 && (Outcome == 1 || Outcome == 2)) {
             int Steps = SharedPlanReady ? Observation.Angular.Count : AngularSteps;
             float Heat = float(Steps) / (float(Steps) + 128.0);
@@ -8750,7 +9643,7 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
         int Offset = iWhitehole == 1 && !bIsNakedSingularity
                    ? Crossings + int(CameraStartR < InnerHorizonR) : 0;
         if (RadiusQueriesReady) {
-            Observation.Boundary = RaymarchingBoundary;
+            Observation.Boundary = TransportBoundary();
             Result = DrawGridRadiusQueries(Result, SharedRadialPlan.Orbit, HasTerminationR, TerminationR,
                                            Receiver.Energy, CurrentUniverseSign);
             bool Escaped = Outcome == 1 && Result.Transmission > 0.0;
@@ -8760,13 +9653,33 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
                              Escaped ? EndSide : CurrentUniverseSign, Offset, E_conserved);
         }
         RadiusQueries = false;
+        if (MediaEnabled && SharedPlanReady) {
+            Observation.Boundary = TransportBoundary();
+            media.Receiver = Receiver;
+            media.PolarizationX = WP_CamX;
+            media.PolarizationY = WP_CamY;
+            media.Stokes = StokesQU;
+            media.DiskArgument = DiskArgument;
+            media.PeakTemperature = PeakTemperature;
+            media.DiskPhase = RayMarchPhase;
+            media.JetPhase = RayMarchPhase;
+            media.ShellAngle = 0.0;
+            ReadMedia(Result);
+
+            bool Escaped = Outcome == 1 && Result.Transmission > 0.0;
+            if (Escaped) SharedFinishEndpoint(EndX, EndP, EndSide);
+            if (iDEBUG == 1 && Outcome == 2)
+                Result.Radiance += Result.Transmission * vec3(0.0, 0.3, 0.3);
+            vec3 Direction = Escaped ? LocalToWorldRot * normalize(-EndP.xyz) : vec3(0.0);
+            return FinishRay(Result, Receiver, media.Stokes, Escaped, Direction,
+                             Escaped ? EndSide : CurrentUniverseSign, Offset, E_conserved);
+        }
+
+        MediaEnabled = false;
         if (OrbitHasContent && SharedPlanReady) {
-            Observation.Boundary = RaymarchingBoundary;
+            Observation.Boundary = TransportBoundary();
             SharedCursorBegin();
             SharedActive = true;
-            DiskReadsConservedState=iGrid==0 && iUseImageDisk==0 && iDensestarsurfaceR==0.0
-                && !IsJetVisible(iAccretionRate,iJetBrightmut)
-                && IsAccretionDiskVisible(iInterRadiusRs,iOuterRadiusRs,iThinRs,iHopper,iBrightmut,iDarkmut);
             SharedOutcome = Outcome; SharedCrossings = Crossings; SharedEndSide = EndSide;
         } else if (!SharedRequest && (Outcome == 1 || Outcome == 2)) {
             if (iDEBUG == 1 && Outcome == 2) {
@@ -8792,7 +9705,7 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
         vec4 LastX, LastP_cov;
         KerrGeometry finalGeo;
         float AffineStep;
-        // 回放已建立的光路计划；只有盘时由材质内部恢复采样信息。
+        //按光线经过的顺序画网格、盘、喷流和致密星表面
         if (SharedActive) {
             if (!SharedCursorNext()) {
                 bShouldContinueMarchRay = false;
@@ -8805,7 +9718,6 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
                     CurrentUniverseSign = SharedEndSide;
                     X_ingoing = X; 
                     P_cov_ingoing = P_cov;
-                    GravityFade = 0.0; 
                     DistanceToBlackHole = length(X.xyz);
                     universeoffset = SharedCrossings + int(CameraStartR < InnerHorizonR);
                 }
@@ -8817,24 +9729,6 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
                     bShouldContinueMarchRay = false; bWaitCalBack = false;
                 }
                 LeftStartRegion = LeftStartRegion || region != StartRayRegion;
-            }
-            DiskReadsConservedState=iGrid==0 && iUseImageDisk==0 && iDensestarsurfaceR==0.0
-                && !IsJetVisible(iAccretionRate,iJetBrightmut)
-                && IsAccretionDiskVisible(iInterRadiusRs,iOuterRadiusRs,iThinRs,iHopper,iBrightmut,iDarkmut);
-            if (DiskReadsConservedState) {
-                CurrentUniverseSign=DiskRayEnd.R<0.0 ? -1.0 : 1.0;
-                universeoffset=iWhitehole==1 && !bIsNakedSingularity
-                    ? Observation.Crossings+int(CameraStartR<InnerHorizonR) : 0;
-                if (CurrentUniverseSign>0.0 && iBlackHoleMassSol>0.0 && (33+iInWhichUniverse-universeoffset)%3==0) {
-                    vec4 DrawX0=vec4(0.0),DrawX1=vec4(0.0),DrawP0=vec4(0.0),DrawP1=vec4(0.0);
-                    Result = DiskColor(Result, DrawX1, DrawX0, DrawP1, DrawP0, E_conserved, Receiver,
-                        iInterRadiusRs,iOuterRadiusRs,iThinRs,iHopper,iBrightmut,iDarkmut,iReddening,iSaturation,DiskArgument,
-                        iBlackbodyIntensityExponent,iRedShiftColorExponent,iRedShiftIntensityExponent,PeakTemperature,ShiftMax,
-                        PhysicalSpinA,PhysicalQ2,DiskRayEnd.Outgoing,ThetaInShell,RayMarchPhase,WP_CamX,WP_CamY,StokesQU);
-                }
-                Count++;
-                if (Result.Transmission <= 0.0) { bShouldContinueMarchRay=false; bWaitCalBack=false; break; }
-                continue; // 本段已绘制，不再进入下面的完整端点绘制入口。
             }
             LastX=SharedX0; LastP_cov=SharedP0; X=SharedX1; P_cov=SharedP1;
             AffineStep=SharedAffine; isoutgoing=SharedOutgoing;
@@ -8848,7 +9742,8 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
         } else {
             // 计划不可用时，继续使用分离变量后备积分。
             DistanceToBlackHole = length(X.xyz);
-            if (DistanceToBlackHole > RaymarchingBoundary)
+            bool enteringBoundary = Count == 0 && dot(X.xyz, RayTangent.xyz) > 0.0;
+            if (DistanceToBlackHole > RaymarchingBoundary && !enteringBoundary)
             { 
                 bShouldContinueMarchRay = false; 
                 bWaitCalBack = true; 
@@ -8887,7 +9782,8 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
             if (ChangeChart) {
                 TransportChart(X, CurrentUniverseSign, P_cov, CONST_M, PhysicalSpinA, PhysicalQ2, isoutgoing);
                 isoutgoing = !isoutgoing;
-                ComputeGeometryScalars(X.xyz, PhysicalSpinA, PhysicalQ2, GravityFade, CurrentUniverseSign, isoutgoing, geo);
+                ComputeGeometryScalars(X.xyz, PhysicalSpinA, PhysicalQ2, TransportFade(geo.r).x,
+                                       CurrentUniverseSign, isoutgoing, geo);
                 ComputeRadialGradient(X.xyz, geo);
                 RayTangent = RaiseIndex(P_cov, geo);
                 shiftinout = true;
@@ -8915,7 +9811,6 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
             LastP_cov_ingoing = P_cov_ingoing; // [新增] 缓存步进前的协变四动量
             // --------------------------------------------------
 
-            GravityFade = TransportFade(geo.r).x;
         
             StepNearVolume(X, P_cov, PhysicalSpinA, PhysicalQ2, isoutgoing, max(IntegrationTolerance * 0.01, 2e-9),
                 NextStep, NearStream, CurrentUniverseSign, RayTangent, AffineStep, finalGeo);
@@ -9074,7 +9969,7 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
     vec3 Direction = vec3(0.0);
     if (bWaitCalBack && Result.Transmission > 0.0) {
         KerrGeometry geo_sky;
-        ComputeGeometryScalars(X_ingoing.xyz, PhysicalSpinA, PhysicalQ2, GravityFade, CurrentUniverseSign, false, geo_sky); // 假定已经足够远，GravityFade取1即可，f会自然趋于0
+        ComputeRayGeometry(X_ingoing.xyz, PhysicalSpinA, PhysicalQ2, CurrentUniverseSign, false, geo_sky);
         vec4 P_up_sky = RaiseIndex(P_cov_ingoing, geo_sky);
         
         // 天空盒方向使用Ingoing系局部动量方向

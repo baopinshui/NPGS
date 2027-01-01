@@ -39,6 +39,11 @@ inline bool HasCompactSpacetime(EStellarAppearance Appearance)
     return Appearance == EStellarAppearance::BlackHole || Appearance == EStellarAppearance::NeutronStar;
 }
 
+inline int CompactMethod(EStellarAppearance Appearance)
+{
+    return Appearance == EStellarAppearance::BlackHole ? SeparatedMethod : HamiltonMethod;
+}
+
 struct FCatalogStar
 {
     std::uint32_t Id = 0;
@@ -260,16 +265,26 @@ struct FCatalogMaterialTable
     std::vector<std::uint32_t> JointEntries;
     std::vector<glm::dvec2> JointRemnants; // 缓存键：残骸kg、自旋a*；不拥有轨道状态。
 
+    FCatalogMaterialGpu& AddEntry(int Method)
+    {
+        auto& Entry = Entries.emplace_back();
+        Entry.Method = Method;
+        Versions.push_back(0);
+        ++MethodCounts.at(Method);
+        StagedCount += Method == HamiltonMethod && (Entry.Content & 1) != 0;
+        return Entry;
+    }
+
     void SetPolicy(std::size_t Index, int Method, int Content)
     {
         auto& Entry = Entries[Index];
         if (Entry.Method == Method && Entry.Content == Content) return;
         --MethodCounts.at(Entry.Method);
-        StagedCount -= Entry.Method == 0 && (Entry.Content & 1) != 0;
+        StagedCount -= Entry.Method == HamiltonMethod && (Entry.Content & 1) != 0;
         Entry.Method = Method;
         Entry.Content = Content;
         ++MethodCounts.at(Method);
-        StagedCount += Method == 0 && (Content & 1) != 0;
+        StagedCount += Method == HamiltonMethod && (Content & 1) != 0;
     }
 };
 

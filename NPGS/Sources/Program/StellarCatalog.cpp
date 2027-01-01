@@ -1151,10 +1151,14 @@ void FStellarCatalog::BuildPages(const std::vector<std::uint32_t>& Order)
     ++Materials.Generation;
     Materials.JointEntries.clear();
     Materials.JointRemnants.clear();
-    Materials.Entries.assign(_Holes.size(), {});
-    Materials.MethodCounts = {std::uint32_t(_Holes.size()), 0};
-    Materials.StagedCount = std::uint32_t(_Holes.size());
-    Materials.Versions.assign(_Holes.size(), 0);
+    Materials.Entries.clear();
+    Materials.Versions.clear();
+    Materials.Entries.reserve(_Holes.size());
+    Materials.Versions.reserve(_Holes.size());
+    Materials.MethodCounts = {};
+    Materials.StagedCount = 0;
+    for (auto Source : _Holes)
+        Materials.AddEntry(CompactMethod(_Stars[Source].Appearance));
     _MaterialOverrides.assign(_Holes.size(), false);
     RebuildDefaultMaterials();
     _Frame.Pages.resize(_Pages.size());

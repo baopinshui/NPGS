@@ -99,8 +99,7 @@ FDomainBounds WorldDomainBounds(const FWorldSceneCpu& Scene, const TWorldDomain<
     if (!Object.Active) return Bound;
     Bound.Center = glm::dvec3(Object.Center) + glm::dvec3(Object.CenterLow);
     double Fade = 2.0 * std::max(Scene.FadeRadiusRs, 501.0);
-    Bound.Radius = Fade * Object.Mass;
-    if (Object.Method == 1) Bound.Radius = std::hypot(Bound.Radius, glm::length(glm::dvec3(Object.Spin)));
+    Bound.Radius = std::hypot(Fade * Object.Mass, glm::length(glm::dvec3(Object.Spin)));
     if (Object.Motion == EDomainMotion::Inertial)
     {
         Bound.Velocity = glm::dvec3(Object.Velocity);

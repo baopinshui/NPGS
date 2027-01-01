@@ -6,10 +6,14 @@
 
 If you found this repository through an earlier black hole rendering demo or a link to the shader, you can start with the [standalone demo for a single black hole (BlackHoleDemo)](BlackHoleDemo/README.md) or either of the two single-file shaders below.
 
-| [单文件着色器 / Single-file shaders](NPGS/Sources/Engine/Shaders/新黑洞单文件/README.md) | 积分方法与推荐用途 / Integration method and recommended use |
+正式版采用多个着色器协同渲染，分离变量法已全面优于哈密顿方程法，包括吸积盘和喷流的体积采样。两个单文件版本的帧率基本持平，但分离变量版的光路精度远高于哈密顿方程版。
+
+In the game’s multi-shader renderer, separation of variables now outperforms the Hamiltonian method across the board, including volume sampling in accretion disks and jets. The two single-file versions deliver similar frame rates, but the separated integrator traces light paths far more accurately.
+
+| [单文件着色器 / Single-file shaders](NPGS/Sources/Engine/Shaders/新黑洞单文件/README.md) | 积分方法 / Integration method |
 | --- | --- |
-| [`BlackHole_common哈密顿方程.glsl`](NPGS/Sources/Engine/Shaders/新黑洞单文件/BlackHole_common哈密顿方程.glsl) | 逐步更新光线的位置和动量，推荐用于吸积盘、喷流等需要体积积分的场景。<br>Updates position and momentum at each step. Recommended for volume integration through accretion disks and jets. |
-| [`BlackHole_common分离变量.glsl`](NPGS/Sources/Engine/Shaders/新黑洞单文件/BlackHole_common分离变量.glsl) | 分别求解径向运动和球面运动，推荐用于纯光路追踪，例如观察背景星空的高阶像。<br>Solves radial and angular motion separately. Recommended for tracing rays without volume integration, for example to view higher-order images of the star field. |
+| [`BlackHole_common哈密顿方程.glsl`](NPGS/Sources/Engine/Shaders/新黑洞单文件/BlackHole_common哈密顿方程.glsl) | 逐步更新光线的位置和动量。<br>Updates the ray’s position and momentum at each step. |
+| [`BlackHole_common分离变量.glsl`](NPGS/Sources/Engine/Shaders/新黑洞单文件/BlackHole_common分离变量.glsl) | 分别求解径向和球面运动，复用积分结果进行体积采样。<br>Solves the radial and angular motion separately and reuses the results for volume sampling. |
 
 NPGS 重构后，游戏已改用模块化的着色器。为方便阅读和移植，我会继续维护这两个单文件版本。原来的 [`BlackHole_common.glsl`](NPGS/Sources/Engine/Shaders/BlackHole_common.glsl) 保留了源码索引和两种积分方法的说明。
 
@@ -51,23 +55,11 @@ The demo shows the observer’s position on a spacetime topology map and a Penro
 
    Numerical errors in the Hamiltonian method are larger in special cases such as those involving imaginary charge.
 
-### 分离变量法的优势与局限 / Strengths and limitations of separation of variables
+### 分离变量法 / Separation of variables
 
-为了解决上述问题，我编写了另一个基于分离变量法的积分器。在仅追踪光路、绘制背景天空的情况下，精度和帧率都能有数量级的提升。以极端 Kerr 黑洞的顺行光子轨道附近为例，即使光线绕行数千圈乃至数万圈，仍能以流畅的帧率显示对应的高阶像。
+在极端 Kerr 黑洞的顺行光子轨道附近，即使光线绕行数千圈乃至数万圈，分离变量版仍能流畅地显示对应的高阶像。渲染吸积盘和喷流时，它复用光路积分结果，按同一 Mino 时刻还原采样点的位置、坐标时和动量。
 
-To address these issues, I wrote a second integrator based on separation of variables. When tracing rays to render only the background sky, both accuracy and frame rate can improve by orders of magnitude. Near the prograde photon orbit of an extremal Kerr black hole, for example, the integrator can render higher-order images at interactive frame rates even when the corresponding rays circle the black hole thousands or tens of thousands of times.
-
-两种方法在渲染吸积盘时的性能差异，主要来自获取光线沿途位置的方式。
-
-When rendering an accretion disk, the performance difference between the two methods stems mainly from how they determine a ray’s position at intermediate points along its path.
-
-哈密顿方程法在每一步直接更新光线的位置和动量。分离变量版则先完成径向积分，由此得到的 Mino 时长决定了球面运动的积分区间。若只绘制背景天空，只需在光路出口将球面运动的结果与径向积分中累计的拖拽相位合成一次。
-
-The Hamiltonian method updates the ray’s position and momentum directly at each step. The separated integrator first completes the radial integration. The elapsed Mino time then determines the interval over which to integrate the motion on the sphere. For the background sky, the integrator combines the angular solution with the frame-dragging phase accumulated during radial integration just once, at the ray’s exit point.
-
-渲染吸积盘时，每个采样点都要在同一 Mino 时刻读出径向和球面运动的结果，再结合截至该点的拖拽相位还原空间位置。沿光路反复重建位置会使分离变量版的帧率大幅下降。
-
-Rendering the accretion disk requires evaluating the radial and angular solutions at the same Mino time for each sample, then applying the frame-dragging phase accumulated up to that point to reconstruct the ray’s position. Repeating this reconstruction along the ray substantially reduces the frame rate of the separated integrator.
+Near the prograde photon orbit of an extremal Kerr black hole, the separated integrator can render higher-order images at interactive frame rates even when rays circle the black hole thousands or tens of thousands of times. For accretion disks and jets, it reuses the integrated trajectory to recover each sample’s position, coordinate time and momentum at the same Mino time.
 
 ### NPGS 实际使用的黑洞着色器 / Black hole shaders used by NPGS
 

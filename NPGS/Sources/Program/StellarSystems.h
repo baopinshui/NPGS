@@ -44,6 +44,10 @@ struct FCatalogSystem
 
 enum class ECatalogOrbitKind : std::uint32_t { Kepler, Joint };
 
+// 单洞传播方法，编号与 WorldDomain.Method 一致。双洞共用时空时由运动类型分派。
+constexpr int HamiltonMethod = 0;
+constexpr int SeparatedMethod = 1;
+
 // 数值联合运动的固有数据；身份、成员、位置及索引仍由目录和 FCatalogSystem 持有。
 struct FCatalogJointOrbit
 {
@@ -55,7 +59,7 @@ struct FCatalogJointOrbit
     FInstant Epoch;
     glm::dquat Orientation{1.0, 0.0, 0.0, 0.0};
     FConicSettings Conic;
-    glm::ivec3 Methods{0}, Contents{1}; // 系统、主成员、伴成员。
+    glm::ivec3 Methods{SeparatedMethod}, Contents{1}; // 合并后的单洞、分离时的主洞和伴洞。
 };
 
 struct FCatalogOrbit

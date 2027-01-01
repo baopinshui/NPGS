@@ -515,9 +515,14 @@ spirv-cross-cpp.lib
     <None Include="Sources\Engine\Shaders\BlackHole\SingleDisplayResult.glsl" />
     <None Include="Sources\Engine\Shaders\BlackHole\SingleChart.h" />
     <None Include="Sources\Engine\Shaders\BlackHole\SingleHamilton.glsl" />
+    <None Include="Sources\Engine\Shaders\BlackHole\SingleMaterialNoise.glsl" />
+    <None Include="Sources\Engine\Shaders\BlackHole\SingleMaterialFrequency.glsl" />
     <None Include="Sources\Engine\Shaders\BlackHole\SingleMaterials.glsl" />
     <None Include="Sources\Engine\Shaders\BlackHole\SingleRadialFade.h" />
     <None Include="Sources\Engine\Shaders\BlackHole\SingleSeparated.glsl" />
+    <None Include="Sources\Engine\Shaders\BlackHole\SingleTransport.glsl" />
+    <None Include="Sources\Engine\Shaders\BlackHole\SeparatedMedia.glsl" />
+    <None Include="Sources\Engine\Shaders\BlackHole\SeparatedReadout.glsl" />
     <None Include="Sources\Engine\Shaders\BlackHole_background.glsl" />
     <None Include="Sources\Engine\Shaders\BlackHole_background_shift.glsl" />
     <None Include="Sources\Engine\Shaders\BlackHole_composite.frag.glsl" />
@@ -585,8 +590,11 @@ spirv-cross-cpp.lib
     <None Include="Sources\Engine\Shaders\WorldScene_ray.glsl" />
     <None Include="Sources\Engine\Shaders\Common\ScaledVector.glsl" />
     <None Include="Sources\Engine\Shaders\WorldScene_single.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldScene_single_optics.glsl" />
     <None Include="Sources\Engine\Shaders\WorldScene_surface.glsl" />
     <None Include="Sources\Engine\Shaders\WorldScene_transport.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldScene_single_core.glsl" />
+    <None Include="Sources\Engine\Shaders\WorldScene_domain_ray.glsl" />
     <None Include="Sources\Engine\Shaders\WorldScene_volume.glsl" />
     <None Include="Sources\Engine\Shaders\WorldSurface.frag.glsl" />
     <None Include="Sources\Engine\Shaders\WorldSurface.vert.glsl" />

@@ -8,17 +8,51 @@ layout(early_fragment_tests) in;
 #define NPGS_WORLD_TRANSPORT
 #include "WorldScene_motion.glsl"
 #undef NPGS_WORLD_TRANSPORT
-#include "BlackHole/SingleSeparated.glsl"
-#undef iSpin
-#undef iQ2
-#undef iBlackHoleMassSol
-#undef iQuality
-#undef iWhitehole
-#undef iInWhichUniverse
-#undef iGrid
-#undef iDEBUG
+#define NPGS_BH_SEPARATED
+#include "WorldScene_single_core.glsl"
+#undef NPGS_BH_SEPARATED
 #include "WorldScene_surface.glsl"
 #include "WorldScene_state.glsl"
+
+#include "WorldScene_domain_ray.glsl"
+#include "WorldScene_single_optics.glsl"
+
+// 相机首段按当前视线组合 CPU 给出的 (W,E,dr/dλ)。换域后沿用入射四动量。
+// 关闭热扰动和偏振时只需屏幕方向，不读四维标架。
+void PrepareSeparatedOptics(inout BlackHoleRay ray, bool camera, vec2 pixel, vec3 velocity,
+                            mat3 orientation, float chargeSquared)
+{
+    bool haze;
+    bool optics = SelectSingleOptics(ray, camera, haze);
+    bool seed = camera && abs(iCameraProjection.w) >= 2.0;
+    if (!seed && !optics) return;
+
+    vec3 view = WorldLensDirection(pixel, Scene.Resolution, Scene.FovRadians, Scene.CausalSign);
+    float scale = 1.0;
+    mat4 frame;
+    if (optics)
+    {
+        // 与入射动量同序，先换到天体共动系，再转到自旋轴。
+        for (int i = 0; i < 4; ++i)
+        {
+            vec4 axis = WorldBoost(Scene.CameraFrame[i], velocity);
+            frame[i] = vec4(transpose(orientation) * axis.xyz, axis.w);
+        }
+        if (haze) scale = RefractSingleCamera(ray, frame, chargeSquared, view);
+    }
+    if (seed)
+    {
+        // 热扰动改变了视线，能量、球面切向量和径向速度必须取同一组系数。
+        vec4 coefficients = Scene.CausalSign < 0 ? vec4(1.0, -view) : scale * vec4(-view.z, -view.xy, 1.0);
+        vec4 angularEnergy = iCameraRayFrame * coefficients;
+        ray.Covector.w = -angularEnergy.w;
+        ray.Observation.RayW = angularEnergy.xyz;
+        ray.Observation.RayDr = dot(iCameraRadialFrame, coefficients);
+        ray.Observation.RayReady = true;
+    }
+    if (ray.Observation.Polarization != 0)
+        SetSinglePolarization(ray, frame, chargeSquared, view, camera);
+}
 
 // 在实际入射事件建立单洞共动图；整个域内使用同一个分离变量核心。
 void main()
@@ -29,7 +63,7 @@ void main()
     int domain = Continuation[index].Domain;
     int content = WorldSingleContent(domain);
     WorldDomain object = WorldReadDomain(domain);
-    if (object.Motion == WorldBinaryMotion || (content & 1) != 0)
+    if (object.Motion == WorldBinaryMotion)
     {
         StoreOpticalStatus(index, BH_UNSUPPORTED);
         Continuation[index].Kind = -1;
@@ -37,6 +71,7 @@ void main()
     }
 
     TransportDomain = domain;
+    WorldBindDomainRay(domain, ray);
     vec3 centerLow;
     Kinematics motion = ReadWorldKinematics(ray.Event, ray.EventLow, centerLow);
     bool first = motion.M1 > 0.0;
@@ -78,45 +113,41 @@ void main()
     {
         float r = KerrSchildRadius(event.xyz, spinA, float(ray.SpaceSide));
         KerrGeometry geometry;
-        ComputeGeometryScalars(event.xyz, spinA, 0.25 * chargeSquared, SingleRadialFade(abs(r), fadeRadius).x,
-            float(ray.SpaceSide), true, geometry);
+        vec2 fade = SingleRadialFade(abs(r), fadeRadius);
+        momentum.xyz = RadialFrameVector(momentum.xyz, event.xyz, spinA, r, sign(r) * fade.y);
+        ComputeGeometryAtRadius(event.xyz, r, spinA, 0.25 * chargeSquared, fade.x, true, geometry);
         covector = vec4(momentum.xyz, -momentum.w)
             + geometry.f * dot(geometry.l_down, momentum) * geometry.l_down;
     }
     BlackHoleRay inputRay = MakeBlackHoleRay(event, covector,
         float(WorldObserverEnergySign()) * ray.ObserverEnergy, float(ray.SpaceSide), outgoing);
-    if (camera && abs(iCameraProjection.w) >= 2.0)
-    {
-        // 与 WorldInitialRay 使用同一个采样点。粗采样落在对应全分辨率像素的中心。
-        vec2 pixel = Tile.Sampling == 1u ? float(WorldGridStride()) * floor(gl_FragCoord.xy) + 0.5
-                                        : gl_FragCoord.xy;
-        vec3 view = WorldLensDirection(pixel, Scene.Resolution, Scene.FovRadians, Scene.CausalSign);
-        vec4 coefficients = Scene.CausalSign < 0 ? vec4(1.0, -view) : vec4(-view.z, -view.xy, 1.0);
-
-        // CPU 已在本洞 KS 系求出每根镜头轴的初值。换域后的光线继续使用实际入射动量。
-        vec4 angularEnergy = iCameraRayFrame * coefficients;
-        inputRay.Covector.w = -angularEnergy.w;
-        inputRay.Observation.RayW = angularEnergy.xyz;
-        inputRay.Observation.RayDr = dot(iCameraRadialFrame, coefficients);
-        inputRay.Observation.RayReady = true;
-    }
-    inputRay.Materials = false;
+    // 粗采样、全分辨率重算和材质相位都取 WorldInitialRay 对应的像素中心。
+    vec2 pixel = Tile.Sampling == 1u ? float(WorldGridStride()) * floor(gl_FragCoord.xy) + 0.5
+                                    : gl_FragCoord.xy;
+    SetWorldMaterial(domain);
+    inputRay.Materials = (content & 1) != 0;
+    vec2 uv = pixel / Scene.Resolution;
+    uv.y = 1.0 - uv.y;
+    inputRay.DiskPhase = RandomStep(uv, iTime);
+    inputRay.JetPhase = RandomStep(uv.yx, iTime + 0.37);
     inputRay.Debug = WorldSingleDebug();
     inputRay.Extension = (content & 2) != 0 ? 1 : 0;
     inputRay.Grid = NPGS_BH_GRID_MODE;
     inputRay.FadeRadius = fadeRadius;
     inputRay.BoundaryRadius = sqrt(fadeRadius * fadeRadius + spinA * spinA);
-#if NPGS_BH_GRID_MODE != 0
-    // 与哈密顿路径一样，以光线进入单洞时的天体动画时间为网格的时间原点。
+    // 网格、盘和喷流共用入射时刻，局部事件的 w 只累计域内时延。
     SingleAnimationTime = WorldAnimationTime(object.AnimationClock,
         (origin.w - Scene.FrameTime) + originLow.w, 1.0 / unit);
-#endif
-    WorldPathTurn = vec4(0.0);
-    BlackHoleResult result = TraceSingleBlackHole(inputRay, dimensionlessSpin, chargeSquared,
-        iBlackHoleMassSol * unit, Scene.Quality, -ray.UniverseOffset);
+    SingleSpin = dimensionlessSpin;
+    SingleMassSol = iBlackHoleMassSol * unit;
+    PrepareSeparatedOptics(inputRay, camera, pixel, velocity, orientation, chargeSquared);
 
-    // 分离变量核心只输出网格和调试色，没有盘或喷流的物理辐射。
-    result.AccumColor.rgb *= WorldSingleOverlayScale();
+    WorldPathTurn = vec4(0.0);
+    BlackHoleResult result = TraceSingleBlackHole(inputRay, SingleSpin, chargeSquared,
+        SingleMassSol, Scene.Quality, -ray.UniverseOffset);
+
+    if (inputRay.Debug == 2 || inputRay.Debug == 3)
+        result.AccumColor.rgb *= WorldSingleOverlayScale();
     if (result.End == BH_EXITED)
     {
         // 世界使用 outgoing 图；与哈密顿出口一样成套换回事件和协变动量。
@@ -132,6 +163,7 @@ void main()
         momentum = vec4(orientation * result.Covector.xyz, -result.Covector.w);
         StoreOpticalMomentum(index, WorldBoost(momentum, -velocity));
     }
+    StoreOpticalObservationSystem(index, ray.ObservationSystem);
     StoreOpticalPathTurn(index, ray.PathTurn + vec4(orientation * WorldPathTurn.xyz, WorldPathTurn.w));
     StoreOpticalRadiance(index, ray.Radiance + ray.Transmittance * result.AccumColor.rgb);
     StoreOpticalTransmittance(index, result.End == BH_EXITED

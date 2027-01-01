@@ -532,10 +532,7 @@ void FStellarCatalog::AddBinarySystem(FCatalogSystem System, const FCatalogJoint
     Materials.JointRemnants.emplace_back(0.0);
     for (unsigned I = 0; I < 3; ++I)
     {
-        Materials.Entries.emplace_back().Material = _DefaultMaterial;
-        Materials.Versions.push_back(0);
-        ++Materials.MethodCounts[0];
-        ++Materials.StagedCount;
+        Materials.AddEntry(Orbit.Methods[0]).Material = _DefaultMaterial;
         _MaterialOverrides.push_back(false);
     }
     _CompactRadii.resize(Materials.Entries.size(), 0.0f);
@@ -758,10 +755,7 @@ void FStellarCatalog::AppendStars(const std::vector<FCatalogStar>& Stars, std::s
             _Holes.push_back(I);
             ++_Frame.HoleCounts[Star.Motion != 0u ? 1 : 0];
             auto& Materials = EditMaterials();
-            Materials.Entries.emplace_back().Material = _DefaultMaterial;
-            ++Materials.MethodCounts[0];
-            ++Materials.StagedCount;
-            Materials.Versions.push_back(0);
+            Materials.AddEntry(CompactMethod(Star.Appearance)).Material = _DefaultMaterial;
             _MaterialOverrides.push_back(false);
             UpdateMaterial(I);
         }

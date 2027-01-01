@@ -6,8 +6,8 @@ Each `common` file implements a complete renderer, from the observer frame and r
 
 | 文件 / File | 用途 / Purpose |
 | --- | --- |
-| [BlackHole_common哈密顿方程.glsl](BlackHole_common哈密顿方程.glsl) | 推荐用于吸积盘、喷流等需要沿光路进行体积积分的场景。<br>Recommended for scenes that require volume integration along the ray, such as accretion disks and jets. |
-| [BlackHole_common分离变量.glsl](BlackHole_common分离变量.glsl) | 推荐用于纯光路追踪，例如观察背景星空的高阶像。<br>Recommended for tracing rays without volume integration, for example to view higher-order images of the star field. |
+| [BlackHole_common哈密顿方程.glsl](BlackHole_common哈密顿方程.glsl) | 逐步推进光线，用相邻步的事件和动量绘制盘与喷流。<br>Integrates the ray step by step and samples the disk and jets between successive events. |
+| [BlackHole_common分离变量.glsl](BlackHole_common分离变量.glsl) | 分别求解径向和球面运动，支持纯光路、吸积盘和喷流。体积采样复用光路积分结果。<br>Solves radial and angular motion separately. Volume samples reuse the integrated trajectory. |
 | [BlackHole_prepass.frag.glsl](BlackHole_prepass.frag.glsl) | 半分辨率追踪，输出两张浮点图。<br>Traces a half-resolution grid into two floating-point attachments. |
 | [BlackHole_composite.frag.glsl](BlackHole_composite.frag.glsl) | 全分辨率复用、插值或重新追踪，最后合成天空与历史帧。<br>Reuses, interpolates or retraces rays at full resolution, then composites the sky and blends with the previous frame. |
 
@@ -27,8 +27,8 @@ Open `NPGS.sln` at the repository root, select **Release | x64**, set **BlackHol
    `Whitehole` 默认关闭。将其设为 `1` 可观察通往其他宇宙的光路。开启 `Grid` 查看彩色参考网格。用 `T` 切换绕转和自由模式，`G` 进入或退出测地线模式。<br>
    Set `Whitehole` to `1` to enable the maximal extension and `Grid` to `1` for the colored reference grid. Press `T` to switch between orbit and free flight, or `G` to enter or leave geodesic mode.
 3. **比较材质开销 / Compare material costs**<br>
-   保持 `Prepass = 0`，分别观察纯天空和开启体积盘的画面，最后再开启预通道。哈密顿版每步已有位置可供采样。分离变量版画天空时只需求出口，采样盘时还要从径向积分得到各采样点的 Mino 时刻，再求对应的球面位置。<br>
-   Keep `Prepass = 0` while comparing the sky alone with the volumetric disk, then enable the prepass. The Hamiltonian integrator already has a position at each step. The separated method can use just the endpoint for the sky. For disk samples it must obtain each sample’s Mino time from the radial solution and evaluate the angular motion at that time.
+   先用 `Prepass = 0` 比较纯天空、盘和喷流，再开启预通道。分离变量版在径向求积时保存部分积分值，按需恢复材质所在的光段。段内曲线提供样点的位置、坐标时和动量。采样间距不参与径向求积和球面整步的分配。<br>
+   With `Prepass = 0`, compare the sky alone, the disk and the jets. Then enable the prepass. The separated method stores partial radial integrals and reconstructs the segments that can contain material. A local curve supplies the sample position, coordinate time and momentum. Sample spacing leaves radial quadrature and full angular steps unchanged.
 
 首次完整生成后，如只改动 GLSL，退出演示，在仓库根目录运行以下命令，再重新启动。脚本编译两种方法各自的预通道与合成入口，以及演示用的 `ColorBlend`，并检查 SPIR-V 和 `BlackHoleArgs` 字段偏移。
 
@@ -94,9 +94,9 @@ For a coordinate check, zero both blocks, then set the fields below. The camera 
 
 **Sky only.** Equal inner and outer radii make `IsAccretionDiskVisible` return false. Leave the image disk, jets, compact star surface, grid and heat haze off. A sky shift limit of `1` makes it easier to check orientation.
 
-演示中关闭「盘与喷流」会把 `iBrightmut`、`iDarkmut` 和 `iJetBrightmut` 设为零。此时盘已不可见，但只要盘的尺寸仍有效，着色器就可能继续采样。测量纯天空耗时请使用上表设置。
+演示中关闭「盘与喷流」会把 `iBrightmut`、`iDarkmut` 和 `iJetBrightmut` 设为零。分离变量版会跳过普通体积读出。只关闭发光时，盘仍可能消光。跨算法测试纯天空时建议使用上表设置。
 
-Turning off the disk and jets in the demo zeros emission, opacity and jet brightness. The disk disappears, but its geometry can still trigger sampling. Use the settings above to measure the sky-only path.
+The demo zeros disk brightness, disk opacity and jet brightness when the disk and jets are disabled. The separated method then skips ordinary volume readout. A dark disk can still absorb light if opacity is nonzero. Use the settings above for sky-only comparisons across both methods.
 
 <a id="bindings"></a>
 ## 3. Vulkan 资源与参数 / Vulkan bindings and parameters
@@ -208,6 +208,8 @@ Both versions draw the disk and jets for positive mass on the positive sheet in 
   `iBlackHoleTime` is the camera’s KS time. The ray carries a relative time offset. Materials add it to the camera time to obtain the emission time. Freeze `iTime` for repeatable jitter.
 - `iUniverseSign` 表示空间侧，正宇宙为 `+1`，反宇宙为 `-1`。`iInWhichUniverse` 表示延拓中的宇宙编号。恰在奇环围成的盘面上时，传入 `y ≥ 0` 一侧的符号。`r` 是有符号 BL 半径，不能用 `length(X.xyz)` 代替。<br>
   `iUniverseSign` selects the spatial sheet, while `iInWhichUniverse` identifies the universe in the extension. On the disk inside the ring, supply the sign on the `y ≥ 0` side. The signed BL radius `r` differs from the Euclidean distance.
+- 从 `|r| = 100` 到 `B = max(501, iOuterRadiusRs + 1, 2 * iSpin)`，`RadialFade` 将权重 `w` 从 1 降到 0。两版都用 `(2Mr − Q²)w` 和径向长度元 `ds = dr + dw/2`。在 `r = B` 处，内流、外流两张 KS 图的时刻和方位角相同。<br>
+  Between `|r| = 100` and `B = max(501, iOuterRadiusRs + 1, 2 * iSpin)`, `RadialFade` decreases the weight `w` from 1 to 0. Both shaders use `(2Mr − Q²)w` and the radial length element `ds = dr + dw/2`. The ingoing and outgoing KS charts agree in time and azimuth at `r = B`.
 
 ### 观者模式 / Observer modes
 
@@ -222,6 +224,10 @@ Both versions draw the disk and jets for positive mass on the positive sheet in 
 表中“按输入”指 `iCamDataCoordisOutgoing = 0` 选内流，`1` 选外流。位置、时间、速度及标架须属于同一坐标片。模式 `0` 的静态观者在两视界之间位于 II 区。模式 `2`、`3` 即使三速为零也保留指定的坐标片。
 
 For a supplied chart, set `iCamDataCoordisOutgoing` to `0` for ingoing or `1` for outgoing. Use the same chart for position, time, velocity and frame. Mode `0` places a static observer between the horizons in region II. Modes `2` and `3` retain the selected chart even at zero velocity.
+
+在衰减区内，模式 `2`、`3` 仍传 KS 坐标速度，模式 `-1` 仍传按完整 Kerr–Newman 度规输运的标架。着色器将速度或标架换到衰减后的度规下，宿主无需预先换算。
+
+In the transition region, supply KS coordinate velocities for modes `2` and `3`, or a tetrad transported in the full Kerr–Newman metric for mode `-1`. The shader converts these inputs to the local metric with falloff.
 
 **落体标架与测地线输运 / Free fall and geodesic transport**
 
@@ -384,7 +390,8 @@ The main loop retains successive endpoints for intersections and material sampli
 | --- | --- |
 | 纯天空 / Sky only | `SeparatedFullEndpoint` 求出口或终止状态。只需终点时可直接进入 `FinishRay`。<br>Resolve escape or termination and finish without reconstructing intermediate positions. |
 | 径向转向与临界轨道 / Turning points | `NearRayRootBounds`、`NearRaySegment`、`FarRaySegment` 处理根和分段积分。`PairAdd`、`PairMul` 等保留易相消计算的低位。<br>Inspect the radial roots, segment integrals and compensated arithmetic. |
-| 沿途材质 / Material samples | `SharedCursorNext` 顺序读出已规划的光段。继续查看 `SharedSampleRadius`、`SharedSampleDetails` 和 `ReadConservedPosition`。<br>Follow the cursor through the planned segments to radius and position reconstruction. |
+| 盘与喷流 / Disk and jets | `StreamBegin`、`StreamRecord` 记录径向前缀。`ReadMedia` 共用 `SharedAngularSample` 的球面整步，`StreamMaterialPoint` 与 `StreamMaterialCovector` 在段内读取事件和协变动量。<br>Partial radial integrals and the shared angular steps define a local curve for sampling events and covectors. |
+| 混合内容 / Mixed content | 当网格、图片盘或致密星表面与体积并存时，`SharedCursorNext` 按光路顺序提供相邻光段，保留沿途遮挡。<br>With a grid, image disk or compact surface present, the shared cursor supplies segments in ray order for compositing. |
 | 仅网格 / Grid only | `BeginGridRadiusQueries` 与 `DrawGridRadiusQueries` 在满足条件时按指定半径读取交点。<br>Eligible grid-only rays evaluate intersections at requested radii. |
 | 后备路径 / Fallback | 未使用共享光段计划且仍需追踪时，进入 `BeginNearVolume`、`StepNearVolume`。<br>Rays that still require tracing without an active shared plan use the near-volume stepper. |
 
@@ -434,7 +441,7 @@ In the raw output of `DebugInitialMomentum`, R is `1` when the null check passes
   Check the uniform layout, resolution, position sign and disk axes. Freeze jitter, disable prepass reuse and inspect initial momentum in mode 2.
 - **网格附近漏光或断线 / Grid artifacts.** 比较 `Prepass = 0/1`。只在双遍复用时出现的差异，先检查全、半画幅的对应关系、透射率、状态码和相位缓冲同步。<br>
   Compare direct tracing with prepass reuse. Check extents, transmission, status encoding and buffer synchronization first.
-- **分离变量版开启盘后帧率下降 / Slower disk rendering.** 比较纯天空、仅网格和体积盘。体积采样需要在光路中间反复求值，单看步数热图无法估计总开销。<br>
-  Compare the sky, grid-only and volumetric disk paths separately. Repeated position reconstruction contributes work that the step heatmap does not capture.
+- **体积耗时 / Volume cost.** 分别检查纯天空、仅网格、仅体积以及网格与体积同时开启的结果。步数图只显示球面运动的积分步数，无法计入曲线读出、噪声和逐样点合成。<br>
+  Check the sky, the grid, the volume and their combination separately. The angular step heatmap excludes curve reconstruction, noise and per-sample compositing.
 - **强场误差 / Strong-field errors.** 哈密顿版在内视界附近、掠过奇环、极端 Kerr 顺行光子轨道、反复穿越视界的束缚光路及虚电荷等特殊情况下可能出现较大误差。详见[算法说明与已知问题](../BlackHole_common.glsl)。<br>
   The Hamiltonian method can lose accuracy near the inner horizon, for grazing or bound rays, near the extremal prograde photon orbit and for imaginary charge. See the [method notes](../BlackHole_common.glsl).

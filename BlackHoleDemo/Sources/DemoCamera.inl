@@ -19,8 +19,8 @@ void FApplication::UploadDemoFrame(const FSingleCameraFrame& Single, const World
     Args.Q2 = float(4.0 * Single.Q2);
     Args.Quality = _World.Quality;
     Args.DEBUG = _World.Debug;
-    Args.BlackHoleTime = float(_bGeodesicMode ? _Geodesic.State[3]
-        : Single.TimeOffset + Single.Chart.ToLocalEvent(Observer.Event).w);
+    double Time = Single.TimeOffset + Single.Chart.ToLocalEvent(Observer.Event).w;
+    Args.BlackHoleTime = float(Time);
     Args.BackgroundBrightmut *= std::exp2(_DemoSkyExposure - 46.0f);
     Args.BlendWeight = 1.0f;
 
@@ -35,22 +35,33 @@ void FApplication::UploadDemoFrame(const FSingleCameraFrame& Single, const World
 
     Args.CameraProjection = glm::vec4(0.0f);
     bool Geodesic = _bGeodesicMode && Single.Separated;
-    glm::dmat4 Body(0.0);
-    bool UseRayFrame = false;
-    if (Single.Separated && (_bGeodesicMode || _World.ObserverValid))
+    // 单文件的四维入口接收完整 KN 标架，着色器内再换到光学度规和外边界零点。
+    // 测地相机保留原始事件，避免在视界附近从世界坐标反算位置。
+    glm::dvec4 Event(SinglePosition, Time);
+    bool ThreeVelocity = !_bGeodesicMode && LocalDirection.w != 0.0 && _World.ObserverValid;
+    glm::dmat4 Frame(0.0);
+    if (!Geodesic && _World.ObserverValid && (Single.Separated || !ThreeVelocity))
     {
-        // 测地线以输运的机身轴为基，镜头和桥接 boost 在 shader 内合成。
-        // 自由相机的标架已包含镜头旋转，按屏幕方向直接组合四列即可。
-        Body = Geodesic ? _Geodesic.KerrCameraBaseFrame(Single.A, Single.Q2) : World::ToLocalObserver(Single.Chart, Observer).Frame;
-        if (!Geodesic && Observer.CausalSign > 0)
-            Body[0] *= -double(_World.Gpu.CameraTopology.w);
-        UseRayFrame = BuildKerrRayFrame(SinglePosition, Single.A, Single.Q2, _Geodesic.UniverseSign,
-                                        _Geodesic.IsOutgoing, Body, Args.CameraRayFrame, Args.CameraRadialFrame);
+        Frame = World::ToLocalObserver(Single.Chart, Observer).Frame;
+        auto Point = KerrPoint(SinglePosition, Single.A, _Geodesic.UniverseSign, _Geodesic.IsOutgoing);
+        double Difference = Single.OpticalFactor(Point) - (Point.R - Single.Q2) / Point.Sigma;
+        if (Difference != 0.0) Frame = Point.ChangeFactor(Difference) * Frame;
+        if (_Geodesic.IsOutgoing) Single.ChangeOutgoingOrigin(Event, Frame, false);
     }
+    if (_bGeodesicMode)
+        Event = glm::dvec4(_Geodesic.State[0], _Geodesic.State[1], _Geodesic.State[2], _Geodesic.State[3]);
+
+    // 测地相机的镜头和桥接 boost 在 shader 内合成。自由相机的标架已经包含镜头旋转。
+    glm::dmat4 Body = Geodesic ? _Geodesic.KerrCameraBaseFrame(Single.A, Single.Q2) : Frame;
+    if (!Geodesic && Observer.CausalSign > 0) Body[0] *= -double(_World.Gpu.CameraTopology.w);
+    bool UseRayFrame = Single.Separated && (_bGeodesicMode || _World.ObserverValid)
+        && BuildKerrRayFrame(glm::dvec3(Event), Single.A, Single.Q2, _Geodesic.UniverseSign,
+                             _Geodesic.IsOutgoing, Body, Args.CameraRayFrame, Args.CameraRadialFrame);
     if (Geodesic || UseRayFrame)
     {
         Args.ObserverMode = -1;
-        Args.BlackHoleRelativePosRs = glm::vec4(SinglePosition, Args.BlackHoleTime);
+        Args.BlackHoleTime = float(Event.w);
+        Args.BlackHoleRelativePosRs = glm::vec4(Event);
         Args.iU_up = glm::vec4(Body[0]);
         Args.ie1_up = glm::vec4(Body[1]);
         Args.ie2_up = glm::vec4(Body[2]);
@@ -75,12 +86,12 @@ void FApplication::UploadDemoFrame(const FSingleCameraFrame& Single, const World
         if (UseRayFrame)
         {
             // 与 (W,E,dr/dλ) 使用同一个相机事件，先在 double 中减去极限视界半径。
-            auto Point = KerrPoint(SinglePosition, Single.A, _Geodesic.UniverseSign, _Geodesic.IsOutgoing);
+            auto Point = KerrPoint(glm::dvec3(Event), Single.A, _Geodesic.UniverseSign, _Geodesic.IsOutgoing);
             Args.BlackHoleRelativePosRs.w = float(Point.R - 0.5);
             Args.CameraProjection.w *= 3.0f;
         }
     }
-    else if (!_bGeodesicMode && LocalDirection.w != 0.0 && _World.ObserverValid)
+    else if (ThreeVelocity)
     {
         Args.BlackHoleRelativePosRs = glm::vec4(-(LocalToCamera * SinglePosition), 0.0);
         Args.CameraVelocity = glm::vec4(glm::dvec3(LocalDirection) / LocalDirection.w, 0.0);
@@ -92,12 +103,11 @@ void FApplication::UploadDemoFrame(const FSingleCameraFrame& Single, const World
         // 测地线保留输运标架。暂停中纯空间的导航切向没有有限三速，也使用四维接口。
         // 类时接口按 +ViewDir 合成入射动量，类空接口按 -ViewDir.xy、H、-ViewDir.z 合成。
         Args.ObserverMode = -1;
-        Args.BlackHoleRelativePosRs = glm::vec4(SinglePosition, 0.0);
-        auto Local = World::ToLocalObserver(Single.Chart, Observer);
-        glm::dmat4 Frame(0.0);
-        if (_World.ObserverValid && Local.OpticalScale > 0.0)
-            Frame = Local.Frame / Local.OpticalScale;
-        double Sign = Local.CausalSign > 0 ? 1.0 : -1.0;
+        if (_World.ObserverValid && Observer.OpticalScale > 0.0)
+            Frame /= Observer.OpticalScale;
+        Args.BlackHoleTime = float(Event.w);
+        Args.BlackHoleRelativePosRs = glm::vec4(glm::dvec3(Event), 0.0);
+        double Sign = Observer.CausalSign > 0 ? 1.0 : -1.0;
         Args.ie1_up = glm::vec4(Sign * Frame[1]);
         Args.ie2_up = glm::vec4(Sign * Frame[2]);
         Args.ie3_up = glm::vec4(Sign * Frame[3]);

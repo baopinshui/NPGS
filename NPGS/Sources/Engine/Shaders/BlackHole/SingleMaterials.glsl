@@ -1,6 +1,6 @@
 #include "../Materials/DenseStarSurface.glsl"
 #include "MaterialTransmission.glsl"
-// Single Hamiltonian transport owns the material calls; this file has no ray loop.
+// 两种单洞传播核心提供沿途事件和协变动量。采样相位、辐射与透射率在材质中累积。
 #ifndef NPGS_BLACK_HOLE_MATERIALS
 #define NPGS_BLACK_HOLE_MATERIALS
 #include "MaterialConfig.h"
@@ -41,6 +41,10 @@ float LegacyMaterialFrequency(float emitterEnergy)
 // extinction over longer segments while preserving nonzero transmission.
 float LegacyTailStepRatio()
 {
+#ifdef NPGS_BH_SEPARATED_MEDIA
+    if (MaterialTransmission >= 0.01)
+        return 1.0;
+#endif
     float depth = -log(max(MaterialTransmission, 1e-38));
     return mix(1.0, 16.0, smoothstep(4.605170186, 9.210340372, depth));
 }
@@ -72,6 +76,58 @@ bool JetIsVisible()
     return iAccretionRate >= 1e-2 && iJetBrightmut > 0.0;
 }
 
+#ifdef NPGS_BH_SEPARATED_MEDIA
+// 按固有长度推进。|x| 在 1～12 Rs 内时基准步长恒定，外侧按原规则平滑增大。
+float MediaCellLength(vec3 x, float outer)
+{
+    float r2 = dot(x, x);
+    if (r2 >= 1.0 && r2 <= 144.0)
+        return 0.15;
+    float r = sqrt(r2);
+    if (r < 1.0)
+        return max(0.01, 0.15 * r);
+    float boundary = max(12.0, outer);
+    if (r >= 2.0 * boundary)
+        return r * (0.15 + 0.25 * min(0.5 * (0.5 * r / boundary - 1.0), 1.0));
+    float ramp = 1.0 + 0.25 * (r - 12.0);
+    if (r < boundary)
+        return 0.15 * ramp;
+    return 0.15 * ((ramp * (2.0 * boundary - r) + r * (r - boundary)) / boundary);
+}
+
+// 旧盘的波臂跨一个倍频，厚度与主螺线跨两个倍频。
+// 保留两端权重及乘法顺序。只有两倍频带可能存在一个完整的中间层。
+float OneOctaveNoise(vec3 position, float start, float end, float contrast)
+{
+    float lo = floor(start);
+    float hi = ceil(end) - 1.0;
+    float a = PerlinNoise(pow(3.0, lo) * position);
+    float b = PerlinNoise(pow(3.0, hi) * position);
+    float first = 1.0 + 0.1 * a * (lo + 1.0 - start);
+    float last = 1.0 + 0.1 * b * (hi > lo ? (end - hi) : 0.0);
+    float value = 10.0 * first;
+    return log(1.0 + pow(0.1 * (value * last), contrast));
+}
+
+float TwoOctaveNoise(vec3 position, float start, float end, float contrast)
+{
+    float lo = floor(start);
+    float hi = ceil(end) - 1.0;
+    float a = PerlinNoise(pow(3.0, lo) * position);
+    float b = PerlinNoise(pow(3.0, hi) * position);
+    float first = 1.0 + 0.1 * a * (lo + 1.0 - start);
+    float last = 1.0 + 0.1 * b * (hi > lo ? (end - hi) : 0.0);
+    float value = 10.0 * first;
+    if (lo + 1.0 < hi)
+        value *= 1.0 + 0.1 * PerlinNoise(pow(3.0, lo + 1.0) * position);
+    return log(1.0 + pow(0.1 * (value * last), contrast));
+}
+#else
+// 哈密顿版沿用原有的可变频带噪声。
+#define OneOctaveNoise GenerateAccretionDiskNoise
+#define TwoOctaveNoise GenerateAccretionDiskNoise
+#endif
+
 vec4 DiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
                vec4 iP_cov, vec4 lastiP_cov, float iE_obs,
                float InterRadius, float OuterRadius, float Thin, float Hopper, float Brightmut, float Darkmut, float Reddening, float Saturation, float DiskTemperatureArgument,
@@ -87,7 +143,12 @@ vec4 DiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
     vec4 CurrentResult = BaseColor;
     if (DensePath.Active && (!DensePath.Outside || DensePath.Limit <= 0.0)) return BaseColor;
     //第一次剔除
+#ifdef NPGS_BH_SEPARATED_MEDIA
+    // 以弦段剔除时，包络需计入有理曲线偏离弦段的上界。
+    float MaxDiskHalfHeight = Thin + max(0.0, Hopper * OuterRadius) + 2.0 + streamCurve.AxialExtent;
+#else
     float MaxDiskHalfHeight = Thin + max(0.0, Hopper * OuterRadius) + 2.0; 
+#endif
     if (LastRayPos.y > MaxDiskHalfHeight && RayPos.y > MaxDiskHalfHeight) return BaseColor;//从盘面上下掠过
     if (LastRayPos.y < -MaxDiskHalfHeight && RayPos.y < -MaxDiskHalfHeight) return BaseColor;
 
@@ -98,7 +159,13 @@ vec4 DiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
     float LenSq = dot(V, V);
     float t_closest = (LenSq > 1e-8) ? clamp(-dot(P0, V) / LenSq, 0.0, 1.0) : 0.0;
     vec2 ClosestPoint = P0 + V * t_closest;
+#ifdef NPGS_BH_SEPARATED_MEDIA
+    if (dot(ClosestPoint, ClosestPoint) > (OuterRadius * 1.1 + streamCurve.PlanarExtent)
+                                        * (OuterRadius * 1.1 + streamCurve.PlanarExtent))
+        return BaseColor;
+#else
     if (dot(ClosestPoint, ClosestPoint) > (OuterRadius * 1.1) * (OuterRadius * 1.1)) return BaseColor;//与赤道交点过远
+#endif
 
     vec3 StartPos = LastRayPos.xyz; 
     vec3 EndPos   = RayPos.xyz;
@@ -128,7 +195,12 @@ vec4 DiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
         && max(dot(StartPos, StartPos), dot(EndPos, EndPos)) <= 144.0)
     {
         float rho = Hopper >= 0.0 ? sqrt(max(dot(P0,P0), dot(P1,P1))) : length(ClosestPoint);
+#ifdef NPGS_BH_SEPARATED_MEDIA
+        float height = max(1e-6, Thin + max(0.0, (rho - 3.0) * Hopper))
+                     + streamCurve.AxialExtent + abs(Hopper) * streamCurve.PlanarExtent;
+#else
         float height = max(1e-6, Thin + max(0.0, (rho - 3.0) * Hopper));
+#endif
         if (ChordDelta.y != 0.0)
         {
             vec2 cut = (vec2(-height, height) - StartPos.y) / ChordDelta.y;
@@ -136,6 +208,18 @@ vec4 DiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
         }
         else if (abs(StartPos.y) > height) occupied = vec2(TotalDist);
     }
+
+#ifdef NPGS_BH_SEPARATED_MEDIA
+    // 盘形 F(u) 的径向参数满足 r-r_in = b*u + (w-b)*u²，其中 w 是盘宽，b = min(10, w)。
+    // u*F 和 u²*F 分别不超过 0.474562、0.290705，内云的相应上界为 2/(3*sqrt(15))。
+    // ρ <= r+|a|。只筛掉弦高界之外的取样，不改变任何一格的推进或剩余相位。
+    float width = max(1e-6, OuterRadius - InterRadius);
+    float baseHeight = max(0.0, Thin) + max(max(0.0, -3.0 * Hopper),
+        Hopper * (InterRadius + abs(PhysicalSpinA) - 3.0));
+    float rise = 0.291 * width + 0.184 * min(10.0, width);
+    float maxHeight = max(1e-6, baseHeight + max(0.0, Hopper) * rise);
+    float roof = (maxHeight + streamCurve.AxialExtent) * 1.0001;
+#endif
 
     int SafetyLoopCount = 0;
     const int MaxLoops = 114514; 
@@ -146,6 +230,9 @@ vec4 DiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
         SafetyLoopCount++;
 
         vec3 CurrentPos = mix(StartPos, EndPos, clamp(TraveledDist / max(1e-9, TotalDist), 0.0, 1.0));
+#ifdef NPGS_BH_SEPARATED_MEDIA
+        float StepSize = MediaCellLength(CurrentPos, OuterRadius);
+#else
         float DistanceToBlackHole = length(CurrentPos); 
         
         float SmallStepBoundary = max(OuterRadius, 12.0);
@@ -157,6 +244,7 @@ vec4 DiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
         else StepSize *= min(1.0 + 0.25 * max(DistanceToBlackHole - 12.0, 0.0), DistanceToBlackHole);
         
         StepSize = max(0.01, StepSize);
+#endif
         float BaseStepSize = StepSize;
         float TailStepRatio = LegacyTailStepRatio();
         StepSize *= TailStepRatio;
@@ -195,12 +283,21 @@ vec4 DiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
             }
         }
 
+#ifdef NPGS_BH_SEPARATED_MEDIA
+        if (shouldSample && (DensePath.Hit || abs(SamplePos.y) <= roof))
+#else
         if (shouldSample)
+#endif
         {
             float TimeInterpolant = min(1.0, TraveledDist / max(1e-9, TotalDist));
             float CurrentRayTimeLag = mix(StartTimeLag, EndTimeLag, TimeInterpolant);
+#ifdef NPGS_BH_SEPARATED_MEDIA
+            // 固有长度决定采样相位，用同一坐标片内的有理三次曲线恢复四维事件。
+            vec4 Sample_X = StreamMaterialPoint(vec4(SamplePos, CurrentRayTimeLag), TimeInterpolant);
+#else
             //子采样的插值是线性的
             vec4 Sample_X = vec4(SamplePos, CurrentRayTimeLag);
+#endif
             if (DensePath.Hit)
                 Sample_X = DensePathPoint(TimeInterpolant * DensePath.Limit);
             // The two Kerr-Schild charts differ by an azimuthal rotation and a
@@ -210,9 +307,14 @@ vec4 DiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
             float PosY = SamplePos.y;
             
             float GeometricThin = Thin + max(0.0, (length(SamplePos.xz) - 3.0) * Hopper);//漏斗形状大致轮廓
+#ifdef NPGS_BH_SEPARATED_MEDIA
+            // GeometricThin >= Thin，内云的半厚度不会超过非负的几何半厚度。
+            float UnionBound = max(GeometricThin * 1.5, 0.0);//1.5为厚度扰动留余地
+#else
             float InterCloudEffectiveRadius = (PosR - InterRadius) / min(OuterRadius - InterRadius, 12.0);//内层整体自转云轮廓
             float InnerCloudBound = max(GeometricThin, Thin * 1.0) * max(0.0, 1.0 - 5.0 * pow(InterCloudEffectiveRadius, 2.0));
             float UnionBound = max(GeometricThin * 1.5, max(0.0, InnerCloudBound));//1.5为厚度扰动留余地
+#endif
 
             if (abs(PosY) < UnionBound && PosR < OuterRadius && PosR > InterRadius)//再剔除
             {
@@ -225,22 +327,49 @@ vec4 DiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
                      / (1.0 + sqrt(1.0 + 4.0 * a_param * (a_param - 1.0) * x));
                  
                  float DenAndThiFactor = Shape(EffectiveRadius, 0.9, 1.5);//这个曲线在漏斗基础上控制形状曲线
+#ifdef NPGS_BH_SEPARATED_MEDIA
+                 float InterCloudEffectiveRadius = (PosR - InterRadius) / min(OuterRadius - InterRadius, 12.0);//内层整体自转云轮廓
+                 float InnerCloudBound = max(GeometricThin, Thin * 1.0) * max(0.0, 1.0 - 5.0 * pow(InterCloudEffectiveRadius, 2.0));
+#endif
                  float ThicknessCap = max(1e-6, GeometricThin * DenAndThiFactor);
                  if (abs(PosY) < max(ThicknessCap, InnerCloudBound)) {
+#ifdef NPGS_BH_SEPARATED_MEDIA
+                     vec4 Sample_P_cov = StreamMaterialCovector(Sample_X, RayPos - LastRayPos, TimeInterpolant,
+                         iP_cov.w, PosR, PhysicalSpinA, PhysicalQ2, isoutgoing);
+                     if (isoutgoing)
+                         TransportChartAtRadius(Sample_X, PosR, Sample_P_cov, 0.5, PhysicalSpinA, PhysicalQ2, true);
+#else
                      vec4 Sample_P_cov = mix(lastiP_cov, iP_cov, TimeInterpolant);
                      if (isoutgoing)
                          transformKerrSchild_YSpin(Sample_X, 1.0, Sample_P_cov, 0.5, PhysicalSpinA, PhysicalQ2, true);
+#endif
                      SamplePos = Sample_X.xyz;
                      float EmissionTime = SingleMaterialTime(Sample_X.w);
                      float RotPosR_ForThick = PosR + 0.25 / 3.0 * EmissionTime;
                      float PosLogTheta_ForThick = Vec2ToTheta(SamplePos.zx, vec2(cos(-2.0 * log(max(1e-6, PosR))), sin(-2.0 * log(max(1e-6, PosR)))));
+#ifdef NPGS_BH_SEPARATED_MEDIA
+                     float ThickNoise = 0.0;
+                     // 仅内云可见时，扰动厚度只影响顶视修正的混合权重。
+                     // g<=1 时厚度/密度<=1；g>=2 且密度不触底时该比值>=2*0.76。
+                     // 两端分别钳为常数 0.3 和 0，省去未被使用的厚度噪声。
+                     bool needsThickness = abs(PosY) < ThicknessCap ||
+                         (GeometricThin > 1.0 && (GeometricThin < 2.0 || DenAndThiFactor < 1e-6));
+                     if (GeometricThin < 3.0 && needsThickness)
+                         ThickNoise = TwoOctaveNoise(vec3(1.5 * PosLogTheta_ForThick, RotPosR_ForThick, 0.0),
+                             -0.7 + NoiseLevel, 1.3 + NoiseLevel, 80.0);
+#else
                      float ThickNoise = GenerateAccretionDiskNoise(vec3(1.5 * PosLogTheta_ForThick, RotPosR_ForThick, 0.0), -0.7 + NoiseLevel, 1.3 + NoiseLevel, 80.0);//噪声层级是对数增长的
+#endif
                      float PerturbedThickness = max(1e-6, GeometricThin * DenAndThiFactor * (0.4 + 0.6 * clamp(GeometricThin - 0.5, 0.0, 2.5) / 2.5 + (1.0 - (0.4 + 0.6 * clamp(GeometricThin - 0.5, 0.0, 2.5) / 2.5)) * SoftSaturate(ThickNoise)));//扰动厚度让薄盘好看
                      
                      if ((abs(PosY) < PerturbedThickness) || (abs(PosY) < InnerCloudBound))//再剔除
                      {
                          KerrGeometry directionGeometry;
+#ifdef NPGS_BH_SEPARATED_MEDIA
+                         ComputeGeometryAtRadius(SamplePos, PosR, PhysicalSpinA, PhysicalQ2, 1.0, false, directionGeometry);
+#else
                          ComputeGeometryScalars(SamplePos, PhysicalSpinA, PhysicalQ2, 1.0, 1.0, false, directionGeometry);
+#endif
                          vec3 local_Dir = normalize(RaiseIndex(Sample_P_cov, directionGeometry).xyz);
                          //为防止拧紧，这里的处理方式是沿特定螺线下落，但是这在远处退化为径向下落，所以后文在远处叠加了整体自转密度波悬臂，后续可能学se在远处换成分层自转过渡。下面的螺线使得恒定径向速度下切向始终是当地圆轨道速度
                          float u = sqrt(max(1e-6, PosR));
@@ -266,19 +395,29 @@ vec4 DiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
                              float Levelmut = 0.91 * log(1.0 + (0.06 / 0.91 * max(0.0, min(1000.0, PosR) - 10.0)));
                              float Conmut = 80.0 * log(1.0 + (0.1 * 0.06 * max(0.0, min(1000000.0, PosR) - 10.0)));
                              
-                             SampleColor = vec4(GenerateAccretionDiskNoise(vec3(0.1 * RotPosR, 0.1 * PosY, 0.02 * pow(OuterRadius, 0.7) * PosTheta), NoiseLevel + 2.0 - Levelmut, NoiseLevel + 4.0 - Levelmut, 80.0 - Conmut)); //基本的螺线内流云
+                             SampleColor = vec4(TwoOctaveNoise(
+                                 vec3(0.1 * RotPosR, 0.1 * PosY, 0.02 * pow(OuterRadius, 0.7) * PosTheta),
+                                 NoiseLevel + 2.0 - Levelmut, NoiseLevel + 4.0 - Levelmut, 80.0 - Conmut)); //基本的螺线内流云
                              
                              if(PosTheta + kPi < 0.1 * kPi) {//环向缝合
                                  SampleColor *= (PosTheta + kPi) / (0.1 * kPi);
-                                 SampleColor += (1.0 - ((PosTheta + kPi) / (0.1 * kPi))) * vec4(GenerateAccretionDiskNoise(vec3(0.1 * RotPosR, 0.1 * PosY, 0.02 * pow(OuterRadius, 0.7) * (PosTheta + 2.0 * kPi)), NoiseLevel + 2.0 - Levelmut, NoiseLevel + 4.0 - Levelmut, 80.0 - Conmut));
+                                 SampleColor += (1.0 - ((PosTheta + kPi) / (0.1 * kPi))) * vec4(TwoOctaveNoise(
+                                     vec3(0.1 * RotPosR, 0.1 * PosY, 0.02 * pow(OuterRadius, 0.7) * (PosTheta + 2.0 * kPi)),
+                                     NoiseLevel + 2.0 - Levelmut, NoiseLevel + 4.0 - Levelmut, 80.0 - Conmut));
                              }
                              
                              if(PosR > max(0.15379 * OuterRadius, 0.15379 * 64.0)) {//密度波悬臂，整体自转
                                  float TimeShiftedRadiusTerm = PosR * (4.65114e-6) - 0.1 / 3.0 * EmissionTime;
-                                 float Spir = (GenerateAccretionDiskNoise(vec3(0.1 * (TimeShiftedRadiusTerm - 0.08 * OuterRadius * PosLogarithmicTheta), 0.1 * PosY, 0.02 * pow(OuterRadius, 0.7) * PosLogarithmicTheta), NoiseLevel + 2.0 - Levelmut, NoiseLevel + 3.0 - Levelmut, 80.0 - Conmut)); 
+                                 float Spir = (OneOctaveNoise(
+                                     vec3(0.1 * (TimeShiftedRadiusTerm - 0.08 * OuterRadius * PosLogarithmicTheta), 0.1 * PosY,
+                                         0.02 * pow(OuterRadius, 0.7) * PosLogarithmicTheta),
+                                     NoiseLevel + 2.0 - Levelmut, NoiseLevel + 3.0 - Levelmut, 80.0 - Conmut));
                                  if(PosLogarithmicTheta + kPi < 0.1 * kPi) {
                                      Spir *= (PosLogarithmicTheta + kPi) / (0.1 * kPi);
-                                     Spir += (1.0 - ((PosLogarithmicTheta + kPi) / (0.1 * kPi))) * (GenerateAccretionDiskNoise(vec3(0.1 * (TimeShiftedRadiusTerm - 0.08 * OuterRadius * (PosLogarithmicTheta + 2.0 * kPi)), 0.1 * PosY, 0.02 * pow(OuterRadius, 0.7) * (PosLogarithmicTheta + 2.0 * kPi)), NoiseLevel + 2.0 - Levelmut, NoiseLevel + 3.0 - Levelmut, 80.0 - Conmut));
+                                     Spir += (1.0 - ((PosLogarithmicTheta + kPi) / (0.1 * kPi))) * (OneOctaveNoise(
+                                         vec3(0.1 * (TimeShiftedRadiusTerm - 0.08 * OuterRadius * (PosLogarithmicTheta + 2.0 * kPi)), 0.1 * PosY,
+                                             0.02 * pow(OuterRadius, 0.7) * (PosLogarithmicTheta + 2.0 * kPi)),
+                                         NoiseLevel + 2.0 - Levelmut, NoiseLevel + 3.0 - Levelmut, 80.0 - Conmut));
                                  }
                                  SampleColor *= (mix(1.0, clamp(0.7 * Spir * 1.5 - 0.5, 0.0, 3.0), 0.5 + 0.5 * max(-1.0, 1.0 - exp(-1.5 * 0.1 * (100.0 * PosR / max(OuterRadius, 64.0) - 20.0)))));
                              }
@@ -392,7 +531,11 @@ vec4 DiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
                          if (VolumePolarizationMode() != 0) {//计算偏振
                              // 重建只供偏振使用的几何，避免跨噪声循环保留整组张量。
                              KerrGeometry geo_emit;
+#ifdef NPGS_BH_SEPARATED_MEDIA
+                             ComputeGeometryAtRadius(SamplePos, PosR, PhysicalSpinA, PhysicalQ2, 1.0, false, geo_emit);
+#else
                              ComputeGeometryScalars(SamplePos, PhysicalSpinA, PhysicalQ2, 1.0, 1.0, false, geo_emit);
+#endif
                              vec4 Sample_P_up = RaiseIndex(Sample_P_cov, geo_emit);
                              float chi = -0.7; 
                              float cosChi = cos(chi);
@@ -442,6 +585,11 @@ vec4 DiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
     return CurrentResult;
 }
 
+#ifndef NPGS_BH_SEPARATED_MEDIA
+#undef OneOctaveNoise
+#undef TwoOctaveNoise
+#endif
+
 vec2 JetConeRange(vec3 start, vec3 end, float intercept, float slope)
 {
     vec3 delta = end - start;
@@ -462,8 +610,15 @@ vec2 JetConeRange(vec3 start, vec3 end, float intercept, float slope)
 
 bool JetHalfSegmentTouches(vec3 start, vec3 end, float inner)
 {
+#ifdef NPGS_BH_SEPARATED_MEDIA
+    vec2 outerRange = JetConeRange(start, end,
+        1.3 * inner + streamCurve.PlanarExtent + 0.25 * streamCurve.AxialExtent, 0.25);
+    vec2 innerRange = JetConeRange(start, end,
+        max(0.0, 0.7 * inner - streamCurve.PlanarExtent - 0.15 * streamCurve.AxialExtent), 0.15);
+#else
     vec2 outerRange = JetConeRange(start, end, 1.3 * inner, 0.25);
     vec2 innerRange = JetConeRange(start, end, 0.7 * inner, 0.15);
+#endif
     float roundoff = 2e-6 * max(1.0, max(dot(start, start), dot(end, end)));
     return outerRange.x <= roundoff && innerRange.y >= -roundoff;
 }
@@ -471,7 +626,11 @@ bool JetHalfSegmentTouches(vec3 start, vec3 end, float inner)
 bool JetSegmentTouches(vec3 start, vec3 end, float inner, float spin)
 {
     if (!(inner > 0.0)) return false;
+#ifdef NPGS_BH_SEPARATED_MEDIA
+    float limit = 30.0 * inner + streamCurve.PlanarExtent + streamCurve.AxialExtent;
+#else
     float limit = 30.0 * inner;
+#endif
     vec3 scale = vec3(inversesqrt(limit * limit + spin * spin), 1.0 / limit,
                       inversesqrt(limit * limit + spin * spin));
     vec3 origin = scale * start, delta = scale * (end - start);
@@ -517,12 +676,14 @@ vec4 JetColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
     float TotalDist = proper_dist; // 彻底替换旧的 StepLength
     float TraveledDist = 0.0;
     
+#ifndef NPGS_BH_SEPARATED_MEDIA
     float R_Start = length(StartPos.xz);
     float R_End   = length(RayPos.xz); 
     float MaxR_XZ = max(R_Start, R_End);
     float MaxY    = max(abs(StartPos.y), abs(RayPos.y));
     
     if (MaxR_XZ > OuterRadius * 1.5 && MaxY < OuterRadius) return BaseColor;
+#endif
 
     int SafetyLoopCount = 0;
     const int MaxLoops = 114514; 
@@ -534,6 +695,9 @@ vec4 JetColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
 
         // 利用插值比例计算当前检查点位置
         vec3 CurrentPos = mix(StartPos, EndPos, clamp(TraveledDist / max(1e-9, TotalDist), 0.0, 1.0));
+#ifdef NPGS_BH_SEPARATED_MEDIA
+        float StepSize = MediaCellLength(CurrentPos, OuterRadius);
+#else
         float DistanceToBlackHole = length(CurrentPos); 
         
         float SmallStepBoundary = max(OuterRadius, 12.0);
@@ -545,6 +709,7 @@ vec4 JetColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
         else StepSize *= min(1.0 + 0.25 * max(DistanceToBlackHole - 12.0, 0.0), DistanceToBlackHole);
         
         StepSize = max(0.01, StepSize);
+#endif
         float BaseStepSize = StepSize;
         float TailStepRatio = LegacyTailStepRatio();
         StepSize *= TailStepRatio;
@@ -580,6 +745,17 @@ vec4 JetColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
             vec3 OrigSamplePos = mix(StartPos, EndPos, TimeInterpolant);
             float CurrentRayTimeLag = mix(StartTimeLag, EndTimeLag, TimeInterpolant);
             
+#ifdef NPGS_BH_SEPARATED_MEDIA
+            // 两个 Kerr–Schild 坐标片的轴高和柱半径相同，先判定喷流壳，
+            // 再为壳内的事件恢复协变动量并换到入射图。
+            vec4 Sample_X = StreamMaterialPoint(vec4(OrigSamplePos, CurrentRayTimeLag), TimeInterpolant);
+            if (DensePath.Hit)
+                Sample_X = DensePathPoint(TimeInterpolant * DensePath.Limit);
+            float PosY = Sample_X.y;
+            float RhoSq = dot(Sample_X.xz, Sample_X.xz);
+            float Rho = sqrt(RhoSq);
+            vec4 AccumColor = vec4(0.0);
+#else
             vec4 Sample_X = vec4(OrigSamplePos, CurrentRayTimeLag);
             if (DensePath.Hit)
                 Sample_X = DensePathPoint(TimeInterpolant * DensePath.Limit);
@@ -618,11 +794,28 @@ vec4 JetColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
             //    AccumColor += Col * StepSize; 
             //}
             //
+#endif
             // 外围扭转喷流壳
             float Wid = abs(PosY);
+#ifdef NPGS_BH_SEPARATED_MEDIA
+            if (Rho < 1.3 * InterRadius + 0.25 * Wid && Rho > 0.7 * InterRadius + 0.15 * Wid)
+            {
+                float PosR = KerrSchildRadius(Sample_X.xyz, PhysicalSpinA, 1.0);
+                if (!(PosR < 30.0 * InterRadius))
+                    continue;
+                vec4 Sample_P_cov = StreamMaterialCovector(Sample_X, RayPos - LastRayPos, TimeInterpolant,
+                    iP_cov.w, PosR, PhysicalSpinA, PhysicalQ2, isoutgoing);
+
+                if (isoutgoing)
+                    TransportChartAtRadius(Sample_X, PosR, Sample_P_cov, 0.5, PhysicalSpinA, PhysicalQ2, true);
+                vec3 SamplePos = Sample_X.xyz;
+                float EmissionTime = SingleMaterialTime(Sample_X.w);
+
+#else
             if (Rho < 1.3 * InterRadius + 0.25 * Wid && Rho > 0.7 * InterRadius + 0.15 * Wid && PosR < 30.0 * InterRadius)
             {
                 InJet = true;
+#endif
                 float InnerTheta = 2.0 * GetKeplerianAngularVelocity(InterRadius, 1.0, PhysicalSpinA, PhysicalQ2) * (EmissionTime - 1.0 / 0.8 * abs(PosY));
                 float ShapeVal = 1.0 / max(1e-9, (InterRadius + 0.2 * Wid));
                 
@@ -635,14 +828,21 @@ vec4 JetColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
                 Col *= 0.5;
                 
                 AccumColor += Col * StepSize; 
+#ifndef NPGS_BH_SEPARATED_MEDIA
             }
 
             if (InJet)
             {
+#endif
                 // --- 4. 使用转换到 Ingoing 系后的物理计算 ---
                 KerrGeometry geo_sample;
                 // 注意：isoutgoing 必须填 false，因为我们已经在上文将其统一转换为了 Ingoing 坐标
+#ifdef NPGS_BH_SEPARATED_MEDIA
+                ComputeGeometryAtRadius(SamplePos, PosR, PhysicalSpinA, PhysicalQ2, 1.0, false, geo_sample);
+                ComputeRadialGradient(SamplePos, geo_sample);
+#else
                 ComputeGeometryScalars(SamplePos, PhysicalSpinA, PhysicalQ2, 1.0, 1.0, false, geo_sample);
+#endif
                 
                 // 物理喷流速度 0.8c, 洛伦兹因子 Gamma = 1/sqrt(1 - 0.8^2) = 1.6666667
                 float v_jet = 0.8;

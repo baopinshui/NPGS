@@ -338,7 +338,8 @@ void FApplication::LoadSceneSnapshot(const std::string& Filename)
         const auto Disk = Dump.at("DiskTexture").get<std::string>();
         if (Disk != "NPGSTexture" && std::find(_DiskTextures.begin(), _DiskTextures.end(), Disk) == _DiskTextures.end())
             throw std::runtime_error("Snapshot disk texture is missing: " + Disk);
-        auto Catalog = Access::RestoreCatalog(Dump.at("Catalog"), DenseSurfaceSettings(HoleArgs));
+        bool SingleDemo = State.value("_BlackHoleDemo", false) && !State.value("_DemoBinary", false);
+        auto Catalog = Access::RestoreCatalog(Dump.at("Catalog"), DenseSurfaceSettings(HoleArgs), SingleDemo);
         auto& SceneState = State.at("_WorldScene");
         if (!SceneState.contains("_TimeReference")) SceneState["_TimeReference"] = State.at("_WorldEpoch");
         double SceneTime = State.at("_WorldTimeSeconds").get<double>();

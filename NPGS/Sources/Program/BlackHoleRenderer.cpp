@@ -6274,7 +6274,7 @@ void FBlackHoleRenderer::LoadAssets()
         "Debug", "FadeRadiusRs", "CameraEnergyScale", "LensedStarArcs", "BinaryOrbitFilter",
         "VolumeJitterTime", "BackgroundBrightness", "CameraRayBasis", "CameraRayRotation", "CameraRayBoost",
         "MaterialSecondsHigh", "MaterialSecondsLow", "LensedStarArcThreshold", "PlanetVolumetricClouds", "CatalogSources", "Domains",
-        "CameraTopology", "CameraSinglePosition", "BackgroundShiftMax", "CameraKerr"},
+        "CameraTopology", "CameraSinglePosition", "BackgroundShiftMax", "CameraKerr", "CameraPenrose"},
         0, 2, vk::DescriptorType::eUniformBuffer};
     ShaderResourceManager->CreateBuffers<World::FWorldSceneGpu>(WorldArgsCreateInfo);
 }
